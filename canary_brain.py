@@ -73,6 +73,17 @@ FUNDING_FLOOR_PER_BAR = 0.005   # %0.005/4h-bar (konservatif; kalibrasyon)
 DEFAULT_MIN_QUOTE_VOLUME_24H = 5_000_000.0    # USDT
 DEFAULT_MAX_SPREAD_PCT = 0.10                 # %0.10 anlık spread
 
+# EK AŞAMA A (K7) 2026-11-29: premiumIndex time doğrulama sınırları.
+# Eski kod data_t<=0'da age=None üretip tazelik kontrolünü ATLIYORDU
+# (fail-open). Artık timestamp ZORUNLU: eksik/0/negatif/saniye-birimli/
+# gelecek değer RED. PREMIUM_TIME_MIN_MS altındaki değer ms-birim makul
+# aralığın (>= 2001-09) dışındadır — saniye-birim sözleşme sapması burada
+# yakalanır, otomatik birim çevrimi YAPILMAZ (sapmayı maskelemek istemeyiz).
+PREMIUM_TIME_MIN_MS = 100_000_000_000
+# Borsa/yerel saat kayması toleransı: bu kadar gelecek yönlü fark kabul
+# edilir; fazlası 'time_future' ile RED (provenance şüphesi).
+PREMIUM_TIME_FUTURE_TOL_MS = 60_000
+
 # ---- 8 sembollük kalibrasyon alanı (~/blok32-calibration/result.json, OOS) ---
 # Değerler 2026-11-25 kalibrasyonundan sabitlendi (dosya repo dışı; provenans
 # yorumda). CI'lar bootstrap %95. confidence = exp / CI_upper (veri türevli;
@@ -290,7 +301,9 @@ def gate_market_data(symbol: str, *, ticker: Optional[dict],
         ask = float(book["askPrice"])
         qv = float(ticker["quoteVolume"])
         rate = float(premium["lastFundingRate"])
-        data_t = int(premium.get("time") or 0)
+        raw_t = premium.get("time")
+        # None ayrı yakalanır (eksik alan ≠ parse hatası; nedeni görünür)
+        data_t = int(raw_t) if raw_t is not None else None
     except (KeyError, TypeError, ValueError) as e:
         return UniverseGateResult(
             symbol, False, (f"{BR_STALE_MARKET_DATA}:parse={type(e).__name__}",))
@@ -298,9 +311,24 @@ def gate_market_data(symbol: str, *, ticker: Optional[dict],
     if not (last > 0 and bid > 0 and ask > 0 and ask >= bid):
         return UniverseGateResult(
             symbol, False, (f"{BR_STALE_MARKET_DATA}:invalid_prices",))
-    age = now_ms - data_t if data_t > 0 else None
-    if age is not None and age > max_age_ms:
-        reasons.append(f"{BR_STALE_MARKET_DATA}:age={age}ms>{max_age_ms}ms")
+    # EK AŞAMA A (K7) 2026-11-29: timestamp ZORUNLU ve doğrulanmış —
+    # age=None üzerinden güvenli kabul YOK (eski davranış fail-open'di).
+    age = None
+    if data_t is None:
+        reasons.append(f"{BR_STALE_MARKET_DATA}:time_missing")
+    elif data_t <= 0:
+        reasons.append(f"{BR_STALE_MARKET_DATA}:time_invalid={data_t}")
+    elif data_t < PREMIUM_TIME_MIN_MS:
+        reasons.append(f"{BR_STALE_MARKET_DATA}:time_unit_suspect={data_t}")
+    else:
+        age = now_ms - data_t
+        if age < -PREMIUM_TIME_FUTURE_TOL_MS:
+            reasons.append(f"{BR_STALE_MARKET_DATA}:time_future="
+                           f"{-age}ms>+{PREMIUM_TIME_FUTURE_TOL_MS}ms")
+            age = None
+        elif age > max_age_ms:
+            reasons.append(f"{BR_STALE_MARKET_DATA}:age={age}ms>"
+                           f"{max_age_ms}ms")
 
     spread_pct = (ask - bid) / last * 100.0 if last > 0 else None
     if qv < min_quote_volume_24h:
@@ -372,6 +400,12 @@ class BrainScanner:
         # --- kapılar (sıra: veri → kalite → maliyet) ---
         if not gate.eligible:
             reasons.extend(gate.reasons)
+        # EK AŞAMA A (K7) 2026-11-29: provenance — eligible kapı MUTLAKA
+        # doğrulanmış yaş kanıtı (market_data_age_ms) taşır. Taşımayan bir
+        # kapı (gelecekteki refactor) aday ÜRETEMEZ: tazelik kontrolü bir
+        # sonraki modülde atlanamaz (fail-closed).
+        if gate.eligible and gate.market_data_age_ms is None:
+            reasons.append(f"{BR_STALE_MARKET_DATA}:age_missing")
         if not warm:
             reasons.append(BR_INSUFFICIENT_HISTORY)
         if quality is None:
