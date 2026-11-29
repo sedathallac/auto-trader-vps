@@ -286,6 +286,11 @@ class CheckOrderIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rm = self._rm(td)
             rm.account_gate = _gate(max_age_ms=None)  # eşik yok → BLOCK
+            # EK AŞAMA C (K3) fixture onarımı (2026-11-29):
+            # yerel-önce sıralama — gate yoluna ulaşmak için
+            # yerel mark taze olmalı (yoksa FAIL_CLOSED önce
+            # reddeder, kapı çağrılmaz; testin amacı gate-BLOCK)
+            rm.update_mark("BTCUSDT", 96000.0, NOW)
             with self.assertRaises(OrderRejected) as cm:
                 rm.check_order("BTCUSDT", 1, 100.0, now_ms=NOW)
             self.assertIn("ACCOUNT_GATE", str(cm.exception))
