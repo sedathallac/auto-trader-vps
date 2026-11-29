@@ -58,10 +58,78 @@ from canary_brain import (BrainScanner, gate_market_data,
                           roundtrip_cost_pct,
                           calibration_confidence, MODEL_VERSION)
 from canary_brain_sizing import SizingBrain
+
+# AŞAMA 7 (S7-D) 2026-11-28: public GET transport retry üst sınırı —
+# canary_exchange ile AYNI politika (geçici ağ/5xx; 4xx retry YOK).
+PUBLIC_GET_RETRY_ATTEMPTS = 3
 from h1_adapter import H1SignalEngine
+from canary_risk import MAX_POSITION_NET_LOSS, MAX_CANARY_NET_LOSS
 import canary_quality as cq
 
 BAR_MS = 4 * 3600 * 1000
+
+# EK AŞAMA B (K2) 2026-11-29: korelasyon hizalama politikası sabitleri.
+# Ortak timestamp'te ardışık-bar getiri çifti alt sınırı — altında korelasyon
+# HESAPLANMAZ (None; korelasyon=0 VARSAYILMAZ — sizing None'u 1.0
+# konservatif sayar, bkz. canary_brain_sizing).
+MIN_CORR_SAMPLES = 60
+
+
+def corr_aligned(a_ts, a_closes, b_ts, b_closes, *,
+                 bar_ms=BAR_MS, min_samples=MIN_CORR_SAMPLES):
+    """İki close serisini ORTAK bar timestamp'lerine göre hizalar ve log
+    getirileri AYNI iki ardışık bar arasında hesaplar (Pearson).
+
+    Eski _corr (EK AŞAMA B öncesi, run_cycle içi) her iki diziyi dizin
+    0'dan zip'liyordu: aday TAM closes (~410 bar), tutulan son 181 bar
+    olduğundan adayın EN ESKİ 180 getirisi tutulanın pencere-i en eski
+    180 getirisiyle eşleşiyordu — farklı dönemler korele ediliyordu,
+    correlation haircut fiilen anlamsızdı (dış inceleme K2).
+
+    Politika:
+    - hizalama YALNIZCA ortak timestamp'te; herhangi bir seride duplicate
+      ts → None (belirsiz veri).
+    - getiri yalnız Δts == bar_ms olan ardışık ORTAK barlar arasında
+      hesaplanır — aradaki eksik bar örnek ÜRETMEZ (boşluk atlanır).
+    - NaN/Infinity/<=0 kapanış → None; sabit seri (varyans 0) → None.
+    - ortak örnek < min_samples → None.
+    - giriş sırası karışıklığına dayanıklı (içte zamana göre sıralanır).
+    Dönüş: [-1, 1] korelasyonu veya None.
+    """
+    if len(a_ts) != len(a_closes) or len(b_ts) != len(b_closes):
+        return None                       # seri/ts uzunluk çelişkisi
+    a_map = {}
+    for t, c in zip(a_ts, a_closes):
+        if t in a_map:
+            return None                   # duplicate ts — belirsiz
+        a_map[t] = c
+    b_map = {}
+    for t, c in zip(b_ts, b_closes):
+        if t in b_map:
+            return None
+        b_map[t] = c
+    common = sorted(t for t in a_map if t in b_map)
+    ra, rb = [], []
+    for t0, t1 in zip(common, common[1:]):
+        if t1 - t0 != bar_ms:
+            continue                      # arada eksik bar — getiri YOK
+        ca0, ca1 = a_map[t0], a_map[t1]
+        cb0, cb1 = b_map[t0], b_map[t1]
+        if not all(math.isfinite(v) and v > 0
+                   for v in (ca0, ca1, cb0, cb1)):
+            return None                   # NaN/∞/geçersiz kapanış
+        ra.append(math.log(ca1 / ca0))
+        rb.append(math.log(cb1 / cb0))
+    n = len(ra)
+    if n < min_samples:
+        return None
+    ma, mb = sum(ra) / n, sum(rb) / n
+    cov = sum((x - ma) * (y - mb) for x, y in zip(ra, rb))
+    va = sum((x - ma) ** 2 for x in ra)
+    vb = sum((y - mb) ** 2 for y in rb)
+    if va <= 0 or vb <= 0:
+        return None                       # sabit seri
+    return cov / math.sqrt(va * vb)
 BASE = "https://fapi.binance.com"
 
 # ölçülmüş endpoint ağırlıkları (modül docstring'i — tekrar ölçme gerekmez;
@@ -204,11 +272,26 @@ class BrainRunner:
 
     # ---- ağ (bütün çağrılar scheduler'dan) --------------------------------
     def _get(self, path, params=None, weight=1):
-        self.sched.acquire(weight)
-        r = self.session.get(BASE + path, params=params, timeout=30)
-        self.sched.note_used_weight(r.headers.get("X-MBX-USED-WEIGHT-1M"))
-        r.raise_for_status()
-        return r.json()
+        """Public GET — AŞAMA 7 (S7-D) 2026-11-28: geçici ağ/5xx hatasında
+        sınırlı transport retry (her deneme RateScheduler'dan geçer —
+        ağırlık hesabı doğru kalır). Eski kod tek ConnectionError'da tüm
+        519-sembol döngüyü düşürüyordu (harcanan ağırlık + 300s beklemeden
+        yeniden tarama). 4xx retry EDİLMEZ: 429'a üstüne vurmak IP ban'ını
+        uzatır (doc); döngü-düzeyi 300s geri çekilme zaten var (serve)."""
+        for attempt in range(1, PUBLIC_GET_RETRY_ATTEMPTS + 1):
+            self.sched.acquire(weight)
+            try:
+                r = self.session.get(BASE + path, params=params, timeout=30)
+            except requests.RequestException:
+                if attempt < PUBLIC_GET_RETRY_ATTEMPTS:
+                    continue
+                raise
+            if r.status_code >= 500 and attempt < PUBLIC_GET_RETRY_ATTEMPTS:
+                continue
+            self.sched.note_used_weight(
+                r.headers.get("X-MBX-USED-WEIGHT-1M"))
+            r.raise_for_status()
+            return r.json()
 
     def _log(self, name, obj):
         with open(os.path.join(self.log_dir, name), "a") as f:
@@ -286,6 +369,50 @@ class BrainRunner:
         except sqlite3.Error as e:
             return [], f"canary_db okunamadı: {e}"
 
+    def _ledger_budgets(self):
+        """AŞAMA 5 (S5-B) 2026-11-28: kalan risk bütçeleri canary
+        defterinden (SALT-OKUNUR mode=ro). Eski kod sizing'e SABİT
+        position_budget_remaining=5.0 / total_budget_remaining=10.0
+        geçiriyordu — defterde tüketilmiş bütçe (realized zarar/komisyon/
+        funding/açık pozisyon SL riski) yok sayılırdı → beyin önerisi
+        aşırı boyutlanır, canary check_order emri ANINDA reddederdi.
+
+        Konservatif alt sınır: KAPALI pozisyon = −realized + komisyonlar
+        − funding; AÇIK/SAFE_EXIT pozisyon = SL bütçe tavanı − funding
+        (en kötü durum; mark uPnL KULLANILMAZ — beyin canary mark
+        kaynağına güvenmez, aşırı iyimserlik YOK). Okunamazsa
+        (None, None, gerekçe) → boyutlama SR_NO_RISK_BUDGET ile reddeder
+        (fail-closed). Son savunma daima canary check_order'dur."""
+        if not self.canary_db_path or not os.path.exists(self.canary_db_path):
+            return None, None, "canary_db yok"
+        try:
+            con = sqlite3.connect(
+                f"file:{self.canary_db_path}?mode=ro", uri=True)
+            try:
+                rows = con.execute(
+                    "SELECT pos_id, symbol, direction, status, realized,"
+                    " entry_comm, exit_comm FROM positions").fetchall()
+                per = {}
+                total = 0.0
+                for (pos_id, sym, direction, status, realized,
+                        entry_comm, exit_comm) in rows:
+                    fund = con.execute(
+                        "SELECT COALESCE(SUM(amount),0) FROM funding "
+                        "WHERE pos_id=?", (pos_id,)).fetchone()[0]
+                    if status == "CLOSED":
+                        consumed = (-(realized or 0.0) + (entry_comm or 0.0)
+                                    + (exit_comm or 0.0) - (fund or 0.0))
+                    else:            # OPEN / SAFE_EXIT — en kötü durum
+                        consumed = MAX_POSITION_NET_LOSS - (fund or 0.0)
+                    key = (sym, int(direction))
+                    per[key] = per.get(key, 0.0) + consumed
+                    total += consumed
+                return per, total, None
+            finally:
+                con.close()
+        except sqlite3.Error as e:
+            return None, None, f"canary_db okunamadı: {e}"
+
     # ---- ana döngü -------------------------------------------------------------
     def run_cycle(self) -> dict:
         t_start = self._now_ms()
@@ -317,6 +444,10 @@ class BrainRunner:
         quality = cq.QualityModel(engine)
         warm = {}
         fetch_errors = {}
+        # EK AŞAMA B (K2): bar timestamp'leri closes ile 1:1 paralel
+        # toplanır (engine.end_bar koşulsuz append eder — h1_adapter).
+        # Korelasyon hizalaması bunları kullanır.
+        bar_ts = {s: [] for s in liquid}
         for s in liquid:
             try:
                 bars = self._klines_closed(s, now_ms)
@@ -325,6 +456,7 @@ class BrainRunner:
                 continue
             for (open_ts, close, qv) in bars:
                 engine.end_bar(s, open_ts, close)
+                bar_ts[s].append(open_ts)
                 st = engine._state(s)
                 sig = math.sqrt(st["var"]) if st["var"] is not None \
                     and st["var"] > 0 else None
@@ -342,27 +474,27 @@ class BrainRunner:
             notes.append(held_err)
         held_risk = {s: 5.0 for s in held_syms}   # pozisyon başına riskli
         #    bütçe (5 USDT operatör limiti) — yaklaşım, kayda geçer
+        # AŞAMA 5 (S5-B): kalan bütçeler DEFTERDEN (salt-okunur). Eski
+        # kod sabit 5.0/10.0 geçiriyordu — tüketilmiş bütçe yok sayılırdı
+        # ve beyin önerisi canary check_order'da anında reddedilirdi.
+        # Defter okunamazsa 0 (fail-closed → SR_NO_RISK_BUDGET).
+        budget_per, budget_total_consumed, budget_err = self._ledger_budgets()
+        if budget_err:
+            notes.append(f"bütçe defteri okunamadı — boyutlama "
+                         f"fail-closed: {budget_err}")
 
-        # korelasyon: tutulan sembollerin close geçmişleri (aynı replay'den)
-        held_closes = {s: engine._state(s)["closes"][-181:]
-                       for s in held_syms if s in engine.symbols
-                       and engine._state(s)["n"] > 181}
-
-        def _corr(a_closes, b_closes):
-            n = min(len(a_closes), len(b_closes)) - 1
-            if n < 60:
-                return None
-            ra = [math.log(a_closes[i + 1] / a_closes[i])
-                  for i in range(n)]
-            rb = [math.log(b_closes[i + 1] / b_closes[i])
-                  for i in range(n)]
-            ma, mb = sum(ra) / n, sum(rb) / n
-            cov = sum((x - ma) * (y - mb) for x, y in zip(ra, rb))
-            va = sum((x - ma) ** 2 for x in ra)
-            vb = sum((y - mb) ** 2 for y in rb)
-            if va <= 0 or vb <= 0:
-                return None
-            return cov / math.sqrt(va * vb)
+        # korelasyon: tutulan sembollerin (ts, close) serileri (aynı
+        # replay'den). EK AŞAMA B (K2): korelasyon ARTIK ortak bar
+        # timestamp'lerine göre hizalanır — eski kod adayın TAM closes'ını
+        # tutulanın son 181'iyle DİZİN 0'dan zip'liyordu; adayın en eski
+        # 180 getirisi tutulanın pencere-i en eski 180'iyle eşleşiyordu
+        # (farklı dönemler → haircut anlamsızdı). Pencere semantiği
+        # korunur: tutulan taraf son 181 bar; aday tam seri; hizalama
+        # kesişimi doğal olarak tutulanın penceresine iner.
+        held_series = {
+            s: (bar_ts[s][-181:], engine._state(s)["closes"][-181:])
+            for s in held_syms if s in engine.symbols
+            and engine._state(s)["n"] > 181}
 
         # 6) her sembol+yön değerlendirmesi
         records = []
@@ -388,14 +520,24 @@ class BrainRunner:
                         held = []
                         for hs, hr in held_risk.items():
                             corr = None
-                            if s != hs and hs in held_closes:
-                                corr = _corr(closes, held_closes[hs])
+                            if s != hs and hs in held_series:
+                                hts, hcl = held_series[hs]
+                                corr = corr_aligned(bar_ts[s], closes,
+                                                    hts, hcl)
                             held.append((corr, hr))
+                        # AŞAMA 5 (S5-B): kalan bütçeler defterden; sabit
+                        # 5/10 DEĞİL (tüketilmiş bütçe hesaba katılır)
+                        pos_rem = (0.0 if budget_per is None else max(
+                            0.0, MAX_POSITION_NET_LOSS
+                            - budget_per.get((s, d), 0.0)))
+                        tot_rem = (0.0 if budget_per is None else max(
+                            0.0, MAX_CANARY_NET_LOSS
+                            - (budget_total_consumed or 0.0)))
                         sizing_out = self.sizing.size(
                             price=gates[s].price, sigma_bar=sigma_bar,
                             roundtrip_cost_pct=costs,
-                            position_budget_remaining=5.0,
-                            total_budget_remaining=10.0,
+                            position_budget_remaining=pos_rem,
+                            total_budget_remaining=tot_rem,
                             confidence=calibration_confidence(d),
                             held_positions=held,
                             available_balance=(account or {}).get(
@@ -429,6 +571,28 @@ class BrainRunner:
                 key = reason.split(":")[0]
                 reason_counts[key] = reason_counts.get(key, 0) + 1
 
+        # AŞAMA 8 (S8-1) 2026-11-28: sembol-düzeyi elenme görünürlüğü.
+        # Eskiden gate elenen (spread/hacim/stale) ve warm olmayan
+        # semboller funnel'da YALNIZ aggregate sayı olarak görünürdü;
+        # prediction_records yalnız warm sembollere yazılır. Özet cycle
+        # kaydına neden-prefix → sembol listesi eklenir (kayıt satırı
+        # patlaması YOK). Gate çok-nedenli reddinde İLK neden esas
+        # alınır (tam neden zinciri kayıtlı sembollerde mevcuttur).
+        eliminated = {}
+        for s in symbols:
+            if s in warm_syms:
+                continue                # tam kaydı prediction_records'ta
+            if not gates[s].eligible:
+                key = (gates[s].reasons[0].split(":")[0]
+                       if gates[s].reasons else "BR_GATE_REJECTED")
+            elif s in fetch_errors:
+                key = "BR_DATA_FETCH_ERROR"
+            else:
+                key = "BR_INSUFFICIENT_HISTORY"   # likit ama warm değil
+            eliminated.setdefault(key, []).append(s)
+        eliminated_by_reason = {k: sorted(v)
+                                for k, v in sorted(eliminated.items())}
+
         funnel = {
             "trading_contracts_fapi": sum(
                 1 for coin in discovery.coins for c in coin.contracts
@@ -449,6 +613,7 @@ class BrainRunner:
             "rejected_records": n_rej,
             "rejection_reason_counts": dict(sorted(
                 reason_counts.items(), key=lambda kv: -kv[1])),
+            "eliminated_by_reason": eliminated_by_reason,
         }
 
         summary = {"cycle_id": cycle_id, "ts": now_ms, "decision": decision,
@@ -462,13 +627,26 @@ class BrainRunner:
                    "notes": notes}
 
         self.db.write_cycle(summary, records)
-        self._log("brain_cycles.jsonl", {
-            "t": now_ms, "kind": "BRAIN_CYCLE", **summary,
-            "account_data": bool(account), "held_positions": held_syms,
-            "scheduler_weight_used": self.sched.used_total,
-            "scheduler_calls": self.sched.calls,
-            "last_used_weight_1m_header": self.sched.last_used_weight_1m,
-            "duration_ms": self._now_ms() - t_start})
+        # AŞAMA 6 (S6-B) 2026-11-28: commit SONRASI jsonl yazımı başarısız
+        # olsa döngü BAŞARISIZ sayılmaz — write_cycle DB'ye işlendi;
+        # serve() barı 'tarandı' işaretler. Eskiden _log hatası serve()
+        # except'ine düşer, aynı veri barı yeniden taranır ve
+        # brain_cycles + prediction_records mükerrer işlenirdi (kalıcı
+        # kayıt BAŞARILI olmasına rağmen döngü başarısız işaretlenirdi).
+        # İşaretleme artık kalıcı kayıtla (DB commit) hizalı; log hatası
+        # stderr'e düşer (journal görünür).
+        try:
+            self._log("brain_cycles.jsonl", {
+                "t": now_ms, "kind": "BRAIN_CYCLE", **summary,
+                "account_data": bool(account), "held_positions": held_syms,
+                "scheduler_weight_used": self.sched.used_total,
+                "scheduler_calls": self.sched.calls,
+                "last_used_weight_1m_header": self.sched.last_used_weight_1m,
+                "duration_ms": self._now_ms() - t_start})
+        except Exception as e:
+            print(f"BRAIN_CYCLE_LOG_ERROR (döngü DB'ye işlendi,"
+                  f" cycle_id={cycle_id}): {type(e).__name__}: {e}",
+                  file=sys.stderr, flush=True)
         return summary
 
     def serve(self):
@@ -499,25 +677,51 @@ class BrainRunner:
                 self.run_cycle()
                 last_data_bar = start_bar - 1   # taranan veri barı
             except Exception as e:
-                self._log("brain_cycles.jsonl", {
-                    "t": self._now_ms(), "kind": "BRAIN_CYCLE_ERROR",
-                    "error": f"{type(e).__name__}: {e}"})
+                # AŞAMA 6 (S6-B2) 2026-11-28: hata kaydı YAZILAMAZSA bile
+                # döngü ÖLMEMELİ — retry işaretlemesi (taranmayan veri
+                # barı 300s sonra yeniden denenir) kaybolur ve süreç
+                # systemd restart'ına kadar sinyalsiz kalırdı. Log
+                # hatası stderr'e düşer, uyku/retry sürer.
+                try:
+                    self._log("brain_cycles.jsonl", {
+                        "t": self._now_ms(), "kind": "BRAIN_CYCLE_ERROR",
+                        "error": f"{type(e).__name__}: {e}"})
+                except Exception as le:
+                    print(f"BRAIN_CYCLE_ERROR_LOG_ERROR: "
+                          f"{type(le).__name__}: {le} / "
+                          f"{type(e).__name__}: {e}",
+                          file=sys.stderr, flush=True)
                 self._serve_sleep(300)          # aynı veri barı için retry
 
     def _last_cycled_data_bar(self):
         """DB'deki son döngüden taranan son KAPANMIŞ veri barı.
         Döngü ts'i her zaman çalıştığı barın içindedir; o anda en yeni
         kapanmış veri barı bir önceki bardır (ts//BAR_MS − 1). DB boşsa
-        −1 (ilk fırsatta tarar). Okuma hatasında ŞU ANKI veri barı
-        döner (fail-closed: en fazla bir bar atlanır — aynı veri barı
-        asla iki kez taranıp mükerrer aday üretmez)."""
+        −1 (ilk fırsatta tarar).
+
+        AŞAMA 6 (S6-A) 2026-11-28: okuma hatasında ESKİDEN şu anki veri
+        barı dönerdi → serve() az önce kapanan barı 'taranmış' görüp
+        taramayı sessizce ATLIYORDU (beyin birincil sinyal kaynağıdır —
+        o bardaki gerçek flip hiç üretilmezdi). Yeniden tarama ise
+        mükerrer-GÜVENLİDİR: Aşama 3 karar kimliği bar açılışındandır
+        ve canary brainsig yaşam döngüsü aynı kararın ikinci işlenişini
+        eler. Bu yüzden hata durumunda −1 döneriz (fail-toward-scan:
+        en kötü durum aynı veri barı bir kez yeniden taranır — bar
+        ASLA atlanmaz). Hata kayda yazılır; log yazımı başarısızsa
+        yutulur (işaretleme kararını bozmamalı)."""
         try:
             row = self.db.db.execute(
                 "SELECT MAX(ts) FROM brain_cycles").fetchone()
             ts = row[0] if row else None
             return (ts // BAR_MS) - 1 if ts else -1
-        except sqlite3.Error:
-            return (int(time.time() * 1000) // BAR_MS) - 1
+        except sqlite3.Error as e:
+            try:
+                self._log("brain_cycles.jsonl", {
+                    "t": self._now_ms(), "kind": "BRAIN_DB_READ_ERROR",
+                    "error": f"{type(e).__name__}: {e}"})
+            except Exception:
+                pass               # log hatası işaretleme kararını bozmaz
+            return -1
 
 
 def cq_model_hold_bars(direction: int) -> float:
