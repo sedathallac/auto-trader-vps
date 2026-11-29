@@ -1247,6 +1247,23 @@ class LiveCanary:
             return fallback_ms
         return ts
 
+    def _entry_window_start(self, pos):
+        """userTrades pencere başlangıcı: ENTRY emrinin GERÇEK fill zamanı
+        (fills[].time > updateTime — FORENSİK 2026-11-29). ENTRY kaydı
+        yoksa/okunamıyorsa defter entry_ts (benimseme saati olabilen
+        değer — yalnız son çare)."""
+        row = self._entry_order_row(pos["pos_id"])
+        if row is not None:
+            try:
+                r = json.loads(row[1] or "{}")
+            except (TypeError, ValueError):
+                r = {}
+            if isinstance(r, dict):
+                ts = self._entry_fill_ts(r, pos["entry_ts"])
+                if ts > 0:
+                    return ts
+        return pos["entry_ts"]
+
     # =========================================================================
     # GİRİŞ ZİNCİRİ (§5, §7)
     # =========================================================================
@@ -2254,11 +2271,28 @@ class LiveCanary:
                                   sum(float(f.get("commission", 0))
                                       for f in r.get("fills", [])) or 0)
         if exit_px is None:
+            # FORENSİK 2026-11-29 (ENA pos 1): kanıt kalitesi yükseltildi.
+            # Eski gevşek fallback defter entry_ts penceresini kullanıyordu
+            # — benimsenmiş pozisyonda entry_ts BENİMSEME saati olduğundan
+            # kapanış fill'i pencere DIŞINDA kalır, nötr fiyatla (realized
+            # 0) YANLIŞ muhasebe yazılırdı. Yeni sıra: ENTRY kaydı varsa
+            # strict matcher (gerçek fill penceresi + tam-kapanış miktar
+            # kanıtı + VWAP); sonra gevşek fallback — o da GERÇEK fill
+            # zamanı penceresiyle; en son nötr fiyat (tasarım korunur).
+            matched = None
+            if self._entry_order_row(pos_id) is not None:
+                matched = self._match_close_fills_from_history(pos)
+            if matched is not None:
+                exit_px, exit_comm, close_ts = matched
+                self._finalize_close(pos, exit_px, exit_comm, close_ts,
+                                     source="flat_verified")
+                return True
+            window_start = self._entry_window_start(pos)
             try:
                 trades = self.exchange.user_trades(pos["symbol"],
-                                                   start_ms=pos["entry_ts"])
+                                                   start_ms=window_start)
                 closes = [t for t in trades
-                          if int(t.get("time", 0)) > pos["entry_ts"]
+                          if int(t.get("time", 0)) > window_start
                           and t.get("buyer", False) != (pos["direction"] > 0)]
                 if closes:
                     exit_px = float(closes[-1]["price"])
@@ -3428,7 +3462,22 @@ class LiveCanary:
                 drift.append({"symbol": sym, "kind": "UNOWNED_POSITION"})
         if drift:
             self._set_state("unowned_position_seen", 1)
-            self.rm._event("POSITION_DRIFT", json.dumps(drift)[:300])
+            # FORENSİK 2026-11-29 (ENA pos 1 canlı ölçümü): sürekli drift
+            # her tick'te (~5 sn) AYNI kaydı basıyordu — 17.280 satır/gün,
+            # risk_events sınırsız büyüyor. Kayıt artık yalnız İLK
+            # oluşumda (imza değişimi) + 10 dakikada bir kalp atışında;
+            # GİRİŞ KİLİDİ (unowned_position_seen) her tick yeniden set
+            # edilir — gözlemlenebilirlik kısılır, güvenlik KISILMAZ.
+            sig = json.dumps(drift)[:300]
+            last_sig = self._get_state("last_drift_event_sig") or ""
+            try:
+                last_ts = int(self._get_state("last_drift_event_ts") or 0)
+            except (TypeError, ValueError):
+                last_ts = 0
+            if sig != last_sig or now - last_ts >= 600_000:
+                self.rm._event("POSITION_DRIFT", sig)
+                self._set_state("last_drift_event_sig", sig)
+                self._set_state("last_drift_event_ts", now)
         else:
             # temiz durumda latch'i çöz (aksi halde giriş sonsuza dek bloke
             # kalırdı); yalnız bu tick'in kanıtıyla sıfırlanır

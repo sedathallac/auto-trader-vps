@@ -35,8 +35,10 @@ Ortam değişkenleri:
 import json
 import math
 import os
+import re
 import signal
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -58,6 +60,25 @@ def _cfg_log(log, name, why):
         return
     log({"t": int(time.time() * 1000), "kind": "ACCOUNT_GATE_CONFIG",
          "error": f"{name} {why} — None (BLOCK varsayılanı)"})
+
+
+def _git_head():
+    """FORENSİK 2026-11-29 (provenance): çalışma ağacının GERÇEK git
+    HEAD'i. env CANARY_COMMIT DEPLOY NİYETİDİR — tek başına çalışan
+    kodun o commit olduğunu KANITLAMAZ (canlıda 3 katman STALE bulundu:
+    unit=1baf2e0 / env=5236683 / gerçek ağaç=9d46508). RUNNER_START
+    artık her ikisini kaydeder; uyuşmazlık logda GÖRÜNÜR olur. Salt-okunur
+    (git rev-parse); git yoksa/hata verirse "unavailable" — uydurma SHA
+    YAZILMAZ."""
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True, text=True, timeout=5, check=True)
+        sha = (out.stdout or "").strip()
+        return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else "unavailable"
+    except Exception:
+        return "unavailable"
 
 
 def _cfg_int(name, log=None, minimum=None):
@@ -292,7 +313,8 @@ def main():
         "liq_verified": verify, "account": acct_info,
         "entry_policy": lc.entry_policy,
         "entry_paused": lc.entry_paused,
-        "commit": os.environ.get("CANARY_COMMIT", "unspecified")})
+        "commit": os.environ.get("CANARY_COMMIT", "unspecified"),
+        "git_head": _git_head()})
 
     def _shutdown(signum, frame):
         lc._log("live_orders.jsonl", {"t": int(time.time() * 1000),
