@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary, prime,
                                  open_one, T0,
                                  stop_trigger)
+from tests.blok28_1_stopfire import arm_triggered_stop, enrich_user_trades
 
 BAR = 4 * 3600 * 1000
 from canary_exchange import BinanceApiError
@@ -74,6 +75,14 @@ class ProtectionTests(unittest.TestCase):
         # açılabilir — ETH long'u borsa stop'uyla kapat (mark < stop 95.05)
         self.clock.advance(10_000)
         self.ex.set_mark("ETHUSDT", 95.03)
+        # AŞAMA 10 fixture onarımı (2026-11-29): stop risk_tick içinde
+        # premium_index sırasında tetiklenir; FakeExchange tetiklenme
+        # anında actualOrderId/linked-order/userTrades alanlarını ÜRETMEZ
+        # (gerçek Binance sözleşmesinde ZORUNLU) — sahne test tarafında
+        # tamamlanır, aksi halde AŞAMA 1/2 kanıt zinciri kapanışı
+        # FLAT_UNRESOLVED'a düşürür ve ikinci giriş bloke kalırdı
+        enrich_user_trades(self.ex)
+        arm_triggered_stop(self.ex, "C281P1")
         self.lc.risk_tick()
         self.assertEqual(self.ex.positions["ETHUSDT"]["positionAmt"], 0.0)
         # short pozisyon: BUY stop, entry üstünde (100 + 4.901/0.99 =
@@ -109,8 +118,14 @@ class ProtectionTests(unittest.TestCase):
         rec = open_one(self.lc, "ETHUSDT", 1)
         pos_id = rec["pos_id"]
         lp = self.lc._live_pos_row(pos_id)
-        self.assertEqual(lp["protection_status"],
-                         "PROTECTION_FAILED_EXIT_PENDING")
+        # AŞAMA 10 (2026-11-29) beklenti güncellemesi: -2021 yerleşme
+        # reddi → P_FAILED_EXIT_PENDING + reduce-only çıkış zinciri
+        # SENKRON ilerler; çıkış CLOSED olunca DOĞRULAMALI temizlik
+        # (GÖREV 2026-11-28 recovery) hiç yerleşmemiş algo'yu -2011
+        # SORGU-DOĞRULAMALI "borsada yok" (P_CANCELED) olarak çözer.
+        # Korumasız pozisyon bırakılmadığı/RETRY olmadığı aşağıdaki
+        # tek-POST varsayımlarıyla hâlâ doğrulanır.
+        self.assertEqual(lp["protection_status"], "PROTECTION_CANCELED")
         self.assertEqual(self.lc.rm._pos(pos_id)["status"], "CLOSED")
         # KONTROLSÜZ RETRY YOK: tek algo POST, tek reduce-only çıkış
         self.assertEqual(len(self._algo_posts()), 1)
@@ -169,6 +184,11 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(self.lc._get_state("protection_unverifiable"), "0")
         # BLOK29.1 (100/100): ETH long'u borsa stop'uyla kapat → bütçe boşalır
         self.ex.set_mark("ETHUSDT", 95.05)          # stop 95.10 altı
+        # AŞAMA 10 fixture onarımı (2026-11-29): bkz. blok28_1_stopfire —
+        # kapanışın userTrades kanıtı (orderId/positionSide) ve
+        # actualOrderId zinciri sahne dışı kalırsa defter OPEN kalır
+        enrich_user_trades(self.ex)
+        arm_triggered_stop(self.ex, "C281P1")
         self.lc.risk_tick()
         self.assertEqual(self.ex.positions["ETHUSDT"]["positionAmt"], 0.0)
         out2 = self.lc.try_entry("SOLUSDT", 1, 100.0, T0 + 3 * BAR,
@@ -182,7 +202,13 @@ class ProtectionTests(unittest.TestCase):
         iptal -2011 (yarış: zaten yok) → nihai durum SORGU ile çözülür."""
         rec = open_one(self.lc, "ETHUSDT", 1)
         pos_id = rec["pos_id"]
+        # AŞAMA 10 fixture onarımı (2026-11-29): gerçek Query Algo Order
+        # yanıtının KANONİK durum alanı algoStatus'tur (canary önce onu
+        # okur); dışarıdan iptal simülasyonu yalnız "status"u set edince
+        # sahne borsayla tutarsız kalır ve temizlik -2011 yeniden sorgu
+        # sonrası NEW görüp pending'e düşer. Her iki alan da set edilir.
         self.ex.algos["C281P1"]["status"] = "CANCELED"
+        self.ex.algos["C281P1"]["algoStatus"] = "CANCELED"
         self.clock.advance(10_000)
         self.ex.set_mark("ETHUSDT", 90.05)
         self.lc.rm.update_mark("ETHUSDT", 90.05, self.clock())
@@ -203,6 +229,11 @@ class ProtectionTests(unittest.TestCase):
         self.ex.set_position("ETHUSDT", 0.0, 0.0)
         self.ex.algos["C281P1"]["status"] = "TRIGGERED"
         self.ex.algos["C281P1"]["algoStatus"] = "TRIGGERED"
+        # AŞAMA 10 fixture onarımı (2026-11-29): tetiklenen stop'un
+        # actualOrderId + sorgulanabilir FILLED bağlı emri (gerçek Binance
+        # sözleşmesi) sahne dışı kalırsa _finalize_algo_terminal kanıt
+        # bulamaz ve nihai durum CLEANUP_PENDING'e takılırdı
+        arm_triggered_stop(self.ex, "C281P1")
         self.clock.advance(60_000)
         self.ex.set_mark("ETHUSDT", 90.03)
         self.lc.risk_tick()

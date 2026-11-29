@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary, prime,
                                  open_one, stop_trigger, loss_mark, T0)
+from tests.blok28_1_stopfire import arm_triggered_stop
 
 BAR = 4 * 3600 * 1000
 
@@ -211,6 +212,12 @@ class RiskExitTests(unittest.TestCase):
         trig = stop_trigger(self.ex, rec["pos_id"])   # gerçek stop seviyesi
         self.clock.advance(60_000)                    # trade ts > entry ts
         self.ex.set_mark("ETHUSDT", 90.03)            # stop seviyesinin altı
+        # AŞAMA 10 fixture onarımı (2026-11-29): stop risk_tick içinde
+        # tetiklenir; tetiklenen emrin actualOrderId + sorgulanabilir
+        # FILLED bağlı kaydı (gerçek Binance sözleşmesi) sahne dışı
+        # kalırsa P_TRIGGERED yerine CLEANUP_PENDING kalırdı — bkz.
+        # tests/blok28_1_stopfire.py
+        arm_triggered_stop(self.ex, "C281P1")
         cyc = self.lc.risk_tick()
         # borsa stop'u premium_index sırasında tetiklendi (trig'den)
         self.assertEqual(self.ex.positions["ETHUSDT"]["positionAmt"], 0.0)
