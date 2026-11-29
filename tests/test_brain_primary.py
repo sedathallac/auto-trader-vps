@@ -34,9 +34,19 @@ import canary_quality as cq
 from canary_live import LiveCanary, set_entry_pause, set_direction_enabled
 from canary_brain_adapter import (BrainDecisionSource, brain_fixture_db,
                                   SIGNAL_SOURCE_BRAIN, decision_id_for,
+                                  decision_bar_open_ts_for,
                                   BA_CYCLE_STALE, BA_MODEL_MISMATCH,
                                   BA_DB_MISSING, BA_NO_CYCLE,
                                   BA_CYCLE_NO_TRADE)
+
+
+def expected_did(symbol, direction, ts=None):
+    """AŞAMA 3 (2026-11-28) fixture onarımı: karar kimliği artık CYCLE
+    değil KARAR BARI açılışından türetilir (görev Aşama 3 — aynı bar yeni
+    döngüde yeniden tarandığında mükerrer emir koruması delinmesin)."""
+    if ts is None:
+        ts = NOW
+    return decision_id_for(decision_bar_open_ts_for(ts), symbol, direction)
 from canary_brain import MODEL_VERSION
 
 BAR = 4 * 3600 * 1000
@@ -179,7 +189,7 @@ class TestBrainDecisionSource(unittest.TestCase):
             self.assertTrue(hasattr(d, f), f"sözleşme alanı yok: {f}")
         self.assertEqual(d.symbol, SYM)
         self.assertEqual(d.direction, 1)
-        self.assertEqual(d.decision_id, "BR7:ETHUSDT:1")
+        self.assertEqual(d.decision_id, expected_did(SYM, 1))
         self.assertEqual(d.suggested_notional, 80.0)
         self.assertEqual(d.model_version, MODEL_VERSION)
         # tam kayıt provenance için durur
@@ -242,7 +252,8 @@ class TestBrainPrimaryExecution(BrainPrimaryBase):
         self.assertEqual(tick["kind"], "BRAIN_TICK")
         self.assertEqual(tick["brain_cycle_id"], 7)
         ids = {e["decision_id"] for e in tick["evaluated"]}
-        self.assertEqual(ids, {"BR7:ETHUSDT:1", "BR7:APTUSDT:-1"})
+        self.assertEqual(ids, {expected_did(SYM, 1),
+                               expected_did(NEW_SYM, -1)})
 
     def test_duplicate_decision_id_no_second_order(self):
         """Aynı decision_id ikinci kez emir ÜRETEMEZ (idempotency)."""
@@ -354,7 +365,8 @@ class TestBrainPrimaryExecution(BrainPrimaryBase):
         self.assertEqual(len(attempts), 1)
         self.assertEqual(attempts[0]["symbol"], NEW_SYM)
         self.assertEqual(attempts[0]["direction"], -1)
-        self.assertEqual(attempts[0]["decision_id"], "BR7:APTUSDT:-1")
+        self.assertEqual(attempts[0]["decision_id"],
+                         expected_did(NEW_SYM, -1))
         # dolum FakeExchange'te anında → pozisyon defteri + koruma
         self.assertEqual(len(self.lc.rm.open_positions()), 1)
         pos = self.lc.rm.open_positions()[0]
@@ -371,7 +383,7 @@ class TestBrainPrimaryExecution(BrainPrimaryBase):
             "SELECT params FROM live_orders WHERE kind='ENTRY'"
         ).fetchone()
         params = json.loads(row[0])
-        self.assertEqual(params["decision_id"], "BR7:ETHUSDT:1")
+        self.assertEqual(params["decision_id"], expected_did(SYM, 1))
         self.assertEqual(params["signal_source"], SIGNAL_SOURCE_BRAIN)
 
     def test_both_directions_evaluated(self):

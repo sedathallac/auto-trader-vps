@@ -485,8 +485,14 @@ class TestProtectionFailureAfterConfirmedFill(EnaRemediationBase):
         self.assertEqual(rec["result"], "FILLED")
         pos_id = rec["pos_id"]
         lp = self.lc._live_pos_row(pos_id)
-        self.assertEqual(lp["protection_status"],
-                         "PROTECTION_FAILED_EXIT_PENDING")
+        # AŞAMA 10 (2026-11-29) beklenti güncellemesi: -2021 reddi →
+        # P_FAILED_EXIT_PENDING + reduce-only çıkış SENKRON ilerler;
+        # çıkış CLOSED olunca DOĞRULAMALI temizlik (GÖREV 2026-11-28
+        # recovery) hiç yerleşmemiş algo'yu -2011 SORGU-DOĞRULAMALI
+        # "borsada yok" (P_CANCELED) olarak çözer. Korumasız açık
+        # pozisyon bırakılmadığı ve kontrolsüz retry olmadığı aşağıdaki
+        # çıkış/tek-POST varsayımlarıyla hâlâ doğrulanır.
+        self.assertEqual(lp["protection_status"], "PROTECTION_CANCELED")
         # çıkış zinciri başlatıldı (FakeExchange anında doldurur →
         # EXIT_CONFIRMED; canlıda X_PENDING'den ilerler) — kritik olan:
         # korumasız açık pozisyon BIRAKILMAZ
@@ -654,11 +660,16 @@ class TestOtherMandatoryFieldsFailClosed(unittest.TestCase):
         self.assertEqual(cm.exception.reason, R_MISSING_FIELD)
 
     def test_missing_entry_price_raises(self):
-        row = {k: v for k, v in dict(V3_ROW_NO_LEVERAGE).items()
+        """GÖREV 2026-11-27 kusur 2b güncellemesi: V3 account satırında
+        entryPrice artık ZORUNLU DEĞİL (gerçek endpoint alanı hiç
+        göndermez — v3 davranışı yeni test dosyasında). Zorunluluk
+        KESİN kaynakta (positionRisk) korunur."""
+        row = {k: v for k, v in dict(FIX_POSITION_RISK[0]).items()
                if k != "entryPrice"}
         with self.assertRaises(InvalidFieldError) as cm:
-            self._v3(row)
+            parse_position_risk([row], _meta("positionRisk", EP_POS_RISK))
         self.assertEqual(cm.exception.reason, R_MISSING_FIELD)
+        self.assertIn("entryPrice", cm.exception.path)
 
     def test_missing_update_time_raises(self):
         row = {k: v for k, v in dict(V3_ROW_NO_LEVERAGE).items()

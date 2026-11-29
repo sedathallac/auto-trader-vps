@@ -28,7 +28,8 @@ from canary_live import (LiveCanary, CLIENT_PREFIX, set_entry_pause,
                          set_direction_enabled, SYMBOLS as LEGACY_SYMBOLS,
                          BRAIN_EXIT_POLICY_RISK_ONLY)
 from canary_brain_adapter import (BrainDecisionSource, brain_fixture_db,
-                                  SIGNAL_SOURCE_BRAIN)
+                                  SIGNAL_SOURCE_BRAIN, decision_id_for,
+                                  decision_bar_open_ts_for)
 from canary_brain import (MODEL_VERSION, BrainScanner, eligible_symbols,
                           gate_market_data, roundtrip_cost_pct,
                           DECISION_CANDIDATE)
@@ -40,6 +41,15 @@ NOW = T0 + 100 * BAR
 
 NEW = "NEWUSDT"          # eski 8 listede YOK — görevün kanıt sembolü
 OLD = "ETHUSDT"          # eski 8 listede VAR (kontrol sembolü)
+
+# AŞAMA 10 fixture onarımı (2026-11-29): MASTER Aşama 3 karar kimliğini
+# BR{cycle_id}'den BR{karar barı açılış ts}'sine taşıdı (deploy notunda
+# belgelendi: eski BR{cycle} anahtarlarıyla eşleşmez). Beklenen kimlik
+# artık kaynaktaki kanonik fonksiyonla HESAPLANIR — sabit yazılmaz.
+# Kayıt ts'si build_record'ta self.clock() alınır; setUp saati T0'dan
+# 2 bar ileri alınır (bkz. NewUsdtBase.setUp) — kimlik o ts'den türetilir.
+EXPECTED_DID = decision_id_for(
+    decision_bar_open_ts_for(T0 + 2 * BAR + 60_000), NEW, -1)
 
 
 def fapi_symbol(symbol, base, *, status="TRADING", contract_type="PERPETUAL",
@@ -108,6 +118,16 @@ class NewUsdtBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.ex, self.clock = make_fake_exchange()
+        # AŞAMA 10 fixture onarımı (2026-11-29): MASTER Aşama 3/31.1 T0
+        # kapısı karar BARININ AÇILIŞINDAN yürür (bar_ts + BAR <= t0 ise
+        # sinyal eskidir). Eski fixture kaydı ts=T0'da üretiyordu → karar
+        # barı T0'da kapanıyordu → kapı doğruca RED ediyordu. Kayıt artık
+        # T0'dan 2 bar sonra üretilir: karar barı T0+BAR'da AÇILIR ve
+        # T0+2*BAR'da kapanır → t0 sonrası kapanış ✓ (canlıdaki ilk
+        # geçerli kararlamayla aynı semantik).
+        self.clock.advance(2 * BAR + 60_000)
+        # saat ilerletildi — mark tazelik penceresi (>30s) dolmasın
+        self.ex.mark_ts[NEW] = self.clock()
         self.syms = [NEW, OLD]
         self.brain_path = os.path.join(self.tmp.name, "brain.db")
         self.records = [self.build_record(NEW, -1)]
@@ -196,14 +216,14 @@ class TestNewUsdtEndToEnd(NewUsdtBase):
         fresh = self.brain.fresh_candidates(self.clock())
         self.assertTrue(fresh["ok"], fresh["reasons"])
         self.assertEqual([d.symbol for d in fresh["candidates"]], [NEW])
-        self.assertEqual(fresh["candidates"][0].decision_id, "BR11:NEWUSDT:-1")
+        self.assertEqual(fresh["candidates"][0].decision_id, EXPECTED_DID)
         # 3) execution: brain tick → try_entry → (pause yok, yön açık,
         #    exit policy onaylı) → FakeExchange'te emir
         out = self._brain_tick()
         attempts = [r for r in out if r.get("kind") == "LIVE_ENTRY_ATTEMPT"]
         self.assertEqual(len(attempts), 1)
         self.assertEqual(attempts[0]["symbol"], NEW)
-        self.assertEqual(attempts[0]["decision_id"], "BR11:NEWUSDT:-1")
+        self.assertEqual(attempts[0]["decision_id"], EXPECTED_DID)
         # 4) gerçek emir gönderildi (FakeExchange — gerçek borsa DEĞİL)
         posts = [c for c in self.ex.post_calls
                  if c["method"] == "new_order" and c["symbol"] == NEW]

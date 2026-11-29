@@ -159,6 +159,10 @@ FIELD_CONTRACTS: Dict[str, FieldContract] = {
     "BalanceEntry.marginAvailable":       _c("marginAvailable", EP_V3_BALANCE, UNIT_BOOL, "asset", SCOPE_ASSET, "updateTime", DOC_VERIFIED),
     # — pozisyon satırı (positionRisk; proza ASSUMED) —
     "PositionEntry.positionAmt":          _c("positionAmt", EP_POS_RISK, UNIT_CONTRACTS, "position", SCOPE_POSITION, "updateTime", DOC_ASSUMED),
+    # GÖREV 2026-11-27 devam (kusur 2b): V3 account positions[] satırı
+    # entryPrice da TAŞIMAZ (canlı doğrulandı) → Optional (None =
+    # BİLİNMEYOR, 0/fiyat uydurulmaz); kesin kaynak positionRisk
+    # (aşağıdaki satır) — orada zorunlu kalır
     "PositionEntry.entryPrice":           _c("entryPrice", EP_POS_RISK, UNIT_PRICE, "position", SCOPE_POSITION, "updateTime", DOC_ASSUMED),
     "PositionEntry.markPrice":            _c("markPrice", EP_POS_RISK, UNIT_PRICE, "position", SCOPE_POSITION, "updateTime", DOC_ASSUMED),
     "PositionEntry.unRealizedProfit":     _c("unRealizedProfit", EP_POS_RISK, UNIT_USDT, "position", SCOPE_POSITION, "updateTime", DOC_ASSUMED),
@@ -444,13 +448,20 @@ class PositionEntry:
     ASLA 0 veya keyfi sabit sayılmaz; kaldıraça BAĞLI bir hesap None'ı
     görürse fail-closed BLOCK eder. Kesin kaldıraç bilgisi ayrı kaynaktan
     (positionRisk) alınır — orada alan zorunludur.
+
+    entryPrice=None → giriş fiyatı BİLİNMEYOR (GÖREV 2026-11-27 kusur 2b):
+    gerçek /fapi/v3/account positions[] satırları entryPrice alanını da
+    taşımaz (canlı doğrulandı 2026-11-27). None ASLA 0 veya uydurulmuş
+    fiyat sayılmaz; fiyata BAĞLI bir hesap None'ı görürse fail-closed
+    davranır. Kesin giriş fiyatı ayrı kaynaktan (positionRisk) alınır —
+    orada zorunludur.
     """
     symbol: str
     positionSide: str
     positionAmt: float                # işaretli: SHORT < 0
     marginType: str                   # cross | isolated
     leverage: Optional[int]           # None = BİLİNMEYOR (V3 satırı)
-    entryPrice: float
+    entryPrice: Optional[float]       # None = BİLİNMEYOR (V3 satırı)
     updateTime: int
     metadata: SnapshotMetadata
     markPrice: Optional[float] = None
@@ -821,7 +832,10 @@ def parse_account_positions(response: dict, metadata: SnapshotMetadata
             # hesap kapısı(parse) ÇÖKMESİN, kesin kaynak positionRisk'tir
             leverage=_opt_int(row.get("leverage"), f"{p}.leverage",
                               minimum=1),
-            entryPrice=_num(row.get("entryPrice"), f"{p}.entryPrice"),
+            # GÖREV 2026-11-27 kusur 2b: V3 account positions[] satırı
+            # entryPrice taşımaz → None = BİLİNMEYOR (0/fiyat uydurma YOK);
+            # kesin kaynak positionRisk'tir — orada zorunlu kalır
+            entryPrice=_opt_num(row.get("entryPrice"), f"{p}.entryPrice"),
             updateTime=_ts(row.get("updateTime"), f"{p}.updateTime"),
             metadata=metadata,
             unRealizedProfit=_opt_num(row.get("unrealizedProfit"),
