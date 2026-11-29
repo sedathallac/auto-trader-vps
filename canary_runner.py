@@ -33,6 +33,7 @@ Ortam değişkenleri:
                  VERİLMEZ, fail-closed)
 """
 import json
+import math
 import os
 import signal
 import sqlite3
@@ -49,6 +50,63 @@ from canary_brain_adapter import (BrainDecisionSource,
                                   SIGNAL_SOURCE_BRAIN, DEFAULT_MAX_AGE_MS)
 from canary_brain import eligible_symbols, MODEL_VERSION
 from contract_discovery import discover_contracts
+
+
+def _cfg_log(log, name, why):
+    """Geçersiz konfig kaydı — operatöre görünür (sessiz yutma YOK)."""
+    if log is None:
+        return
+    log({"t": int(time.time() * 1000), "kind": "ACCOUNT_GATE_CONFIG",
+         "error": f"{name} {why} — None (BLOCK varsayılanı)"})
+
+
+def _cfg_int(name, log=None, minimum=None):
+    """Env tamsayı eşiği — AŞAMA 4 (S4-A): geçersiz değer REDDEDİLİR.
+
+    float('nan')/int dönüşümü başarıları YANILTZICI değildir ama
+    `int(raw)` negatif değeri olduğu gibi kabul ederdi; NaN/Infinity
+    tamsayı olamayacağından ValueError yolu zaten None üretir. Negatif
+    eşik (minimum altı) anlamsız konfig → None (kapı güvenli varsayılan
+    BLOCK üretir). Eşik İCAT EDİLMEZ — yalnız operatör değeri kabul
+    edilir ya da hiçbiri."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        v = int(raw)
+    except ValueError:
+        _cfg_log(log, name, "tamsayı değil")
+        return None
+    if minimum is not None and v < minimum:
+        _cfg_log(log, name, f"minimum {minimum} altında")
+        return None
+    return v
+
+
+def _cfg_float(name, log=None, minimum=None):
+    """Env float eşiği — AŞAMA 4 (S4-A): NaN/±Infinity/negatif RED.
+
+    Kusur (kaynakta doğrulandı): float('nan') BAŞARILI ayrıştırılır ve
+    NaN marjin tamponu `avail < IM + NaN` karşılaştırmasını her zaman
+    False yapardı → hesap-seviyesi marjin kontrolleri SESSİZ GEÇERDİ
+    (fail-OPEN). Sonlu olmayan ve minimum altındaki değerler None
+    döner (kapı güvenli varsayılan BLOCK üretir); AccountRiskGate
+    kurucusu AYNI doğrulamayı bağımsız yapar (savunma derinliği)."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        v = float(raw)
+    except ValueError:
+        _cfg_log(log, name, "sayı değil")
+        return None
+    if not math.isfinite(v):
+        _cfg_log(log, name, "sonlu değil (NaN/Infinity)")
+        return None
+    if minimum is not None and v < minimum:
+        _cfg_log(log, name, f"minimum {minimum} altında")
+        return None
+    return v
 
 
 def _load_t0(db_path):
@@ -194,36 +252,19 @@ def main():
     # Öneriler (dayanak canary_account_risk_gate docstring):
     #   CANARY_ACCOUNT_MAX_AGE_MS=30000, CANARY_ACCOUNT_MARGIN_BUFFER_USDT=50
     # (görev §3: öneri operatör onayı OLMADAN canlı ayara YAZILMAZ)
-    def _cfg_int(name):
-        raw = os.environ.get(name)
-        if raw is None or raw.strip() == "":
-            return None
-        try:
-            return int(raw)
-        except ValueError:
-            lc._log("live_orders.jsonl", {
-                "t": int(time.time() * 1000), "kind": "ACCOUNT_GATE_CONFIG",
-                "error": f"{name} tamsayı değil — None (BLOCK varsayılanı)"})
-            return None
-
-    def _cfg_float(name):
-        raw = os.environ.get(name)
-        if raw is None or raw.strip() == "":
-            return None
-        try:
-            return float(raw)
-        except ValueError:
-            lc._log("live_orders.jsonl", {
-                "t": int(time.time() * 1000), "kind": "ACCOUNT_GATE_CONFIG",
-                "error": f"{name} sayı değil — None (BLOCK varsayılanı)"})
-            return None
+    # AŞAMA 4 (S4-A): modül-seviyesi doğrulayıcılar NaN/±Infinity/
+    # negatif eşiği REDDEDER (None → BLOCK) ve gerekçeyi kayda yazar.
+    _cfg_event_log = lambda rec: lc._log("live_orders.jsonl", rec)  # noqa: E731
 
     gate = AccountRiskGate(
         BinanceHttpTransport(key, secret),
         brackets_by_symbol=liq.brackets,   # kurulumda fetch edildi (ekstra çağrı YOK)
         client_prefix=CLIENT_PREFIX,
-        max_age_ms=_cfg_int("CANARY_ACCOUNT_MAX_AGE_MS"),
-        margin_buffer_usdt=_cfg_float("CANARY_ACCOUNT_MARGIN_BUFFER_USDT"))
+        max_age_ms=_cfg_int("CANARY_ACCOUNT_MAX_AGE_MS", log=_cfg_event_log,
+                            minimum=0),
+        margin_buffer_usdt=_cfg_float(
+            "CANARY_ACCOUNT_MARGIN_BUFFER_USDT", log=_cfg_event_log,
+            minimum=0))
     lc.rm.account_gate = gate
     lc._log("live_orders.jsonl", {
         "t": int(time.time() * 1000), "kind": "ACCOUNT_GATE_ATTACHED",

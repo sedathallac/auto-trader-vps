@@ -49,6 +49,8 @@ BAĞLANTI: canary_risk.RiskManager.check_order başında çağrılır
 OrderRejected(AG_* nedenleri) → try_entry REJECTED olarak KAYDEDER
 (denetim izi live_orders.jsonl'de).
 """
+import json
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -71,6 +73,10 @@ AG_BRACKETS_MISSING = "AG_BRACKETS_MISSING"
 AG_INSUFFICIENT_AVAILABLE_BALANCE = "AG_INSUFFICIENT_AVAILABLE_BALANCE"
 AG_PROJECTED_MAINT_MARGIN = "AG_PROJECTED_MAINT_MARGIN"
 AG_EVALUATION_ERROR = "AG_EVALUATION_ERROR"
+# AŞAMA 4 (P1) 2026-11-28: yapılandırılmış ama GEÇERSİZ eşik (NaN/
+# Infinity/negatif) — değer güvenli varsayılan BLOCK'a çevrilir ve
+# operatöre görünür kalır (sessiz düzelme YOK).
+AG_CONFIG_INVALID = "AG_CONFIG_INVALID"
 
 
 @dataclass(frozen=True)
@@ -83,6 +89,65 @@ class AccountGateDecision:
     def to_safe_dict(self) -> dict:
         return {"passed": self.passed, "reasons": list(self.reasons),
                 "warnings": list(self.warnings), "audit": self.audit}
+
+    # AŞAMA 4 (S4-B): kalıcılık/güvenlik — kararın KATI JSON kaydı.
+    # NaN/Infinity float'lar JSON standardında GEÇERSİZDİR (json.dumps
+    # allow_nan=False ValueError; katı ayrıştırıcılar reddeder) → etiketli
+    # string'e dönüştürülür (bilgi kaybı YOK, değer bozulmaz). Kimlik
+    # bilgisi/transport alanı audit'te YOKTUR (test ile doğrulanır).
+    def safe_json(self) -> str:
+        return json.dumps(
+            {"passed": self.passed, "reasons": list(self.reasons),
+             "warnings": list(self.warnings),
+             "audit": _json_safe(self.audit)},
+            ensure_ascii=False, allow_nan=False)
+
+
+def _json_safe(v):
+    """Değeri katı-JSON-güvenli biçime dönüştür (NaN/Infinity → etiket)."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return "NaN" if math.isnan(v) else (
+            "Infinity" if v > 0 else "-Infinity")
+    if isinstance(v, dict):
+        return {str(k): _json_safe(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_json_safe(x) for x in v]
+    return v
+
+
+def sanitize_gate_config(max_age_ms, margin_buffer_usdt):
+    """AŞAMA 4 (S4-A): eşik değerlerini kurucu katmanında doğrula.
+
+    Geçersiz değer (NaN/±Infinity/negatif/yanlış tip; True==1 sahte-
+    tamsayı DAHİL) → None (yapılandırılmamış → güvenli varsayılan BLOCK)
+    + makinece okunabilir AG_CONFIG_INVALID nedeni. Dönüş:
+    (max_age_ms, margin_buffer_usdt, config_invalid_reasons).
+
+    Kusur (kaynakta doğrulandı): NaN tampon `avail < IM + NaN` her zaman
+    False üretir → İKİ marjin kontrolü de sessiz GEÇERDİ (fail-OPEN);
+    negatif tampon kontrolü etkisizleştirir. Runner ayrıştırıcısı düzeltildi
+    (canary_runner._cfg_*) ama kapı KENDİ SINIRINI SAVUNUR — doğrudan
+    kurulum yolları da korunur (savunma derinliği)."""
+    invalid: List[str] = []
+    if max_age_ms is not None:
+        if (not isinstance(max_age_ms, int) or isinstance(max_age_ms, bool)
+                or max_age_ms < 0):
+            invalid.append(f"{AG_CONFIG_INVALID}:max_age_ms={max_age_ms!r} "
+                           "(tamsayı ms >= 0 beklenir — geçersiz konfig "
+                           "güvenli varsayılan BLOCK'a çevrildi)")
+            max_age_ms = None
+    if margin_buffer_usdt is not None:
+        ok = (isinstance(margin_buffer_usdt, (int, float))
+              and not isinstance(margin_buffer_usdt, bool)
+              and math.isfinite(float(margin_buffer_usdt))
+              and float(margin_buffer_usdt) >= 0)
+        if not ok:
+            invalid.append(
+                f"{AG_CONFIG_INVALID}:margin_buffer_usdt="
+                f"{margin_buffer_usdt!r} (sonlu >= 0 USDT beklenir — "
+                "geçersiz konfig güvenli varsayılan BLOCK'a çevrildi)")
+            margin_buffer_usdt = None
+    return max_age_ms, margin_buffer_usdt, tuple(invalid)
 
 
 def _bracket_for(brackets: List[dict], notional: float) -> Optional[dict]:
@@ -119,8 +184,10 @@ class AccountRiskGate:
         self.transport = transport
         self.brackets_by_symbol = brackets_by_symbol or {}
         self.client_prefix = client_prefix
-        self.max_age_ms = max_age_ms
-        self.margin_buffer_usdt = margin_buffer_usdt
+        # AŞAMA 4 (S4-A): geçersiz eşik → None (BLOCK) + görünür neden
+        (self.max_age_ms, self.margin_buffer_usdt,
+         self.config_invalid) = sanitize_gate_config(
+            max_age_ms, margin_buffer_usdt)
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
 
     # -- yardımcılar --
@@ -146,6 +213,12 @@ class AccountRiskGate:
         audit: dict = {"t": now_ms, "kind": "ACCOUNT_GATE_DECISION",
                        "symbol": symbol, "direction": direction,
                        "notional": notional}
+        # AŞAMA 4 (S4-A): kurucuda geçersizleşen eşikler kararın kendisini
+        # BLOCK eder (None muamelesi → yapılandırılmamış nedenleri de
+        # tetikler) ve denetim kaydında görünür kalır.
+        if self.config_invalid:
+            reasons.extend(self.config_invalid)
+            audit["config_invalid"] = list(self.config_invalid)
 
         try:
             baseline = self._baseline()
@@ -204,6 +277,23 @@ class AccountRiskGate:
                     f"AG_UNKNOWN_LEVERAGE:{','.join(unk_lev)} — pozisyon "
                     "kaldıraçı BİLİNMEYOR (kaynak satırda alan yok); "
                     "kaldıraça bağlı hiçbir hesap None'ı 0 saymaz")
+        # GÖREV 2026-11-27 kusur 2b: V3 account satırı entryPrice DA
+        # taşımaz → None = BİLİNMEYOR. Parse ÇÖKMEZ (baseline tamam
+        # kalır) ama bilinmezlik DENETİMDE GÖRÜNÜR (sessiz geçiş yok);
+        # fiyata bağlı hiçbir hesap None'ı 0/varsayılan saymaz.
+        if inv_positions or baseline.positions_from_account_v3 is not None:
+            v3_positions = baseline.positions_from_account_v3.non_flat() \
+                if baseline.positions_from_account_v3 is not None else []
+            unk_ep = sorted(
+                {p.symbol for p in (*tuple(inv_positions or ()),
+                                    *tuple(v3_positions or ()))
+                 if p.entryPrice is None})
+            if unk_ep:
+                audit["positions_with_unknown_entry_price"] = unk_ep
+                warnings.append(
+                    f"AG_UNKNOWN_ENTRY_PRICE:{','.join(unk_ep)} — pozisyon "
+                    "giriş fiyatı BİLİNMEYOR (V3 kaynak satırda alan yok); "
+                    "fiyata bağlı hiçbir hesap None'ı 0 saymaz")
 
         # --- B: tam envanter + sahiplik ---
         if rm is not None:
