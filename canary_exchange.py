@@ -50,6 +50,21 @@ BASE_URL = "https://fapi.binance.com"
 # Binance hata kodları (dokümante semantikler)
 CODE_UNKNOWN_ORDER = -2011        # cancel/fill yarışı: emir zaten yok (doldu/iptal)
 CODE_IMMEDIATELY_TRIGGER = -2021  # "Order would immediately trigger"
+CODE_TIMESTAMP_RECVWINDOW = -1021  # timestamp, recvWindow dışında (reddedildi)
+
+# AŞAMA 7 (2026-11-28) ağ dayanıklılığı sabitleri:
+#  - GET transport retry: geçici ağ/5xx hatasında sınırlı yeniden deneme.
+#    POST/DELETE (mutating) ASLA transport-seviyesinde yeniden denenmez
+#    (§2.3 UnknownResult — körlemesine yeniden POST mükerrer emir üretir).
+#  - rate-limit soğuması: Binance futures general-info (DOC): 418 = 429
+#    sonrası istek göndermeye devam eden IP'nin auto-ban'ı; ban 2dk-3gün
+#    ölçeklenir → ban penceresinde istek göndermek BAN'I UZATIR. Retry-After
+#    dokümante DEĞİLDİR (INSUFFICIENT EVIDENCE): varsa saygı duyulur (üst
+#    sınır 600s), yoksa belgelenen asgari ban süresi 120s varsayılır.
+PUBLIC_GET_RETRY_ATTEMPTS = 3
+PUBLIC_GET_RETRY_BACKOFF_S = 1.0
+RATE_LIMIT_COOLDOWN_MS_DEFAULT = 120_000
+RATE_LIMIT_COOLDOWN_MS_CAP = 600_000
 
 
 class ExchangeError(Exception):
@@ -96,13 +111,15 @@ class BinanceFuturesClient:
 
     def __init__(self, api_key: str, api_secret: str,
                  base_url: str = BASE_URL, timeout: float = 10.0,
-                 session=None, clock_ms=None):
+                 session=None, clock_ms=None, sleep=None):
         self.api_key = api_key
         self.api_secret = api_secret
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.session = session or requests.Session()
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+        self._sleep = sleep or time.sleep
+        self._rate_cooldown_until_ms = 0
 
     # ---- imza + tek ağ çıkışı ------------------------------------------------
     def _sign(self, params: dict) -> str:
@@ -111,8 +128,63 @@ class BinanceFuturesClient:
                        hashlib.sha256).hexdigest()
         return f"{qs}&signature={sig}"
 
+    def _enter_rate_cooldown(self, r):
+        """AŞAMA 7 (S7-B): 429/418 sonrası soğuma. Ban penceresinde istek
+        göndermek ban'ı UZATIR (doc) — soğuma boyunca GET ağa ÇIKMAZ."""
+        ms = RATE_LIMIT_COOLDOWN_MS_DEFAULT
+        try:
+            ra = float(r.headers.get("Retry-After"))
+            if ra > 0:
+                ms = min(ra * 1000.0, float(RATE_LIMIT_COOLDOWN_MS_CAP))
+        except (TypeError, ValueError):
+            pass
+        self._rate_cooldown_until_ms = max(
+            self._rate_cooldown_until_ms,
+            self._clock_ms() + ms)
+
+    def _check_rate_cooldown(self):
+        remaining = self._rate_cooldown_until_ms - self._clock_ms()
+        if remaining > 0:
+            raise ExchangeUnavailable(
+                f"rate-limit cooldown: {remaining}ms kaldı "
+                f"(429/418 sonrası geri çekilme — ban penceresinde "
+                f"istek göndermek ban'ı uzatır)")
+
     def _request(self, http_method: str, path: str, params: Optional[dict],
                  signed: bool, mutating: bool):
+        """Tek ağ çıkışı — retry politika katmanı.
+
+        AŞAMA 7 (S7-A/S7-C): mutating OLMAYAN (GET) istekler geçici
+        hatalarda sınırlı transport retry alır (ağ/5xx); imzalı GET'ler
+        HER denemede TAZE timestamp'imzalanır (-1021 saat kayması kendi
+        kendine iyileşir). mutating (POST/DELETE) ASLA transport-
+        seviyesinde yeniden denenmez — §2.3 UnknownResult sözleşmesi.
+        POST/DELETE soğumayı BYPASS eder: istemci-tarafı emir bloğu YOK
+        (ban varsa borsa zaten reddeder — mevcut fail-closed korunur)."""
+        if mutating:
+            return self._request_once(http_method, path, params,
+                                      signed, mutating)
+        for attempt in range(1, PUBLIC_GET_RETRY_ATTEMPTS + 1):
+            self._check_rate_cooldown()   # soğuma retry tüketMEZ — hemen yükselir
+            try:
+                return self._request_once(http_method, path, params,
+                                          signed, mutating)
+            except BinanceApiError as e:
+                # -1021 = istek REDDEDİLDİ (uygulanmadı); imzalı GET
+                # salt-okunur → taze timestamp'le tekrar GÜVENLİ
+                if e.code == CODE_TIMESTAMP_RECVWINDOW and \
+                        attempt < PUBLIC_GET_RETRY_ATTEMPTS:
+                    continue
+                raise
+            except ExchangeUnavailable as e:
+                if attempt < PUBLIC_GET_RETRY_ATTEMPTS:
+                    self._sleep(PUBLIC_GET_RETRY_BACKOFF_S)
+                    continue
+                raise e
+        raise ExchangeUnavailable(f"{http_method} {path}: retry tükendi")
+
+    def _request_once(self, http_method: str, path: str,
+                      params: Optional[dict], signed: bool, mutating: bool):
         params = dict(params or {})
         if signed:
             params["timestamp"] = self._clock_ms()
@@ -137,6 +209,10 @@ class BinanceFuturesClient:
                 raise UnknownResult(http_method, path, cid, e)
             raise ExchangeUnavailable(f"{http_method} {path}: "
                                       f"{type(e).__name__}: {e}")
+        if r.status_code in (429, 418):
+            # AŞAMA 7 (S7-B): rate limit — soğumaya gir (aşağıda istisna
+            # yükselir; hata gövdesi ASLA veri gibi döndürülMEZ)
+            self._enter_rate_cooldown(r)
         if r.status_code >= 500:
             # sunucu hatası: GET → uygulanmadı; POST → belirsiz
             if mutating:
@@ -154,6 +230,10 @@ class BinanceFuturesClient:
         if isinstance(body, dict) and "code" in body and "msg" in body \
                 and r.status_code >= 400:
             raise BinanceApiError(body["code"], body["msg"])
+        if r.status_code in (429, 418):
+            # code/msg taşımayan rate-limit gövdesi — veri DEĞİL, hata
+            raise BinanceApiError(-1003, f"HTTP {r.status_code} rate "
+                                         f"limit (cooldown'e girildi)")
         return body
 
     # ---- public -----------------------------------------------------------
