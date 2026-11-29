@@ -8,10 +8,12 @@ adaylarını GÜVENLİ şekilde okuması için tek nokta:
 
   - BRAIN_DB yalnız SALT-OKUNUR açılır (mode=ro — execution beynin
     araştırma belleğine ASLA yazmaz).
-  - Karar kimliği decision_id = "BR{cycle_id}:{symbol}:{direction}" —
-    beynin prediction_records satırından (cycle_id, symbol, direction)
-    deterministik türetilir; aynı karar ikinci kez emir ÜRETEMEZ
-    (canary_live brainsig:{decision_id} dedup anahtarı).
+  - Karar kimliği decision_id = "BR{decision_bar_open_ts}:{symbol}:
+    {direction}" — beynin prediction_records satırından (ts → karar barı
+    açılışı, symbol, direction) deterministik türetilir; aynı karar ikinci
+    kez emir ÜRETEMEZ (canary_live brainsig:{decision_id} dedup anahtarı).
+    AŞAMA 3 (2026-11-28): kimlik cycle'e DEĞİL karar barına bağlıdır —
+    beyin aynı barı yeni döngüde yeniden tararsa kimlik DEĞİŞMEZ.
   - Tazelik: son döngünün yaşı max_age_ms'i aşarsa aday YOK
     (fail-closed — beyin ayakta değilse execution giriş yapmaz).
   - model_version doğrulaması: beklenen sürüm uyuşmazsa aday YOK
@@ -43,6 +45,27 @@ SIGNAL_SOURCE_BRAIN = "BRAIN_PRIMARY"    # yeni beyin ana sinyal kaynağı
 # eskiyse beyin ayakta DEĞİL sayılır → aday YOK (fail-closed).
 DEFAULT_MAX_AGE_MS = 5 * 3600 * 1000
 
+# AŞAMA 3 (P1) 2026-11-28 — karar kimliği BAR bazlıdır (cycle DEĞİL):
+# beyin taraması bar kapanışı+60s'de yapılır ve kayıt ts'si (değerlendirme
+# anı) aynı bar penceresi içinde kalır → karar barının AÇILIŞI
+# (ts // BAR_MS − 1) * BAR_MS'den türetilir. Beyin servisi aynı bar
+# penceresinde restart edip SON KAPANMIŞ BARI YENİDEN tararsa (yeni
+# cycle_id) aynı ekonomik karar AYNI kimliği üretir → mükerrer emir
+# koruması cycle değişiminde DELİNMEZ. Yeni bar → yeni kimlik (yeni
+# karar). Tarama-cycling arası gecikme bir tam barı aşarsa türetim bir
+# bar kayabilir — bu durumda kimlik yine deterministiktir (aynı ts →
+# aynı kimlik) ve tazelik kapısı (5h) pencereyi sınırlar.
+BAR_MS = 4 * 3600 * 1000
+
+
+def decision_bar_open_ts_for(ts: int) -> int:
+    """Kayıt ts'sinden (değerlendirme anı) karar barının AÇILIŞ ts'si.
+    ts<=0 (bozuk/eksik kayıt) → 0 (kimlik yine deterministik)."""
+    ts = int(ts or 0)
+    if ts <= 0:
+        return 0
+    return ((ts // BAR_MS) - 1) * BAR_MS
+
 # ---- fail-closed ret kodları (BA_ = brain adapter) --------------------------
 BA_DB_MISSING = "BA_DB_MISSING"
 BA_DB_ERROR = "BA_DB_ERROR"
@@ -54,11 +77,15 @@ BA_CYCLE_NO_TRADE = "BA_CYCLE_NO_TRADE"
 DEFAULT_DB = "/var/lib/futures-canary-brain/brain.db"
 
 
-def decision_id_for(cycle_id: int, symbol: str, direction: int) -> str:
-    """Beyin kaydından deterministik karar kimliği. Aynı (döngü, sembol,
-    yön) üçlüsü her zaman aynı kimliği üretir — mükerrer emir korumasının
-    çapasıdır ve beynin prediction_records satırına birebir izlenebilir."""
-    return f"BR{int(cycle_id)}:{symbol}:{int(direction)}"
+def decision_id_for(decision_bar_open_ts: int, symbol: str,
+                    direction: int) -> str:
+    """Beyin kaydından deterministik karar kimliği. Kimlik KARAR BARININ
+    AÇILIŞINA bağlıdır (AŞAMA 3 — cycle_id DEĞİL): aynı (bar, sembol, yön)
+    üçlüsü her zaman aynı kimliği üretir; beyin aynı barı yeni döngüde
+    yeniden tarasa da kimlik DEĞİŞMEZ → mükerrer emir korumasının çapası.
+    Beynin prediction_records satırına (cycle_id, symbol, direction, ts)
+    üzerinden izlenebilir."""
+    return f"BR{int(decision_bar_open_ts)}:{symbol}:{int(direction)}"
 
 
 @dataclass(frozen=True)
@@ -83,6 +110,10 @@ class BrainDecision:
     price: Optional[float]
     sizing: Optional[dict]            # canary_brain_sizing çıktısı (tam)
     record: dict                      # tam beyin kaydı (provenance/audit)
+    # AŞAMA 3 (P1): karar barının açılışı — kimlik + T0 kapısı bu alan
+    # üzerinden kurulur (değerlendirme anı ts DEĞİL). Varsayılan 0 yalnız
+    # geriye dönük doğrudan-kurulum uyumu içindir; adapter her zaman yazar.
+    decision_bar_open_ts: int = 0
 
 
 class BrainDecisionSource:
@@ -154,10 +185,13 @@ class BrainDecisionSource:
             except (TypeError, ValueError):
                 continue          # bozuk kayıt işlenmez (fail-closed)
             sizing = rec.get("sizing") or None
+            # AŞAMA 3: kimlik karar barının açılışından (cycle'den DEĞİL)
+            bar_open = decision_bar_open_ts_for(rec.get("ts"))
             out.append(BrainDecision(
-                decision_id=decision_id_for(cycle_id, symbol, direction),
+                decision_id=decision_id_for(bar_open, symbol, direction),
                 symbol=symbol, direction=int(direction),
                 ts=int(rec.get("ts") or 0), cycle_id=int(cycle_id),
+                decision_bar_open_ts=bar_open,
                 model_version=str(rec.get("model_version") or ""),
                 expected_net_return_pct=rec.get("expected_net_return_pct"),
                 expected_transaction_costs_pct=rec.get(

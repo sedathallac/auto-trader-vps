@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary, prime,
                                  open_one, loss_mark, T0)
+from tests.blok28_1_stopfire import arm_triggered_stop, enrich_user_trades
 
 BAR = 4 * 3600 * 1000
 from canary_live import WorkerLockHeld
@@ -151,6 +152,13 @@ class LoopTests(unittest.TestCase):
         # stop 95.10), bütçe boşalınca giriş SERBEST
         self.clock.advance(10_000)
         self.ex.set_mark("ETHUSDT", 95.05)
+        # AŞAMA 10 fixture onarımı (2026-11-29): stop risk_tick içinde
+        # tetiklenir; kapanışın userTrades kanıtı (orderId/positionSide)
+        # ve actualOrderId zinceri sahne dışı kalırsa defter OPEN kalır,
+        # bütçe boşalmaz ve ikinci giriş bloke kalırdı — bkz.
+        # tests/blok28_1_stopfire.py
+        enrich_user_trades(self.ex)
+        arm_triggered_stop(self.ex, "C281P1")
         lc2.risk_tick()
         self.assertEqual(self.ex.positions["ETHUSDT"]["positionAmt"], 0.0)
         out2 = lc2.try_entry("SOLUSDT", 1, 100.0, T0 + 3 * BAR,

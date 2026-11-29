@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary, prime,
                                  open_one, T0,
                                  stop_trigger)
+from tests.blok28_1_stopfire import arm_triggered_stop
 
 BAR = 4 * 3600 * 1000
 
@@ -205,6 +206,11 @@ class OutageTests(unittest.TestCase):
         self.ex.outage = False
         self.clock.advance(10_000)
         self.ex.set_mark("ETHUSDT", 95.03)
+        # AŞAMA 10 fixture onarımı (2026-11-29): kör dönemde tetiklenen
+        # stop'un actualOrderId + sorgulanabilir FILLED bağlı emri (gerçek
+        # Binance sözleşmesi) sahne dışı kalırsa nihai koruma durumu
+        # CLEANUP_PENDING'e takılırdı — bkz. tests/blok28_1_stopfire.py
+        arm_triggered_stop(self.ex, "C281P1")
         cyc = self.lc.risk_tick()
         pos = self.lc.rm._pos(rec["pos_id"])
         self.assertEqual(pos["status"], "CLOSED")   # stop fill'den çözüldü
