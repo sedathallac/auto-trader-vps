@@ -108,6 +108,30 @@ CALIBRATION_8SYM = {
     },
 }
 
+# EK AŞAMA E (S4) 2026-11-29 — getiri tabanı sözleşmesi (KANITLI, gizli
+# varsayım DEĞİL): ~/blok32-calibration/calibrate.py üretim formülü
+#     net_usdt = (gross - (2*COST_SIDE + COST_FUND_BAR*hold)) * 99
+#     metrics()['exp'] = mean(net_usdt)
+# yani 'exp' alanı KOMİSYON+SLIPPAGE+FUNDING SONRASI (NET) değerdir; sayısal
+# kanıt: exp*n = net (ör. OOS LONG 44*1.604=70.58=result.json 'net'). Canary
+# maliyet parametreleri kalibrasyonunkiyle BİREBİR ÖRTÜŞÜR (TAKER_FEE_PCT
+# 0.05 + SLIPPAGE_FLOOR_PCT 0.03 = COST_SIDE 0.08%/yön; FUNDING_FLOOR_PER_BAR
+# 0.005 = COST_FUND_BAR) → evaluate()'deki roundtrip_cost_pct çıkarması aynı
+# maliyeti İKİNCİ KEZ düşer (LONG OOS: 1.604-1.0315=0.5725). Bu bilinçli
+# ekstra konservatif tampondur; davranış bu aşamada DEĞİŞTİRİLMEDİ —
+# tekilleştirme operatör kararıdır (rapor:
+# ~/canary-stage-s4-calibration-return-basis-20261129.md).
+CALIBRATION_RETURN_BASIS = "NET_OF_COSTS"
+CALIBRATION_SOURCE = {
+    "path": "~/blok32-calibration/result.json",
+    "sha256": "ae9bc3924b81d7f2363bc2c06c8b49dbbc5fdd56a0de5ab1bfaee4310e873df9",
+    "generated_utc": "2026-11-25",
+    "formula": "exp = mean((gross - (2*COST_SIDE + COST_FUND_BAR*hold)) * 99)",
+    "return_basis": CALIBRATION_RETURN_BASIS,
+    "units": "USDT/islem @ 99 USDT notional (~%-nokta)",
+    "cost_scope": "2*(komisyon 0.05% + slippage 0.03%) + funding 0.005%/bar * hold",
+}
+
 
 def calibration_confidence(direction: int) -> float:
     """OOS kanıt gücü ölçeği [0,1] = nokta beklenti / CI üst sınırı.
@@ -392,6 +416,10 @@ class BrainScanner:
         hold_bars = cal["oos_hold_bars"]
         costs = roundtrip_cost_pct(spread_pct, rate, hold_bars)
         slip = slippage_estimate_pct(spread_pct)
+        # EK AŞAMA E (S4): 'gross' yerel adı yanıltıcıdır — alan NET tabanlı
+        # (CALIBRATION_RETURN_BASIS; maliyetler kalibrasyonda zaten düşülmüş).
+        # Aşağıdaki çıkarma aynı maliyeti ikinci kez düşer (bilinçli ek
+        # konservatif tampon; davranış korundu — tekilleştirme operatör kararı).
         gross = cal["oos_expectancy_pct"]             # %-nokta (alan tahmini)
         net = (gross - costs) if costs is not None else None
         uncertainty = calibration_uncertainty_pct(direction)
