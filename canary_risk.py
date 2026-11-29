@@ -254,70 +254,105 @@ class RiskManager:
         close_position doğrudan çağrılır.
 
         B.1 İŞ 4: account_gate bağlıysa hesap-seviyesi CROSS kontrolü
-        KİLİT DIŞINDA önce yapılır (ağ çağrısı rm kilidini bloklamaz;
+        KİLİT DIŞINDA yapılır (ağ çağrısı rm kilidini bloklamaz;
         RLock reentrant olduğundan submit_order içinden de güvenli).
         Kapı BLOCK → OrderRejected(AG_* nedenleri) — denetim izi
-        try_entry tarafından live_orders.jsonl'ye yazılır."""
+        try_entry tarafından live_orders.jsonl'ye yazılır.
+        AŞAMA 4 (S4-B) 2026-11-28: kapı kararının TAM denetim kaydı
+        (bakiye/bracket/envanter/güncellik kanıtı) artık kalıcıdır —
+        risk_events tablosuna ACCOUNT_GATE_BLOCK / ACCOUNT_GATE_PASS
+        olarak katı JSON ile yazılır (NaN/Infinity etiketlenir; kimlik
+        bilgisi içermez — canary_account_risk_gate.safe_json).
+
+        EK AŞAMA C (K3) 2026-11-29 — sıralama YEREL-ÖNCE: eski kod
+        hesap kapısının 7 isteklik REST baseline'ını YEREL kontrollerden
+        ÖNCE çekiyordu; yerel koşullardan zaten reddedilecek her aday
+        için gereksiz REST ağırlığı harcanıyordu. Yeni akış: (1) ucuz
+        yerel kontroller (kilit altında, ağ YOK), (2) AccountGate — SON
+        güvenlik kapısı (fail-closed; kilit dışında), (3) REST
+        gecikmesi boyunca yerel durum değişmiş olabilir → yerel
+        kontroller YENİDEN uygulanır (TOCTOU). Kapı ATLANMAZ, fail-open
+        YOK; risk limitleri değişmedi. Snapshot cache bilinçli
+        eklenmedi (gerekçe: aşama raporu
+        ~/canary-stage-k3-account-gate-request-budget-20261129.md)."""
         now_ms = now_ms or int(time.time() * 1000)
+        # 1) ucuz yerel kontroller — ağ YOK (K3: reddedilecek aday için
+        # REST harcaması engellenir)
+        with self._lock:
+            self._check_order_local(symbol, direction, notional, now_ms)
+        # 2) AccountGate — SON güvenlik kapısı (kilit dışında, fail-closed)
         if self.account_gate is not None:
             decision = self.account_gate.evaluate(
                 symbol=symbol, direction=direction, notional=notional,
                 rm=self, now_ms=now_ms)
+            self._event("ACCOUNT_GATE_BLOCK" if not decision.passed
+                        else "ACCOUNT_GATE_PASS", decision.safe_json())
             if not decision.passed:
                 raise OrderRejected(
                     "ACCOUNT_GATE " + " | ".join(decision.reasons))
+        # 3) REST süresi boyunca defter değişebilir (başka giriş/fill) —
+        # yerel kontroller nihai olarak YENİDEN uygulanır (TOCTOU:
+        # stale ara durumla ikinci emir gönderilmez)
         with self._lock:
-            # 8: hesap yapılamıyorsa emir YOK — her None rettir
-            total_loss = self.total_net_loss(now_ms)
-            if total_loss is None:
-                raise OrderRejected("FAIL_CLOSED: zarar hesabı yapılamıyor "
-                                    "(mark yok/stale veya veri eksik)")
-            total_notional = self.total_notional(now_ms)
-            if total_notional is None:
-                raise OrderRejected("FAIL_CLOSED: notional hesaplanamıyor "
-                                    "(mark yok/stale)")
-            # 5: toplam zarar sınırı
-            if total_loss >= MAX_CANARY_NET_LOSS:
-                self._halt(f"toplam net zarar {total_loss:.4f} >= "
-                           f"{MAX_CANARY_NET_LOSS}")
-                raise OrderRejected("CANARY_RISK_HALTED: toplam net zarar "
-                                    f"-{total_loss:.4f} USDT (sınır -10)")
-            if self.status == STATUS_HALTED:
-                raise OrderRejected("CANARY_RISK_HALTED (kalıcı; yalnız "
-                                    "operatör onayıyla sıfırlanır)")
-            # 1: pozisyon sayısı
-            opens = self.open_positions()
-            existing = [p for p in opens if p["symbol"] == symbol]
-            if not existing and len(opens) >= MAX_OPEN_POSITIONS:
-                raise OrderRejected(f"pozisyon sınırı: {len(opens)} açık, "
-                                    "üçüncü pozisyona izin YOK")
-            # 2: pozisyon notional (100 USDT notional — marjin değil)
-            if notional > MAX_POSITION_NOTIONAL + 1e-9:
-                raise OrderRejected(f"pozisyon notional {notional:.2f} > "
-                                    f"{MAX_POSITION_NOTIONAL} USDT")
-            # 3: toplam notional — güncel fiyatla (yeni/açıcı notional
-            # her durumda eklenir: yeni sembol VE mevcut pozisyon büyütme)
-            proj = total_notional + notional
-            if proj > MAX_TOTAL_NOTIONAL + 1e-9:
-                raise OrderRejected(f"toplam notional {proj:.2f} > "
-                                    f"{MAX_TOTAL_NOTIONAL} USDT")
-            # 4: hedef pozisyonun kendi zarar sınırı (yeni risk alma yasağı)
-            for p in existing:
-                l = self.position_net_loss(p, now_ms)
-                if l is None:
-                    raise OrderRejected("FAIL_CLOSED: mevcut pozisyon zararı "
-                                        "hesaplanamıyor")
-                if l >= MAX_POSITION_NET_LOSS:
-                    raise OrderRejected(f"{symbol} pozisyon net zararı "
-                                        f"-{l:.4f} ≥ -5: bu pozisyon için "
-                                        "yeni risk YOK (SAFE_EXIT)")
-            # mark freshness bu sembol için de şart (fill fiyatı doğrulaması)
-            if self._mark(symbol, now_ms) is None:
-                raise OrderRejected(f"FAIL_CLOSED: {symbol} mark yok/stale "
-                                    f">{MARK_STALE_S:.0f}s")
-            return {"allowed": True, "open_positions": len(opens),
-                    "total_notional": round(total_notional, 4),
-                    "total_net_loss": round(total_loss, 4)}
+            return self._check_order_local(symbol, direction, notional,
+                                           now_ms)
+
+    def _check_order_local(self, symbol, direction, notional, now_ms):
+        """check_order'ın ucuz, salt-YEREL kontrolleri. KİLİT ALTINDA
+        çağrılmalıdır (RLock reentrant). EK AŞAMA C (K3) 2026-11-29:
+        eski check_order gövdesinden ayrıştırıldı — davranış birebir
+        korundu, yalnızca çağrılma sırası değişti (yerel-önce)."""
+        # 8: hesap yapılamıyorsa emir YOK — her None rettir
+        total_loss = self.total_net_loss(now_ms)
+        if total_loss is None:
+            raise OrderRejected("FAIL_CLOSED: zarar hesabı yapılamıyor "
+                                "(mark yok/stale veya veri eksik)")
+        total_notional = self.total_notional(now_ms)
+        if total_notional is None:
+            raise OrderRejected("FAIL_CLOSED: notional hesaplanamıyor "
+                                "(mark yok/stale)")
+        # 5: toplam zarar sınırı
+        if total_loss >= MAX_CANARY_NET_LOSS:
+            self._halt(f"toplam net zarar {total_loss:.4f} >= "
+                       f"{MAX_CANARY_NET_LOSS}")
+            raise OrderRejected("CANARY_RISK_HALTED: toplam net zarar "
+                                f"-{total_loss:.4f} USDT (sınır -10)")
+        if self.status == STATUS_HALTED:
+            raise OrderRejected("CANARY_RISK_HALTED (kalıcı; yalnız "
+                                "operatör onayıyla sıfırlanır)")
+        # 1: pozisyon sayısı
+        opens = self.open_positions()
+        existing = [p for p in opens if p["symbol"] == symbol]
+        if not existing and len(opens) >= MAX_OPEN_POSITIONS:
+            raise OrderRejected(f"pozisyon sınırı: {len(opens)} açık, "
+                                "üçüncü pozisyona izin YOK")
+        # 2: pozisyon notional (100 USDT notional — marjin değil)
+        if notional > MAX_POSITION_NOTIONAL + 1e-9:
+            raise OrderRejected(f"pozisyon notional {notional:.2f} > "
+                                f"{MAX_POSITION_NOTIONAL} USDT")
+        # 3: toplam notional — güncel fiyatla (yeni/açıcı notional
+        # her durumda eklenir: yeni sembol VE mevcut pozisyon büyütme)
+        proj = total_notional + notional
+        if proj > MAX_TOTAL_NOTIONAL + 1e-9:
+            raise OrderRejected(f"toplam notional {proj:.2f} > "
+                                f"{MAX_TOTAL_NOTIONAL} USDT")
+        # 4: hedef pozisyonun kendi zarar sınırı (yeni risk alma yasağı)
+        for p in existing:
+            l = self.position_net_loss(p, now_ms)
+            if l is None:
+                raise OrderRejected("FAIL_CLOSED: mevcut pozisyon zararı "
+                                    "hesaplanamıyor")
+            if l >= MAX_POSITION_NET_LOSS:
+                raise OrderRejected(f"{symbol} pozisyon net zararı "
+                                    f"-{l:.4f} ≥ -5: bu pozisyon için "
+                                    "yeni risk YOK (SAFE_EXIT)")
+        # mark freshness bu sembol için de şart (fill fiyatı doğrulaması)
+        if self._mark(symbol, now_ms) is None:
+            raise OrderRejected(f"FAIL_CLOSED: {symbol} mark yok/stale "
+                                f">{MARK_STALE_S:.0f}s")
+        return {"allowed": True, "open_positions": len(opens),
+                "total_notional": round(total_notional, 4),
+                "total_net_loss": round(total_loss, 4)}
 
     def submit_order(self, symbol, direction, notional, entry_px, now_ms=None,
                      entry_comm=0.0):
