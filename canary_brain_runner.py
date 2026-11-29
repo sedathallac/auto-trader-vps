@@ -146,10 +146,26 @@ MARKET_SNAPSHOT_DELAY_S = 60  # bar kapanışı sonrası anlık görüntü gecik
 
 class RateScheduler:
     """Kayan 60s penceresinde ağırlık token-bucket (kontrollü polling).
-    clock/sleep enjekte edilebilir (testlerde sahte zaman)."""
+    clock/sleep enjekte edilebilir (testlerde sahte zaman).
+
+    EK AŞAMA D (K14) 2026-11-29: weight/budget doğrulaması eklendi —
+    bütçeyi aşan tek ağırlık eskiden SONSUZ sleep döngüsüne sokardı
+    (used+weight<=budget hiç doğru olamazdı); artık hızlı ValueError
+    (yapılandırma hatası açık, loglanabilir; sessiz donma YOK)."""
 
     def __init__(self, budget_per_min: int, sleep=None, clock=None):
-        self.budget = int(budget_per_min)
+        # K14: bütçe pozitif tamsayı olmalı — 0/negatif yapılandırma
+        # hatasıdır (budget=0 ile her acquire sonsuz beklerdi)
+        if isinstance(budget_per_min, bool) \
+                or not isinstance(budget_per_min, int):
+            raise ValueError(
+                f"RateScheduler: budget_per_min int olmalı "
+                f"(got {type(budget_per_min).__name__})")
+        if budget_per_min <= 0:
+            raise ValueError(
+                f"RateScheduler: budget_per_min > 0 olmalı "
+                f"(got {budget_per_min})")
+        self.budget = budget_per_min
         self._win = deque()          # (ts_ms, weight)
         self._sleep = sleep or time.sleep
         self._clock = clock or time.time
@@ -162,7 +178,26 @@ class RateScheduler:
             self._win.popleft()
 
     def acquire(self, weight: int):
-        """Ağırlık yerleştirir; bütçe aşılacaksa pencere boşalana dek bekler."""
+        """Ağırlık yerleştirir; bütçe aşılacaksa pencere boşalana dek bekler.
+
+        K14 fail-fast: weight pozitif int ve <= bütçe olmalı; değilse
+        ValueError (bekleme YOK). Geçerli ağırlıkta kayan pencere
+        davranışı değişmedi — geçerli isteklerin toplamı rate bütçesini
+        asla aşmaz."""
+        if isinstance(weight, bool) or not isinstance(weight, int):
+            raise ValueError(
+                f"RateScheduler.acquire: weight int olmalı "
+                f"(got {type(weight).__name__})")
+        if weight <= 0:
+            raise ValueError(
+                f"RateScheduler.acquire: weight > 0 olmalı (got {weight})")
+        if weight > self.budget:
+            raise ValueError(
+                "RateScheduler.acquire: CONFIGURATION ERROR — istek "
+                f"ağırlığı ({weight}) dakikalık bütçeyi ({self.budget}) "
+                "aşıyor; istek asla yerleştirilemez (eski kod burada "
+                "SONSUZ beklerdi). BRAIN_WEIGHT_BUDGET_1M / çağrı "
+                "ağırlıklarını kontrol edin.")
         while True:
             now = int(self._clock() * 1000)
             self._prune(now)
@@ -256,6 +291,19 @@ class BrainRunner:
                  session=None, sleep=None, now_ms=None):
         self.session = session or requests.Session()
         self.sched = RateScheduler(weight_budget_1m, sleep=sleep)
+        # EK AŞAMA D (K14) 2026-11-29: config compatibility — bilinen en
+        # ağır endpoint ağırlığı bütçeye sığmalı; sığmıyorsa BAŞLANGIÇTA
+        # hızlı hata (yanlış BRAIN_WEIGHT_BUDGET_1M ile sessiz donma /
+        # sonsuz bekleme YOK). acquire seviyesinde dinamik koruma da var.
+        heaviest = max(W_EXCHANGE_INFO, W_TICKER_24H, W_BOOK_TICKER,
+                       W_PREMIUM, W_KLINES_410, 5)   # 5 = imzalı balance
+        if heaviest > weight_budget_1m:
+            raise ValueError(
+                f"BrainRunner: weight_budget_1m ({weight_budget_1m}) "
+                f"bilinen en ağır endpoint ağırlığından ({heaviest}: "
+                "ticker/24hr) küçük — scheduler bu isteği asla "
+                "yerleştiremez (K14). BRAIN_WEIGHT_BUDGET_1M'i "
+                "kontrol edin.")
         # serve() döngü uykusu da enjekte edilebilir (testte sahte saat)
         self._serve_sleep = sleep or time.sleep
         self.scanner = BrainScanner(min_quote_volume_24h=min_quote_volume_24h,
