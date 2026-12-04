@@ -61,8 +61,8 @@ from canary_risk import (RiskManager, OrderRejected, MAX_OPEN_POSITIONS,
                          MARK_STALE_S, STATUS_HALTED)
 from canary_exchange import (ExchangeError, ExchangeUnavailable,
                              UnknownResult, BinanceApiError)
-from canary_liquidation import (LiquidationModel, LIQUIDATION_RISK_UNVERIFIED,
-                                round_to_tick)
+from canary_liquidation import (LiquidationModel,
+                                LIQUIDATION_RISK_UNVERIFIED)
 from h1_adapter import H1SignalEngine
 from canary_brain import (TAKER_FEE_PCT, CALIBRATION_8SYM,
                           calibration_confidence, roundtrip_cost_pct)
@@ -76,6 +76,10 @@ from canary_dynamic_sizing import (DynamicSizingParams, dynamic_size,
                                    DS_COSTS_UNAVAILABLE,
                                    DS_HELD_RISK_UNAVAILABLE,
                                    DS_MARGIN_UNVERIFIED)
+from canary_stop_risk import (contract_tolerance_usdt,
+                              position_stop_budget, protection_usable_budget,
+                              stop_applicable, stop_loss_estimate,
+                              stop_trigger_price)
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -1706,6 +1710,11 @@ class LiveCanary:
             return _ret([DS_COSTS_UNAVAILABLE +
                          ":roundtrip hesaplanamadı (spread/funding/hold)"])
         # 4) held pozisyonlar: close-out NET risk + 5.2 etiketleri
+        # AŞAMA 5.4 §4: taşınan risk yalnız ANLIK zarardan hesaplanmaz —
+        # stop'a kadar gerçekleşEBİLECEK zarar (koruma emrinin gerçek
+        # trigger'ından stop_loss_estimate) ile anlık close-out zararının
+        # EN BÜYÜĞÜ alınır. Koruma trigger'ı okunamıyorsa konservatif stop
+        # bütçesi ETİKETLE kullanılır (eksik veri → risk SIFIR SAYILMAZ).
         held = []
         for pos in self.rm.open_positions():
             loss = self.rm.position_net_loss(pos, now_ms)
@@ -1716,8 +1725,10 @@ class LiveCanary:
             cur_notional = abs(pos["units"]) * mark
             # tahmini çıkış komisyonu — taker oranı, ETİKETLİ tahmin
             loss += cur_notional * TAKER_FEE_PCT / 100.0
+            st_risk, st_note = self._held_stop_through_risk(pos)
             held.append({"symbol": pos["symbol"], "corr": None,
-                         "risk_usdt": max(0.0, loss),
+                         "risk_usdt": max(0.0, loss, st_risk),
+                         "stop_risk_note": st_note,
                          "comm_status": (pos.get("entry_comm_status")
                                          or "UNKNOWN")})
         # 5) kanıt gücü (OOS kalibrasyon — yalnız KESİNTİ yönünde)
@@ -1804,6 +1815,14 @@ class LiveCanary:
         # görev §2); hiçbir durumda operatör 100 USDT hard cap'ini aşamaz.
         # H1 yolu ve önerisiz beyin kaydı kanonik politika boyutunu kullanır.
         target_notional = CANARY_NOTIONAL * (1 - ENTRY_SIZE_BUFFER)
+        # AŞAMA 5.4: dinamik modda sizing'in stop sözleşmesi İCRA stop'una
+        # bağlanır — emir params'ı pozisyon-başı net stop-risk bütçesini
+        # (effective_risk_usdt; MAX_POSITION_NET_LOSS üst sınırıyla) taşır,
+        # _on_entry_filled bunu positions.stop_risk_usdt'ye yazar,
+        # _place_protection koruma bütçesi BU değer olur (tek sözleşme —
+        # teorik sizing riski = fiili koruma riski). FIXED modda None →
+        # koruma −5 USDT bütçe sözleşmesi (önceki davranış birebir).
+        dyn_stop_risk = None
         # AŞAMA 5.3 (2026-12-04): operatör sizing_mode=DYNAMIC_RISK onayıyla
         # equity-risk tabanlı dinamik boyutlama. Beyin önerisi ve sabit
         # politika boyutu bu modda YOK SAYILIR — motor çıktısı TEK yetkili
@@ -1831,9 +1850,31 @@ class LiveCanary:
                     f"{symbol} dinamik boyutlama red: "
                     f"{' | '.join(rec['blockers'])[:300]}")
                 return out
+            # AŞAMA 5.4 §3: stop uygulanabilirlik ÖN KONTROLÜ — hesaplanan
+            # sigma stop mesafesi güncel mark'ın yanlış tarafına düşüyorsa
+            # koruma stop'u yerleştirilemez (-2021) → pozisyon AÇMA kararı
+            # ENGELLENİR (fill-sonrası acil çıkış maliyetinden önce). Mark
+            # okunamıyorsa yerleşim anındaki borsa reddi fail-closed yolu
+            # korunur (mevcut sözleşme).
+            pre = self._stop_precheck(symbol, direction, ref_px, stop_pct,
+                                      now_ms)
+            if pre:
+                # piyasa koşulu kaynaklı → geri alınabilir engel (tazelik
+                # penceresi içinde yeniden değerlendirilir)
+                self._brain_sig_write(decision_id, BD_RETRYABLE_BLOCK, now_ms)
+                rec["result"] = "BLOCKED"
+                rec["blockers"] = [pre]
+                self._log("live_orders.jsonl", rec)
+                self.rm._event("ENTRY_BLOCKED", f"{symbol} {pre}")
+                return out
             target_notional = dyn["notional"]
-            rec["dynamic_sizing"]["effective_risk_usdt"] = \
-                dyn.get("effective_risk_usdt")
+            _er = dyn.get("effective_risk_usdt")
+            if (_er is not None and isinstance(_er, (int, float))
+                    and math.isfinite(_er) and _er > 0):
+                # hard sınır: koruma icrası MAX_POSITION_NET_LOSS'u aşamaz
+                # (motor da risk_final'i aynı tavana kısıt — çift güvence)
+                dyn_stop_risk = min(float(_er), MAX_POSITION_NET_LOSS)
+            rec["dynamic_sizing"]["effective_risk_usdt"] = _er
         elif notional is not None:
             # AŞAMA 5 (S5-A) 2026-11-28: NaN `<= 0` karşılaştırması False
             # üretir — sessizce min(nan, tavan)=nan boyutlamaya düşer ve
@@ -1910,14 +1951,18 @@ class LiveCanary:
                         "SELECT COUNT(*)+1 FROM live_orders "
                         "WHERE kind='ENTRY'").fetchone()[0]
                     cid = f"{CLIENT_PREFIX}E{seq}"
+                    _eparams = {"side": "BUY" if direction > 0 else "SELL",
+                                "quantity": qty_str,
+                                "type": "MARKET",
+                                "decision_id": decision_id,
+                                "signal_source": self.signal_source}
+                    if dyn_stop_risk is not None:
+                        # AŞAMA 5.4: stop sözleşmesi bütçesi emir kaydıyla
+                        # taşınır → fill sonrası positions.stop_risk_usdt
+                        # (_on_entry_filled). FIXED modda alan YOKTUR.
+                        _eparams["stop_risk_usdt"] = dyn_stop_risk
                     self._upsert_order(cid, "ENTRY", symbol, O_INTENT,
-                                       params={"side": "BUY" if direction > 0
-                                               else "SELL",
-                                               "quantity": qty_str,
-                                               "type": "MARKET",
-                                               "decision_id": decision_id,
-                                               "signal_source":
-                                                   self.signal_source})
+                                       params=_eparams)
                     # AŞAMA 3: INTENT deftere yazıldı → karar KALICI olarak
                     # ayrıldı (cid sahiplendi; mükerrer POST önlenir)
                     self._brain_sig_write(decision_id, BD_RESERVED_INTENT)
@@ -2336,8 +2381,19 @@ class LiveCanary:
             _o = self._order_row(cid)
             _did = (json.loads(_o["params"]).get("decision_id")
                     if _o is not None and _o.get("params") else None)
+            # AŞAMA 5.4: dinamik mod stop sözleşmesi bütçesi (emir
+            # params'ından — FIXED modda alan yok → None → koruma −5)
+            _srsk = (json.loads(_o["params"]).get("stop_risk_usdt")
+                     if _o is not None and _o.get("params") else None)
         except (TypeError, ValueError):
             _did = None
+            _srsk = None
+        # bozuk/anlamsız değer → sözleşme YOK sayılır (koruma bütçesi
+        # MAX_POSITION_NET_LOSS'a düşer — sistem hard limiti içinde kalır)
+        if (_srsk is not None
+                and (not isinstance(_srsk, (int, float))
+                     or not math.isfinite(_srsk) or _srsk <= 0)):
+            _srsk = None
         if _did:
             self._brain_sig_write(_did, BD_FILLED)
         # AŞAMA 5.2 (GÖREV 8 P0'dan taşındı) — giriş komisyonu KAYNAK
@@ -2359,7 +2415,8 @@ class LiveCanary:
         if notional > MAX_POSITION_NOTIONAL + 1e-9:
             pos_id = self.rm.open_position(symbol, direction, notional, avg,
                                            entry_ts, comm,
-                                           entry_comm_status=comm_status)
+                                           entry_comm_status=comm_status,
+                                           stop_risk_usdt=_srsk)
             self._db_execute("INSERT OR REPLACE INTO live_positions "
                             "(pos_id, symbol, protection_status, exit_status,"
                             " updated_ts) VALUES (?,?,?,?,?)",
@@ -2382,7 +2439,8 @@ class LiveCanary:
                     "OVER_LIMIT_EXIT: fill notional limiti aştı"}
         pos_id = self.rm.open_position(symbol, direction, notional, avg,
                                        entry_ts, comm,
-                                       entry_comm_status=comm_status)
+                                       entry_comm_status=comm_status,
+                                       stop_risk_usdt=_srsk)
         # AŞAMA 1 (P0): gerçek durum yazılır (kısmi fill deftere işlense bile
         # emir borsada PARTIALLY_FILLED kalabilir — taramadan düşmez)
         self._upsert_order(cid, "ENTRY", symbol,
@@ -2413,8 +2471,16 @@ class LiveCanary:
         return {"pos_id": pos_id, "result": "FILLED", "protection": prot}
 
     def _place_protection(self, pos_id, now_ms):
-        """STOP_MARKET CONDITIONAL koruma (§5). -5 USDT bütçesinden
-        triggerPrice; closePosition=true; workingType=MARK_PRICE."""
+        """STOP_MARKET CONDITIONAL koruma (§5). −5 USDT bütçesinden
+        triggerPrice; closePosition=true; workingType=MARK_PRICE.
+
+        AŞAMA 5.4: bütçe/trigger/uygulanabilirlik matematiği TEK KAYNAK
+        modüle taşındı (canary_stop_risk — birebir aynı formüller).
+        Dinamik modda pozisyonun stop_risk_usdt'si (sizing sözleşmesi)
+        bütçedir; FIXED modda/veri yoksa MAX_POSITION_NET_LOSS (önceki
+        davranış birebir). Yerleşim bağlamı (qty/bütçe/komisyon/funding/
+        tick) emir params'ına yazılır — _verify_protection_order borsadan
+        ECHO gelen trigger'ı BU sözleşmeyle yeniden doğrular."""
         pos = self.rm._pos(pos_id)
         symbol, direction = pos["symbol"], pos["direction"]
         entry, qty = pos["entry_px"], pos["units"]
@@ -2429,48 +2495,72 @@ class LiveCanary:
             self.initiate_risk_exit(pos_id, "PROTECTION_NO_POSITION")
             return {"status": P_FAILED}
         qty = abs(amt)                        # gerçek miktar (§5 adım 2-3)
-        budget = MAX_POSITION_NET_LOSS
+        # AŞAMA 5.4: koruma bütçesi — TEK sözleşme (dinamik: pozisyonun
+        # stop_risk_usdt'si; FIXED: MAX_POSITION_NET_LOSS). hard sınır
+        # her durumda MAX_POSITION_NET_LOSS (position_stop_budget).
+        budget = position_stop_budget(pos)
         funding = self._db_execute(  # rm tablosundan (aynı DB dosyası)
             "SELECT COALESCE(SUM(amount),0) FROM funding WHERE pos_id=?",
             (pos_id,)).fetchone()[0]
         fee_rate = (pos["entry_comm"] / (qty * entry)) if entry else 0
         est_exit_comm = fee_rate * qty * entry
-        usable = budget - pos["entry_comm"] - est_exit_comm + funding
+        # AŞAMA 5.4: usable formülü canary_stop_risk'ten (tek kaynak;
+        # birebir: budget − entry_comm − est_exit_comm + funding).
         # funding: cf negatif = ödenmiş → zarar; pozitif = alınmış
-        if usable <= 0:
+        ub = protection_usable_budget(budget, pos["entry_comm"],
+                                      est_exit_comm, funding)
+        if not ub["ok"]:
             self._update_live_pos(pos_id, protection_status=P_FAILED)
             self.initiate_risk_exit(pos_id, "STOP_BUDGET_YOK")
-            return {"status": P_FAILED, "note": "bütçe komisyon/funding'e "
-                    "gitti — anında çıkış"}
-        dist = usable / qty
-        raw = entry - dist if direction > 0 else entry + dist
+            return {"status": P_FAILED, "note": ub["reason"]
+                    + " — anında çıkış"}
+        usable = ub["usable"]
         f = self.filters.get(symbol) or {}
         tick = float(f.get("tickSize") or 0)
-        stop = round_to_tick(raw, tick, toward_entry=True,
-                             is_long=direction > 0)
-        if stop is None or stop <= 0:
+        # AŞAMA 5.4: trigger hesabı canary_stop_risk'ten (birebir:
+        # dist = usable/qty; entry∓dist; toward_entry yuvarlama — loss
+        # küçülür, güvenli yön). tick yok → uydurma YOK, fail-closed.
+        tr = stop_trigger_price(direction, entry, usable, qty, tick)
+        if not tr["ok"]:
             self._update_live_pos(pos_id, protection_status=P_FAILED)
             self.initiate_risk_exit(pos_id, "STOP_FIYATI_HESAPLANAMADI")
-            return {"status": P_FAILED}
+            return {"status": P_FAILED, "note": tr["reason"]}
+        stop = tr["trigger"]
         # stop, güncel mark'ın doğru tarafında mı? (değilse -2021 gelir)
         mark = self.rm._mark(symbol, now_ms)
         if mark is not None:
-            if direction > 0 and stop >= mark:
+            sa = stop_applicable(direction, entry, stop, mark)
+            # ST_NOT_APPLICABLE (mark okunamadı/geçersiz) → yerleşim
+            # denenir, borsa -2021 reddi fail-closed yolu üretir (önceki
+            # davranış birebir); WRONG_SIDE/INVALID → anında çıkış
+            if not sa["ok"] and \
+                    not sa["reason"].startswith("ST_NOT_APPLICABLE"):
                 self._update_live_pos(pos_id, protection_status=P_FAILED)
                 self.initiate_risk_exit(pos_id, "STOP_MARK_OTESINDE")
                 return {"status": P_FAILED,
-                        "note": "stop mevcut mark'ı geçmiş — anında çıkış"}
-            if direction < 0 and stop <= mark:
-                self._update_live_pos(pos_id, protection_status=P_FAILED)
-                self.initiate_risk_exit(pos_id, "STOP_MARK_OTESINDE")
-                return {"status": P_FAILED}
+                        "note": sa["reason"] + " — anında çıkış"}
         side = "SELL" if direction > 0 else "BUY"
         cid = f"{CLIENT_PREFIX}P{pos_id}"
         self._upsert_order(cid, "PROTECTION", symbol, O_INTENT, pos_id=pos_id,
                            params={"type": "STOP_MARKET", "side": side,
                                    "triggerPrice": stop,
                                    "workingType": "MARK_PRICE",
-                                   "closePosition": True})
+                                   "closePosition": True,
+                                   # AŞAMA 5.4 §3: stop sözleşmesi bağlamı
+                                   # — borsadan ECHO gelen trigger'ın
+                                   # yeniden doğrulaması BU verilerle yapılır
+                                   # (yerleşim anı sabitidir; sonraki
+                                   # funding/komisyon değişimi rm.enforce
+                                   # ve held-risk muhasebesinin konusudur).
+                                   # Eski kayıtlarda alan yok → sayısal
+                                   # yeniden kontrol atlanır, alan-birebir
+                                   # doğrulama yine zorunludur.
+                                   "contractQty": qty,
+                                   "stopBudget": budget,
+                                   "entryComm": pos["entry_comm"],
+                                   "estExitComm": est_exit_comm,
+                                   "fundingAtPlace": funding,
+                                   "tickSize": tick})
         self._update_live_pos(pos_id, protection_client_id=cid,
                               protection_status=P_PENDING)
         try:
@@ -2501,7 +2591,7 @@ class LiveCanary:
         verified = self._verify_protection_order(pos_id, cid)
         return {"status": P_VERIFIED if verified else P_PENDING,
                 "trigger_price": stop, "client_id": cid,
-                "verified": verified}
+                "stop_budget": budget, "verified": verified}
 
     def _verify_protection_order(self, pos_id, cid):
         """Koruma emrinin borsada GERÇEKTEN açık ve doğru olduğunu doğrula
@@ -2557,12 +2647,109 @@ class LiveCanary:
               and fcp_true == bool(want.get("closePosition"))
               and abs(trig_f - float(want["triggerPrice"])) < 1e-12)
         if ok:
+            # AŞAMA 5.4 §3/§7 — stop sözleşmesi BÜTÜNLÜĞÜ: borsadan ECHO
+            # gelen trigger, yerleşim anındaki sözleşme bağlamıyla
+            # (params'a yazıldı) yeniden hesaplanır. Tahmini toplam kayıp
+            # pozisyonun stop bütçesini yuvarlama toleransını (tick×qty)
+            # AŞARSA emir DOĞRULANMAZ — koruma teorik risk sözleşmesini
+            # karşılamıyordur → fail-closed çıkış + alarm. Bağlam
+            # taşımayan eski kayıtlarda sayısal yeniden kontrol atlanır
+            # (alan-birebir doğrulama zaten GEÇTİ; yerleşim formülü aynı).
+            cc = self._stop_contract_check(pos, cid, trig_f, want)
+            if cc is not None:
+                self._update_live_pos(pos_id, protection_status=P_FAILED)
+                self.rm._event("STOP_CONTRACT_MISMATCH",
+                               f"pos {pos_id} {pos['symbol']} algo {cid} "
+                               f"trigger {trig_f}: {cc}")
+                self.initiate_risk_exit(pos_id, "STOP_CONTRACT_MISMATCH")
+                return False
             self._update_live_pos(pos_id, protection_status=P_VERIFIED)
             self._set_state("first_position_verified", 1)
             self.rm._event("PROTECTION_VERIFIED",
                            f"pos {pos_id} {pos['symbol']} algo {cid} "
                            f"trigger {trig_f}")
         return ok
+
+    def _stop_contract_check(self, pos, cid, trig_f, want):
+        """AŞAMA 5.4 — koruma emrinin stop-risk SÖZLEŞMESİNİ karşıladığının
+        sayısal doğrulaması (§3: teorik hesap ↔ gerçek borsa stop'u).
+
+        Borsadan okunan trigger, yerleşim anındaki bağlamla (contractQty/
+        stopBudget/entryComm/estExitComm/fundingAtPlace/tickSize —
+        _place_protection params'a yazar) stop_loss_estimate'a verilir;
+        tahmini kayıp bütçe + tick×qty toleransını aşarsa ihlal metni
+        döner. Bağlam eksikse (5.4 öncesi kayıt) None — kontrol atlanır
+        (alan-birebir doğrulama ayrıca zorunludur). None = sözleşme TUTUYOR."""
+        try:
+            ctx_qty = float(want["contractQty"])
+            ctx_budget = float(want["stopBudget"])
+            ctx_entry_comm = float(want["entryComm"])
+            ctx_exit_comm = float(want["estExitComm"])
+            ctx_funding = float(want.get("fundingAtPlace") or 0)
+            ctx_tick = float(want["tickSize"])
+        except (KeyError, TypeError, ValueError):
+            return None            # eski kayıt / bağlam yok — atla
+        est = stop_loss_estimate(pos["direction"], ctx_qty, pos["entry_px"],
+                                 trig_f, ctx_entry_comm, ctx_exit_comm,
+                                 ctx_funding)
+        if not est.get("ok"):
+            return f"stop_loss_estimate hesaplanamadı: {est.get('reason')}"
+        tol = contract_tolerance_usdt(ctx_qty, ctx_tick)
+        if tol is None:
+            return None            # tolerans kanıtlanamıyor — atla
+        if est["loss_usdt"] > ctx_budget + tol:
+            return (f"echo trigger {trig_f} → tahmini kayıp "
+                    f"{est['loss_usdt']:.6f} USDT > stop bütçesi "
+                    f"{ctx_budget:.6f} + tolerans {tol:.6f} (tick×qty)")
+        return None
+
+    def _stop_precheck(self, symbol, direction, ref_px, stop_pct, now_ms):
+        """AŞAMA 5.4 §3 — dinamik mod GİRİŞ ÖNCESİ stop uygulanabilirlik
+        kontrolü. Sigma stop mesafesi (sizing'in kullandığı) güncel mark'ın
+        yanlış tarafına düşüyorsa koruma yerleştirilemez → pozisyon AÇMA
+        kararı ENGELLENİR. None = engel yok; string = bloker kodu.
+        Mark okunamıyorsa engel YOK — yerleşim anındaki borsa reddi
+        (-2021 → P_FAILED → risk çıkışı) fail-closed yoludur."""
+        if stop_pct is None:
+            return "STOP_PRECHECK:stop_pct yok (dinamik mod stop'suz işlem üretemez)"
+        if not (isinstance(stop_pct, (int, float))
+                and not isinstance(stop_pct, bool)
+                and math.isfinite(stop_pct) and stop_pct > 0):
+            return f"STOP_PRECHECK:stop_pct={stop_pct!r} geçersiz"
+        mark = self.rm._mark(symbol, now_ms)
+        if mark is None:
+            return None
+        stop_est = ref_px * (1 - stop_pct / 100.0) if direction > 0 \
+            else ref_px * (1 + stop_pct / 100.0)
+        sa = stop_applicable(direction, ref_px, stop_est, mark)
+        if sa["ok"] or sa["reason"].startswith("ST_NOT_APPLICABLE"):
+            return None
+        return f"STOP_PRECHECK_{sa['reason']}"
+
+    def _held_stop_through_risk(self, pos):
+        """AŞAMA 5.4 §4 — pozisyonun stop'a KADAR gerçekleşebilecek zarar
+        tahmini (koruma emrinin GERÇEK trigger'ından, yerleşim bağlamıyla).
+
+        Dönüş (risk_usdt, etiket): koruma emri/param okunamazsa
+        konservatif stop bütçesi (position_stop_budget — üst sınır)
+        ETİKETLE döner — eksik veri riski SIFIR SAYMAZ (görev §4)."""
+        try:
+            lp = self._live_pos_row(pos["pos_id"])
+            cid = (lp or {}).get("protection_client_id")
+            o = self._order_row(cid) if cid else None
+            want = (json.loads(o["params"])
+                    if o is not None and o.get("params") else {})
+            est = stop_loss_estimate(
+                pos["direction"], float(want["contractQty"]),
+                pos["entry_px"], float(want["triggerPrice"]),
+                float(want["entryComm"]), float(want["estExitComm"]),
+                float(want.get("fundingAtPlace") or 0))
+            if est.get("ok"):
+                return float(est["loss_usdt"]), "protection_trigger"
+        except (KeyError, TypeError, ValueError):
+            pass
+        return position_stop_budget(pos), \
+            "budget_fallback(konservatif ust sinir)"
 
     # =========================================================================
     # POZİSYON BAZLI RİSK ÇIKIŞI (§2.1) — H1 flip BEKLEMEZ

@@ -60,7 +60,13 @@ CREATE TABLE IF NOT EXISTS positions (
     status TEXT NOT NULL DEFAULT 'OPEN',       -- OPEN / CLOSED / SAFE_EXIT
     exit_px REAL, exit_ts INTEGER, exit_comm REAL,
     realized REAL NOT NULL DEFAULT 0,
-    entry_comm_status TEXT NOT NULL DEFAULT 'UNKNOWN');
+    entry_comm_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+    -- AŞAMA 5.4: dinamik boyutlama (5.3) sözleşmesinin İCRA stop'una
+    -- bağlandığı pozisyon-başı net stop-risk bütçesi (USDT). NULL = FIXED
+    -- mod / eski satır → _place_protection MAX_POSITION_NET_LOSS kullanır
+    -- (önceki davranış birebir). Dinamik modda = sizing'in
+    -- effective_risk_usdt'si; HARD SINIR MAX_POSITION_NET_LOSS (aşılamaz).
+    stop_risk_usdt REAL);
 -- AŞAMA 5.2 (GÖREV 8 P0 2026-12-02'den taşındı) — fill kimliği üzerinden
 -- idempotent giriş fill defteri: (order_id, trade_id) birincil anahtar →
 -- aynı fill yeniden işlendiğinde İKİNCİ KEZ komisyon EKLENMEZ.
@@ -107,6 +113,16 @@ class RiskManager:
             self.db.execute("ALTER TABLE positions ADD COLUMN "
                             "entry_comm_status TEXT NOT NULL "
                             "DEFAULT 'UNKNOWN'")
+            self.db.commit()
+        except sqlite3.OperationalError:
+            pass                      # sütun zaten var — değişiklik yok
+        # AŞAMA 5.4 — eski DB'ler için geçiş: positions tablosu
+        # stop_risk_usdt sütununu taşımıyorsa ekle (NULL = FIXED mod;
+        # eski satırlar DEĞİŞTİRİLMEZ — koruma bütçeleri özgün −5 sözleşmesi
+        # ile kalır, yalnız dinamik modda açılan YENİ pozisyonlar değer yazar).
+        try:
+            self.db.execute("ALTER TABLE positions ADD COLUMN "
+                            "stop_risk_usdt REAL")
             self.db.commit()
         except sqlite3.OperationalError:
             pass                      # sütun zaten var — değişiklik yok
@@ -177,21 +193,27 @@ class RiskManager:
 
     # ---- pozisyon muhasebesi ----------------------------------------------
     def open_position(self, symbol, direction, notional, entry_px, now_ms,
-                      entry_comm=0.0, entry_comm_status="UNKNOWN"):
+                      entry_comm=0.0, entry_comm_status="UNKNOWN",
+                      stop_risk_usdt=None):
         """check_order ile onaylanmış emrin sonucunu kaydeder.
 
         AŞAMA 5.2 (GÖREV 8 P0'dan taşındı): entry_comm artık KAYNAK
         etiketiyle yazılır (CONFIRMED/UNKNOWN/ESTIMATED — bkz. SCHEMA
         yorumu). Gerçek fill verisi yoksa çağıran 0 DEĞİL muhafazakâr
-        tahmin yazar; 0 yazmak yasaklandı (zarar alkalanamaz)."""
+        tahmin yazar; 0 yazmak yasaklandı (zarar alkalanamaz).
+
+        AŞAMA 5.4: stop_risk_usdt — dinamik boyutlama sözleşmesinin icra
+        stop'una bağlanacağı pozisyon-başı net stop-risk bütçesi (USDT).
+        None (varsayılan) = FIXED mod → _place_protection yalnız
+        MAX_POSITION_NET_LOSS kullanır (önceki davranış birebir)."""
         with self._lock:
             units = notional / entry_px
             cur = self.db.execute(
                 "INSERT INTO positions (symbol, direction, units, entry_px,"
-                " entry_ts, entry_comm, entry_comm_status) "
-                "VALUES (?,?,?,?,?,?,?)",
+                " entry_ts, entry_comm, entry_comm_status, stop_risk_usdt) "
+                "VALUES (?,?,?,?,?,?,?,?)",
                 (symbol, direction, units, entry_px, now_ms, entry_comm,
-                 entry_comm_status))
+                 entry_comm_status, stop_risk_usdt))
             self.db.commit()
             return cur.lastrowid
 
