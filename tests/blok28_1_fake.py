@@ -102,6 +102,10 @@ class FakeExchange:
         # ayrım birebir: POST yanıtında fill YOK, userTrades GET'te VAR).
         # Varsayılan KAPALI → mevcut testlerin davranışı DEĞİŞMEZ.
         self.resp_no_fills = False
+        # AŞAMA 5.3: premiumIndex satırları gerçek Binance gibi
+        # lastFundingRate TAŞIR (dinamik boyutlama maliyet girdisi);
+        # sembol bazlı override — varsayılan 0.0001 (üretim tipik değeri)
+        self.premium_funding_rate = {s: 0.0001 for s in self.symbols}
         self.post_calls = []                # tüm mutasyon çağrı kaydı
         self.kline_data = {}                # symbol → klines
         self.book_ticker_fail = set()       # sembol bazlı bookTicker hatası
@@ -169,7 +173,8 @@ class FakeExchange:
         return [{"symbol": s, "markPrice": str(self.mark_px[s]),
                  "time": self.mark_ts[s],
                  "indexPrice": str(self.mark_px[s]),
-                 "estimatedSettlePrice": str(self.mark_px[s])}
+                 "estimatedSettlePrice": str(self.mark_px[s]),
+                 "lastFundingRate": str(self.premium_funding_rate.get(s, 0.0001))}
                 for s in self.symbols]
 
     def klines(self, symbol, interval="4h", limit=410):
