@@ -64,6 +64,7 @@ from canary_exchange import (ExchangeError, ExchangeUnavailable,
 from canary_liquidation import (LiquidationModel, LIQUIDATION_RISK_UNVERIFIED,
                                 round_to_tick)
 from h1_adapter import H1SignalEngine
+from canary_brain import TAKER_FEE_PCT
 from canary_brain_adapter import (SIGNAL_SOURCE_H1, SIGNAL_SOURCE_BRAIN,
                                   BrainDecisionSource,
                                   decision_bar_open_ts_for)
@@ -912,9 +913,13 @@ class LiveCanary:
             if o and o["status"] == O_FILLED and o.get("result"):
                 r = json.loads(o["result"])
                 exit_px = float(r.get("avgPrice") or 0) or None
-                exit_comm = float(r.get("commission") or
-                                  sum(float(f.get("commission", 0))
-                                      for f in r.get("fills", [])) or 0)
+                # AŞAMA 5.2: RESULT yanıtı fills[]/commission taşımaz →
+                # 0 DEĞİL muhafazakâr taker tahmini (bkz.
+                # _exit_comm_from_response); gerçek değer userTrades
+                # matcher yoluyla zaten kesinleşiyorsa bu dal kullanılmaz
+                exit_comm = self._exit_comm_from_response(
+                    r, float(r.get("executedQty") or 0) * (exit_px or 0),
+                    exit_cid, pos["symbol"])
         if exit_px is None:
             # A) ENTRY kaydı VAR → yalnız strict matcher sonucu geçerlidir;
             #    eski prot_cid fallback bu durumda ASLA çalışmaz (kusur A)
@@ -1876,6 +1881,225 @@ class LiveCanary:
             return None
         return resp
 
+    # ---- AŞAMA 5.2 (GÖREV 8 P0 2026-12-02'den taşındı): giriş komisyonu
+    # muhasebesi --------------------------------------------------------------
+
+    def _exit_comm_from_response(self, resp, notional, cid, symbol):
+        """Çıkış komisyonu — AŞAMA 5.2 (GÖREV 8 P0'dan bağımsız bulgu):
+        newOrderRespType=RESULT yanıtı fills[]/commission TAŞIMAZ →
+        _resolve_unexpected_flat'in exit_cid dalı eski kodda
+        `float(r.get("commission") or sum(fills) or 0)` ile 0.0 üretiyordu
+        (komisyon KAYBI — pozisyon zararı alkalanırdı). Entry tarafındaki
+        _entry_comm_from_response ile simetrik sözleşme (0 YASAK):
+        gerçek değer yanıtTA varsa o; yoksa muhafazakâr taker tahmini.
+        exit_comm için ayrı durum defteri (exit_comm_status) YOK — tahmin
+        kalıcıdır ve EXIT_COMM_ESTIMATED olayıyla görünür; şema kararı
+        operatöre raporlandı."""
+        try:
+            c = float(resp.get("commission") or 0)
+        except (TypeError, ValueError):
+            c = 0.0
+        if c > 0:
+            return c
+        total = 0.0
+        for f in (resp.get("fills") or []):
+            if not isinstance(f, dict):
+                continue
+            try:
+                total += float(f.get("commission") or 0)
+            except (TypeError, ValueError):
+                pass
+        if total > 0:
+            return total
+        est = notional * TAKER_FEE_PCT / 100.0
+        self.rm._event(
+            "EXIT_COMM_ESTIMATED",
+            f"{cid} {symbol}: çıkış yanıtı fills[]/commission taşımıyor "
+            "(newOrderRespType=RESULT) → komisyon muhafazakâr taker "
+            f"tahminiyle yazıldı ({est:.6f} = {TAKER_FEE_PCT}%×"
+            f"{notional:.4f}); 0 YAZILMADI")
+        return est
+
+    def _entry_comm_from_response(self, resp, notional, cid, symbol):
+        """Giriş komisyonu + KAYNAK etiketi. Kök neden (Aşama 5.2 kanıtı —
+        üretim 4 pozisyon): canary_exchange.new_order
+        newOrderRespType=RESULT ile gönderir → Binance POST yanıtı fills[]
+        TAŞIMAZ → eski kod sum([]) = 0.0 yazıyordu ve pozisyon zararı
+        gerçek komisyon kadar ALKALANIYORDU.
+
+        Yeni sözleşme (0 YASAK):
+          - fills[] mevcut + tamamı USDT + orderId biliniyor → GERÇEK
+            toplam, CONFIRMED; her fill entry_fills defterine
+            (order_id, trade_id) kimliğiyle idempotent yazılır;
+          - fills[] yok VEYA USDT dışı komisyon varlığı → muhafazakâr
+            taker tahmini (TAKER_FEE_PCT × notional — kalibrasyonla aynı
+            varsayım), UNKNOWN. USDT dışı varlık OTOMATİK çevrilMEZ (kur
+            verisi yok — tahmin kalır, etiket kaynağı gösterir).
+          Doğrulama: _confirm_entry_commission (risk döngüsü, salt-okunur
+          userTrades orderId eşleşmesi).
+        Dönüş: (comm, status)."""
+        fills = [f for f in (resp.get("fills") or []) if isinstance(f, dict)]
+        order_id = resp.get("orderId")
+        if fills and order_id is not None:
+            non_usdt = [f for f in fills
+                        if (f.get("commissionAsset") or "USDT") != "USDT"]
+            if not non_usdt:
+                total = 0.0
+                for i, f in enumerate(fills):
+                    try:
+                        c = float(f.get("commission") or 0)
+                        q = float(f.get("qty") or 0)
+                        p = float(f.get("price") or 0)
+                    except (TypeError, ValueError):
+                        c = q = p = 0.0
+                    total += c
+                    self.rm.note_entry_fill(
+                        order_id, f.get("tradeId") or f.get("id") or i,
+                        symbol=symbol, price=p, qty=q, commission=c,
+                        commission_asset=(f.get("commissionAsset")
+                                          or "USDT"),
+                        ts=f.get("time"))
+                return total, "CONFIRMED"
+            self.rm._event(
+                "ENTRY_COMM_NON_USDT",
+                f"{cid} {symbol}: fill komisyonu USDT dışı varlıkla "
+                f"({', '.join(sorted({str(f.get('commissionAsset')) for f
+                                       in non_usdt}))}) geldi — otomatik "
+                "kur çevrimi YOK; taker tahmini + UNKNOWN yazıldı")
+        # fills yok / orderId bilinmiyor / USDT dışı → tahmin (ASLA 0)
+        est = notional * TAKER_FEE_PCT / 100.0
+        self.rm._event(
+            "ENTRY_COMM_ESTIMATED",
+            f"{cid} {symbol}: POST yanıtı fills[] taşımıyor "
+            "(newOrderRespType=RESULT) → komisyon muhafazakâr taker "
+            f"tahminiyle yazıldı ({est:.6f} = {TAKER_FEE_PCT}%×"
+            f"{notional:.4f}); entry_comm_status=UNKNOWN — 0 YAZILMADI, "
+            "userTrades doğrulaması risk döngüsünde")
+        return est, "UNKNOWN"
+
+    def _confirm_entry_commission(self, pos, now):
+        """UNKNOWN giriş komisyonunu userTrades'ten DOĞRULA (AŞAMA 5.2 —
+        GÖREV 8 P0'dan taşındı).
+
+        Kanıt zinciri (uydurma değer YOK; yalnız salt-okunur userTrades GET):
+          1. defterdeki pos_id'li ENTRY emrinin saklanmış yanıtı → orderId
+             + provenance (clientOrderId/symbol/side ↔ defter);
+          2. userTrades penceresi GERÇEK fill zamanından (fills[].time >
+             updateTime > entry_ts) başlar;
+          3. yalnız orderId'si giriş emrine EŞİT + sembolü uyuşan + yönü
+             tutan fill'ler adaydır (orderId tek-emir kanıtı — ilgisiz
+             aynı-sembol işlem karışamaz);
+          4. miktar çapraz doğrulaması: aday fill miktar toplamı ==
+             saklanan executedQty (eksik geçmiş → kanıt YOK, UNKNOWN kalır);
+          5. tamamı USDT → fill'ler entry_fills'e idempotent yazılır +
+             positions.entry_comm KESİN toplamla CONFIRMED yazılır;
+             USDT dışı varlık → ESTIMATED (tahmin kalıcı, çevrim YOK);
+             aday YOK → UNKNOWN (sonraki döngü yeniden dener).
+        CONFIRMED asla ezilmez (set_entry_comm koruması)."""
+        if (pos.get("entry_comm_status") or "UNKNOWN") == "CONFIRMED":
+            return
+        row = self._entry_order_row(pos["pos_id"])
+        if row is None:
+            return
+        cid, result_json = row
+        try:
+            r = json.loads(result_json or "{}")
+        except (TypeError, ValueError):
+            return
+        if not isinstance(r, dict):
+            return
+        # provenance: saklanan yanıt bu defter satırının emri mi
+        if r.get("clientOrderId") != cid or r.get("symbol") != pos["symbol"]:
+            return
+        side = r.get("side")
+        if side not in ("BUY", "SELL"):
+            return
+        if (1 if side == "BUY" else -1) != pos["direction"]:
+            return
+        order_id = r.get("orderId")
+        if order_id is None:
+            return
+        entry_qty = float(r.get("executedQty") or 0)
+        if entry_qty <= 0:
+            return
+        window_start = self._entry_fill_ts(r, pos["entry_ts"])
+        if window_start <= 0:
+            return
+        try:
+            trades = self.exchange.user_trades(pos["symbol"],
+                                               start_ms=window_start)
+        except (ExchangeUnavailable, BinanceApiError):
+            return                      # sonraki döngü yeniden dener
+        matched = []
+        for t in trades:
+            if not isinstance(t, dict):
+                continue
+            if t.get("symbol") != pos["symbol"]:
+                continue
+            if str(t.get("orderId")) != str(order_id):
+                continue
+            buyer = t.get("buyer")
+            if not isinstance(buyer, bool) or \
+                    buyer != (pos["direction"] > 0):
+                continue                # yön tutmaz → bu emrin fill'i değil
+            ps = t.get("positionSide")
+            if ps in ("LONG", "SHORT") and \
+                    ps != ("LONG" if pos["direction"] > 0 else "SHORT"):
+                continue                # hedge karşı taraf — kanıt değil
+            matched.append(t)
+        if not matched:
+            return                      # geçmiş henüz yok → UNKNOWN kalır
+        qty_sum = 0.0
+        non_usdt = False
+        for t in matched:
+            try:
+                qty_sum += float(t.get("qty") or 0)
+            except (TypeError, ValueError):
+                return                  # bozuk kayıt → kanıt YOK
+            if (t.get("commissionAsset") or "USDT") != "USDT":
+                non_usdt = True
+        tol = max(1e-9, 1e-6 * entry_qty)
+        if abs(qty_sum - entry_qty) > tol:
+            # eksik/kısmi geçmiş: toplam miktar tutmuyor → kanıt YOK
+            self.rm._event(
+                "ENTRY_COMM_INCOMPLETE_HISTORY",
+                f"{cid} {pos['symbol']}: userTrades fill miktarı "
+                f"({qty_sum}) saklanan executedQty ({entry_qty}) "
+                "tutmuyor — doğrulama YAPILMADI, UNKNOWN kaldı")
+            return
+        if non_usdt:
+            # gerçek komisyon USDT dışı varlık — otomatik çevrim YOK:
+            # tahmin kalıcı olur ve ETİKETLENİR (ESTIMATED)
+            self.rm.set_entry_comm(pos["pos_id"], pos["entry_comm"],
+                                   "ESTIMATED")
+            self.rm._event(
+                "ENTRY_COMM_NON_USDT",
+                f"{cid} {pos['symbol']}: giriş komisyonu USDT dışı "
+                "varlıkla kesinleşti — kur çevrimi yapılmadı, taker "
+                "tahmini ESTIMATED olarak kalıcı kılındı")
+            return
+        for i, t in enumerate(matched):
+            try:
+                c = float(t.get("commission") or 0)
+                q = float(t.get("qty") or 0)
+                p = float(t.get("price") or 0)
+            except (TypeError, ValueError):
+                return                  # bozuk kayıt → kanıt YOK
+            self.rm.note_entry_fill(
+                order_id, t.get("tradeId") or t.get("id") or i,
+                symbol=pos["symbol"], price=p, qty=q, commission=c,
+                commission_asset=t.get("commissionAsset") or "USDT",
+                ts=t.get("time"))
+        totals = self.rm.entry_fill_totals(order_id)
+        self.rm.set_entry_comm(pos["pos_id"], totals["commission"],
+                               "CONFIRMED")
+        self.rm._event(
+            "ENTRY_COMM_CONFIRMED",
+            f"{cid} {pos['symbol']}: giriş komisyonu userTrades'ten "
+            f"doğrulandı — {totals['fills']} fill, kesin toplam "
+            f"{totals['commission']:.6f} USDT (tahminden "
+            f"{totals['commission'] - pos['entry_comm']:+.6f})")
+
     def _on_entry_filled(self, cid, resp, symbol, direction, now_ms):
         """Gerçek fill → defter + koruma zinciri (§5 adım 2-9).
 
@@ -1906,14 +2130,18 @@ class LiveCanary:
             resp = confirmed
             qty = float(resp["executedQty"] or 0)
             avg = float(resp["avgPrice"] or 0)
-            # sorgu yolu genelde fills[] taşımaz → komisyon 0 kabul edilir;
-            # kayıp bütçesi (5 USDT) sınırı bu belirsizliği emer, iz bırakır:
+            # AŞAMA 5.2 (GÖREV 8 P0'dan taşındı): sorgu yolu fills[]
+            # taşımaz → komisyon 0 SAYILMAZ (eski davranış zararı
+            # alkalıyordu); muhafazakâr taker tahmini yazılır ve UNKNOWN
+            # etiketiyle sonraki risk döngüsünde userTrades'ten doğrulanır
+            # (_confirm_entry_commission)
             if not resp.get("fills"):
                 self.rm._event(
                     "FILL_CONFIRMED_FROM_QUERY",
                     f"{cid} {symbol}: fill borsa sorgusundan doğrulandı "
-                    f"(qty={qty} avg={avg}); komisyon bilinmiyor → 0 "
-                    "sayıldı (muhafazakâr)")
+                    f"(qty={qty} avg={avg}); komisyon henüz bilinmiyor → "
+                    "muhafazakâr taker tahminiyle yazıldı "
+                    "(entry_comm_status=UNKNOWN, 0 DEĞİL)")
         # AŞAMA 3 (P1) 2026-11-28: giriş fill'i kesinleşti → beyin kararı
         # yaşam döngüsü FILLED (terminal). decision_id emrin params
         # kaydından okunur (yalnız beyin girişlerinde taşınır); DUPLICATE_
@@ -1926,8 +2154,12 @@ class LiveCanary:
             _did = None
         if _did:
             self._brain_sig_write(_did, BD_FILLED)
-        comm = sum(float(f.get("commission", 0) or 0)
-                   for f in resp.get("fills", []))
+        # AŞAMA 5.2 (GÖREV 8 P0'dan taşındı) — giriş komisyonu KAYNAK
+        # etiketiyle: fills[] yoksa (üretim: newOrderRespType=RESULT)
+        # 0 DEĞİL muhafazakâr tahmin + UNKNOWN; userTrades doğrulaması
+        # risk döngüsünde (_confirm_entry_commission).
+        comm, comm_status = self._entry_comm_from_response(
+            resp, qty * avg, cid, symbol)
         notional = qty * avg
         # GÖREV 2026-11-27 devam (ENA pos 1): defter entry_ts İŞLEM ANI
         # değil GERÇEK fill zamanıdır (fills[].time > updateTime > now) —
@@ -1940,7 +2172,8 @@ class LiveCanary:
         # çıkış üretir ve "sınır içinde" gibi RAPORLANMAZ.
         if notional > MAX_POSITION_NOTIONAL + 1e-9:
             pos_id = self.rm.open_position(symbol, direction, notional, avg,
-                                           entry_ts, comm)
+                                           entry_ts, comm,
+                                           entry_comm_status=comm_status)
             self._db_execute("INSERT OR REPLACE INTO live_positions "
                             "(pos_id, symbol, protection_status, exit_status,"
                             " updated_ts) VALUES (?,?,?,?,?)",
@@ -1962,7 +2195,8 @@ class LiveCanary:
             return {"pos_id": pos_id, "result":
                     "OVER_LIMIT_EXIT: fill notional limiti aştı"}
         pos_id = self.rm.open_position(symbol, direction, notional, avg,
-                                       entry_ts, comm)
+                                       entry_ts, comm,
+                                       entry_comm_status=comm_status)
         # AŞAMA 1 (P0): gerçek durum yazılır (kısmi fill deftere işlense bile
         # emir borsada PARTIALLY_FILLED kalabilir — taramadan düşmez)
         self._upsert_order(cid, "ENTRY", symbol,
@@ -1988,7 +2222,7 @@ class LiveCanary:
                         (pos_id, symbol, P_PENDING, X_NONE, now_ms))
         self.db.commit()
         self.rm._event("ENTRY_FILLED", f"{symbol} pos={pos_id} qty={qty} "
-                       f"avg={avg} comm={comm}")
+                       f"avg={avg} comm={comm} ({comm_status})")
         prot = self._place_protection(pos_id, now_ms)
         return {"pos_id": pos_id, "result": "FILLED", "protection": prot}
 
@@ -2267,9 +2501,12 @@ class LiveCanary:
             if o and o.get("result"):
                 r = json.loads(o["result"])
                 exit_px = float(r.get("avgPrice") or 0) or None
-                exit_comm = float(r.get("commission") or
-                                  sum(float(f.get("commission", 0))
-                                      for f in r.get("fills", [])) or 0)
+                # AŞAMA 5.2: RESULT yanıtı fills[]/commission taşımaz →
+                # 0 DEĞİL muhafazakâr taker tahmini (bkz.
+                # _exit_comm_from_response)
+                exit_comm = self._exit_comm_from_response(
+                    r, float(r.get("executedQty") or 0) * (exit_px or 0),
+                    cid, pos["symbol"])
         if exit_px is None:
             # FORENSİK 2026-11-29 (ENA pos 1): kanıt kalitesi yükseltildi.
             # Eski gevşek fallback defter entry_ts penceresini kullanıyordu
@@ -2888,12 +3125,21 @@ class LiveCanary:
         if delta <= 1e-12:
             return                      # yeni fill yok (idempotent)
         # komisyon tahmini (muhafazakâr): mevcut giriş oranını delta'ya uygula
+        # AŞAMA 5.2 (GÖREV 8 P0'dan taşındı): eski kayıtlarda entry_comm=0
+        # (RESULT respType kusuru) ORANI DA 0 yapıyordu → ek fill komisyonsuz
+        # büyüyordu. Oran 0/bilinmiyorsa taker tahmin oranı kullanılır.
         fee_rate = (pos["entry_comm"] / (cur_units * pos["entry_px"])) \
-            if pos["entry_px"] and cur_units else 0
+            if pos["entry_px"] and cur_units and pos["entry_comm"] > 0 \
+            else TAKER_FEE_PCT / 100.0
         add_comm = fee_rate * delta * avg
+        # ek fill'lerin komisyonu TAHMİN → kaynağı UNKNOWN'a düşür
+        # (karışım: eski kesin + yeni tahmin; set_entry_comm force'lu —
+        # sonraki _confirm_entry_commission turu TÜM fill'leri yeniden
+        # toplar ve kesin değeri yazar)
         with self._lock:
             cur = self._db_execute(
-                "UPDATE positions SET units=?, entry_px=?, entry_comm=? "
+                "UPDATE positions SET units=?, entry_px=?, entry_comm=?, "
+                "entry_comm_status='UNKNOWN' "
                 "WHERE pos_id=? AND status IN ('OPEN','SAFE_EXIT')",
                 (exec_qty, avg, pos["entry_comm"] + add_comm, pos_id))
             self.db.commit()
@@ -3253,6 +3499,21 @@ class LiveCanary:
         # 3) funding mutabakatı (gerçek income kayıtları — ~60s'de bir)
         if now - int(self._get_state("last_funding_sync") or 0) > 60_000:
             self._sync_funding(now)
+        # 3.1) AŞAMA 5.2 (GÖREV 8 P0'dan taşındı): UNKNOWN giriş
+        # komisyonlarını salt-okunur userTrades'ten doğrula (~60s'de bir;
+        # orderId kanıtı). enforce'tan ÖNCE çalışır → kesinleşen komisyon
+        # AYNI tick'in risk kararına girer (zarar alkalanmaz). CONFIRMED
+        # asla ezilmez.
+        if now - int(self._get_state("last_entry_comm_probe") or 0) \
+                > 60_000:
+            self._set_state("last_entry_comm_probe", now)
+            for pos in self.rm.open_positions():
+                try:
+                    self._confirm_entry_commission(pos, now)
+                except Exception as e:
+                    self.rm._event("ENTRY_COMM_PROBE_ERROR",
+                                   f"{pos['symbol']}: {type(e).__name__}: "
+                                   f"{e}")
         # 3.6) yabancı açık emir gözetimi (görev 2026-11-27 §3.6):
         # CLIENT_PREFIX taşımayan açık emir (regular/algo) → giriş kilidi.
         # ~60 saniyede bir yeniden okunur; okunamayan bileşen varsa latch

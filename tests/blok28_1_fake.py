@@ -96,6 +96,12 @@ class FakeExchange:
         self.algo_fail = {}                 # client_algo_id → BinanceApiError
         self.cancel_fills_first = set()     # iptal yarışı: önce dol
         self.partial_fill_qty = {}          # client_id → dolacak miktar
+        # AŞAMA 5.2 (GÖREV 8'den taşındı): üretim-gerçekçi RESULT
+        # respType — açıkken emir yanıtlarından (POST + query) fills[]
+        # KALDIRILIR ama userTrades kayıtları normal üretilir (üretimdeki
+        # ayrım birebir: POST yanıtında fill YOK, userTrades GET'te VAR).
+        # Varsayılan KAPALI → mevcut testlerin davranışı DEĞİŞMEZ.
+        self.resp_no_fills = False
         self.post_calls = []                # tüm mutasyon çağrı kaydı
         self.kline_data = {}                # symbol → klines
         self.book_ticker_fail = set()       # sembol bazlı bookTicker hatası
@@ -334,21 +340,37 @@ class FakeExchange:
                                  + fill_qty * fill_px) / abs(new_amt)
         pos["positionAmt"] = new_amt
         comm = fill_qty * fill_px * self.commission_rate
-        self.trades.append({
+        oid = self._next_id()
+        trade = {
             "time": self._clock(), "symbol": symbol, "side": side,
             "price": str(fill_px), "qty": str(fill_qty),
-            "commission": str(comm), "buyer": side == "BUY"})
+            "commission": str(comm), "buyer": side == "BUY"}
+        if self.resp_no_fills:
+            # AŞAMA 5.2 (GÖREV 8'den taşındı): üretim userTrades kaydı
+            # orderId/tradeId/commissionAsset TAŞIR — yalnız üretim
+            # modunda (eski testler etkilenmez)
+            trade.update({"orderId": oid, "tradeId": self._next_id(),
+                          "commissionAsset": "USDT"})
+        self.trades.append(trade)
         status = "FILLED" if fill_qty >= qty - 1e-12 else "PARTIALLY_FILLED"
         order = {
-            "orderId": self._next_id(), "symbol": symbol, "side": side,
+            "orderId": oid, "symbol": symbol, "side": side,
             "type": type_, "status": status,
             "executedQty": str(fill_qty), "avgPrice": str(fill_px),
             "cumQuote": str(fill_qty * fill_px),
             "clientOrderId": client_order_id or f"auto{self._seq}",
             "reduceOnly": bool(reduce_only),
-            "fills": [{"commission": str(comm), "price": str(fill_px),
-                       "qty": str(fill_qty)}],
+            # gerçek Binance emir yanıtı her zaman updateTime taşır (fill
+            # anı) — userTrades pencere kurulumu için gerekli (AŞAMA 5.2)
+            "updateTime": int(self._clock()),
         }
+        if not self.resp_no_fills:
+            # AŞAMA 5.2 (GÖREV 8'den taşındı): üretim
+            # newOrderRespType=RESULT yanıtı fills[] TAŞIMAZ — yalnız
+            # üretim-dışı varsayılan modda taşır (eski testler)
+            order["fills"] = [{"commission": str(comm),
+                               "price": str(fill_px),
+                               "qty": str(fill_qty)}]
         self.orders[client_order_id or f"auto{self._seq}"] = order
         if client_order_id in self.timeout_client_ids:
             raise UnknownResult("POST", "/fapi/v1/order", client_order_id,
