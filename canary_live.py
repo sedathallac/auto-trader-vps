@@ -76,6 +76,14 @@ from canary_dynamic_sizing import (DynamicSizingParams, dynamic_size,
                                    DS_COSTS_UNAVAILABLE,
                                    DS_HELD_RISK_UNAVAILABLE,
                                    DS_MARGIN_UNVERIFIED)
+from canary_entry_auth import (AuthStatus, EntryAuthStore,
+                               EntryNotAuthorized,
+                               classify_order, evaluate_state_gates,
+                               parse_flag_strict,
+                               ORDER_CLASS_ENTRY,
+                               GATE_FINAL, GATE_RISK, GATE_STRATEGY,
+                               GATE_PASS, GATE_RED, GATE_SKIPPED,
+                               FLAG_FALSE, FLAG_TRUE, FLAG_UNKNOWN)
 from canary_stop_risk import (contract_tolerance_usdt,
                               position_stop_budget, protection_usable_budget,
                               stop_applicable, stop_loss_estimate,
@@ -610,6 +618,17 @@ class LiveCanary:
         self._set_state("feed_recovered_pending_reconcile", 0)
         if self._get_state("halt_state") is None:
             self._set_state("halt_state", HALT_ACTIVE)
+        # AŞAMA 5.5 (R6/R12): bağımsız ENTRY yetkilendirme deposu.
+        # Additive migration (grant ÜRETMEZ — satır yokluğu = OFF);
+        # süreç örneği (boot:pid) her kurulumda YENİ yazılır → restart
+        # eski grant'i otomatik geçersiz kılar (instance eşleşmesi).
+        self.entry_auth = EntryAuthStore(self.db_path)
+        try:
+            self.entry_auth.ensure_schema()
+        except sqlite3.Error:
+            pass    # şema kurulamadı → status OKUMASI da OFF döner (fail-closed)
+        self._process_instance = f"{self._now()}:{os.getpid()}"
+        self._set_state("entry_auth_instance", self._process_instance)
 
     # ---- düşük seviye durum ------------------------------------------------
     def _get_state(self, key):
@@ -1744,6 +1763,178 @@ class LiveCanary:
             available_balance=avail, brackets=brackets,
             filters=self.filters.get(symbol))
 
+    # ---- AŞAMA 5.5: bağımsız ENTRY yetkilendirmesi (R2/R3/R4/R7) ----------
+
+    def _entry_auth_status(self, now_ms=None):
+        """GLOBAL_ENTRY_AUTHORIZED kararı — her hata OFF (fail-closed).
+        Marker dosyası, DB hatası, bütünlük, instance, TTL, saat kayması
+        tümü status() içinde denetlenir (canary_entry_auth)."""
+        try:
+            st = self.entry_auth.status(
+                now_ms=now_ms if now_ms is not None else self._now(),
+                process_instance=self._process_instance)
+        except Exception as e:      # depo okunamadı → OFF (asla fail-open)
+            return AuthStatus(False, "EA_DB_ERROR",
+                              f"depo okuma hatası: {type(e).__name__}: {e}")
+        if not isinstance(st, AuthStatus):
+            # E2 (AŞAMA 5.5): depo beklenmedik dönüş (None vb.) → asla
+            # fail-open; AttributeError yerine kontrollü OFF.
+            return AuthStatus(False, "EA_DB_ERROR",
+                              f"depo beklenmedik dönüş: {type(st).__name__}")
+        return st
+
+    def _evaluate_state_gate_records(self, direction, now_ms):
+        """R2: 4 durum kapısının KISA DEVRESİZ değerlendirilmesi (pause /
+        bağımsız yetki / yön kilidi / HALT) — biri RED olsa bile TAMAMI
+        değerlendirilir ve kapı vektörüne yazılır."""
+        auth = self._entry_auth_status(now_ms)
+        quality = self.entry_policy == cq.ENTRY_POLICY_QUALITY
+        # R13 (AŞAMA 5.5): halt_state ANAHTAR YOKLUĞU normal varsayılan
+        # (CANARY_ACTIVE); ama BOŞ/BOZUK DEĞER asla varsayılana
+        # dönüştürülmez — 'or' kısayolu '' değerini gizlice geçerli
+        # sayardı; eksiklik ile bozulma ayrık tutulur (fail-closed).
+        hs = self._get_state("halt_state")
+        return evaluate_state_gates(
+            entry_pause_raw=self._get_state(ENTRY_PAUSE_KEY),
+            auth_authorized=auth.authorized, auth_code=auth.code,
+            dir_enabled_raw=self._get_state(_dir_enabled_key(direction))
+            if quality else None,
+            halt_state_raw=HALT_ACTIVE if hs is None else hs,
+            rm_status=self.rm.status, halt_active_value=HALT_ACTIVE,
+            now_ms=now_ms, read_ts_ms=now_ms,
+            dir_gate_applies=quality), auth
+
+    @staticmethod
+    def _gate_vec_add(rec, gate, result, raw=None, reason=""):
+        rec.setdefault("gate_vector", []).append(
+            {"gate": gate, "result": result, "raw": raw, "reason": reason})
+
+    @staticmethod
+    def _gate_vec_close(rec):
+        """Vektörü 7 kapıya tamamla — ulaşılamayan kapılar NOT_REACHED
+        (bilgi GİZLENMEZ; NOT_REACHED kapılar ALLOW vermez)."""
+        by = {g["gate"] for g in rec.get("gate_vector", [])}
+        for g in (GATE_STRATEGY, GATE_RISK, GATE_FINAL):
+            if g not in by:
+                rec.setdefault("gate_vector", []).append(
+                    {"gate": g, "result": GATE_SKIPPED,
+                     "raw": None, "reason": "yukarı akış RED — ulaşılmadı"})
+
+    def _entry_submission_guard(self, symbol, direction):
+        """R3/R4: ENTRY sınıfı emir için ZORUNLU geçiş — entry-gate
+        flock'ı ALTINDA çağrılır (try_entry kritik bölümü). Üst katmanın
+        ALLOW'una güvenilmez (TOCTOU): yetki/pause/yön/HALT burada SON KEZ
+        yeniden okunur. Kilit veya okuma hatası → EntryNotAuthorized
+        (emir GÖNDERİLMEZ)."""
+        auth = self._entry_auth_status()
+        if not auth.authorized:
+            self.rm._event("ENTRY_AUTH_BLOCKED",
+                           f"{symbol} {auth.code}: {auth.detail}")
+            raise EntryNotAuthorized(auth.code, auth.detail)
+        p = parse_flag_strict(self._get_state(ENTRY_PAUSE_KEY))
+        if p != FLAG_FALSE:
+            raise EntryNotAuthorized("ENTRY_PAUSE",
+                                     f"pause durumu {p}")
+        if self.entry_policy == cq.ENTRY_POLICY_QUALITY:
+            d = parse_flag_strict(
+                self._get_state(_dir_enabled_key(direction)))
+            if d != FLAG_TRUE:
+                raise EntryNotAuthorized("DIRECTION_DISABLED",
+                                         f"yön kilidi {direction}: {d}")
+        if self.rm.status == STATUS_HALTED or \
+                self.halt_state != HALT_ACTIVE:
+            raise EntryNotAuthorized("HALT",
+                                     f"{self.rm.status}/{self.halt_state}")
+
+    def _submit_exchange_order(self, symbol, side, type_, *,
+                               quantity=None, reduce_only=None,
+                               close_position=None, client_order_id=None,
+                               client_algo_id=None,
+                               new_order_resp_type="RESULT",
+                               trigger_price=None, working_type=None,
+                               price_protect=None, intent=None):
+        """R3/R4: TEK zorunlu emir gönderim kapısı.
+
+        canary_live içindeki TÜM emir gönderimleri (giriş / çıkış / koruma)
+        bu metottan geçer — exchange.new_order / new_algo_order YALNIZCA
+        burada çağrılır (E6 statik allowlist). Emir sınıfı PARAMETRELERE
+        göre belirlenir (çağıran etiketine güvenilmez): closePosition →
+        PROTECT, reduceOnly → REDUCE, ikisi de yok → ENTRY (one-way modda
+        reduce-only olmayan BUY/SELL exposure artırabilir / ters geçebilir
+        — konservatif). ENTRY sınıfı yetki geçidine tabidir; PROTECT ve
+        REDUCE bağımsızdır (R7 — yetki deposu, pause, TTL'e bağımlı
+        DEĞİLDİR)."""
+        cls = classify_order(order_type=type_, reduce_only=reduce_only,
+                             close_position=close_position)
+        if cls == ORDER_CLASS_ENTRY:
+            # one-way: reduce-only OLMAYAN BUY→LONG / SELL→SHORT pozisyon
+            # yönü kabul edilir (ters geçme = ENTRY — R4/R5)
+            self._entry_submission_guard(symbol,
+                                         1 if side == "BUY" else -1)
+        if trigger_price is not None or close_position is not None \
+                or client_algo_id is not None:
+            return self.exchange.new_algo_order(
+                symbol, side, type_, trigger_price,
+                working_type=working_type or "MARK_PRICE",
+                close_position=close_position, quantity=quantity,
+                reduce_only=reduce_only, client_algo_id=client_algo_id,
+                price_protect=price_protect)
+        return self.exchange.new_order(
+            symbol, side, type_, quantity=quantity, reduce_only=reduce_only,
+            client_order_id=client_order_id,
+            new_order_resp_type=new_order_resp_type)
+
+    def _resting_entry_policy(self, now_ms=None):
+        """R7: pause/revoke sonrası dolmamış exposure-artırıcı ENTRY
+        emir politikası. Varsayılan YALNIZ görünür alarm; borsa iptali
+        YALNIZ operatör açık bayrağıyla (live_state:
+        resting_entry_cancel_enabled TAM OLARAK '1'). İptal riski
+        AZALTICI olduğundan yetki GEREKTİRMEZ; partial dolan kısım
+        korunur (yalnız kalan iptal edilir); koruma/TP (PROTECT) emirleri
+        ASLA iptal edilmez; iptal teyidi yoksa ENTRY kapalı + alarm."""
+        now = now_ms if now_ms is not None else self._now()
+        auth = self._entry_auth_status(now)
+        paused = parse_flag_strict(self._get_state(ENTRY_PAUSE_KEY)) \
+            != FLAG_FALSE
+        if auth.authorized and not paused:
+            return None
+        try:
+            rows = self._db_execute(
+                "SELECT client_id, symbol, status FROM live_orders WHERE"
+                " kind='ENTRY' AND status IN ('INTENT','SUBMITTED',"
+                "'UNKNOWN','PARTIALLY_FILLED')").fetchall()
+        except sqlite3.Error:
+            rows = []
+        if not rows:
+            return None
+        orders = [dict(zip(("client_id", "symbol", "status"), r))
+                  for r in rows]
+        cancel_enabled = parse_flag_strict(
+            self._get_state("resting_entry_cancel_enabled")) == FLAG_TRUE
+        reason = auth.code if not auth.authorized else "ENTRY_PAUSED"
+        out = {"reason": reason, "orders": orders,
+               "cancel_enabled": cancel_enabled, "canceled": []}
+        self.rm._event("ENTRY_RESTING_POLICY",
+                       f"{len(orders)} bekleyen giriş emri — {reason} "
+                       f"(iptal {'AÇIK' if cancel_enabled else
+                                'KAPALI — yalnız alarm'})")
+        if cancel_enabled:
+            for o in orders:
+                try:
+                    self.exchange.cancel_order(o["symbol"],
+                                               client_order_id=o["client_id"])
+                    self._upsert_order(o["client_id"], "ENTRY", o["symbol"],
+                                       O_CANCELED)
+                    out["canceled"].append(o["client_id"])
+                except (ExchangeUnavailable, UnknownResult,
+                        BinanceApiError):
+                    # iptal teyidi yok → ENTRY kapalı kalır + alarm (R7)
+                    self.rm._event(
+                        "ENTRY_RESTING_CANCEL_UNCONFIRMED",
+                        f"{o['client_id']} iptal teyidi YOK — giriş kapısı"
+                        " kapalı kalır")
+        return out
+
     def try_entry(self, symbol, direction, ref_px, bar_ts, now_ms=None,
                   qv=None, signal_px=None, decision_id=None, notional=None,
                   stop_pct=None):
@@ -1799,7 +1990,36 @@ class LiveCanary:
                     rec["result"] = "DUPLICATE_SIGNAL"
                     return out
                 self._set_state(sig_key, str(direction))
+        # AŞAMA 5.5 (R2): 4 durum kapısı (pause / BAĞIMSIZ YETKİ / yön
+        # kilidi / HALT) KISA DEVRESİZ değerlendirilir — biri RED olsa
+        # bile TAMAMI vektöre yazılır. Strateji kapıları da (salt-okunur)
+        # HER durumda değerlendirilir: ret kararında operatör TÜM engelleri
+        # (eski _entry_blockers listesi + yeni kapı nedenleri) tek görünümde
+        # görür — bilgi gizleme YOK. Yetki kapısı pozitif izindir: grant
+        # yoksa/TTL dolduysa/instance uyuşmazsa giriş RED (durum
+        # değişebilir → geri alınabilir engel).
+        gate_dec, _auth = self._evaluate_state_gate_records(direction,
+                                                            now_ms)
+        rec["gate_vector"] = gate_dec.vector()
         blockers = self._entry_blockers(symbol, direction, bar_ts, now_ms)
+        # R2: strateji kapısı vektöre yazılır (RED olsa bile sonraki
+        # aşamalar NOT_REACHED olarak GÖRÜNÜR kalır)
+        self._gate_vec_add(rec, GATE_STRATEGY,
+                           GATE_RED if blockers else GATE_PASS,
+                           raw=list(blockers)[:8],
+                           reason=" | ".join(blockers)[:200])
+        if not gate_dec.allowed:
+            self._brain_sig_write(decision_id, BD_RETRYABLE_BLOCK, now_ms)
+            self._gate_vec_close(rec)
+            rec["result"] = "BLOCKED"
+            rec["blockers"] = gate_dec.reasons() + blockers
+            self._log("live_orders.jsonl", rec)
+            self.rm._event("ENTRY_BLOCKED",
+                           f"{symbol} {' | '.join(rec['blockers'])[:300]}")
+            self.entry_auth.audit_decision(
+                allowed=False, gate_vector=rec["gate_vector"],
+                symbol=symbol, direction=direction, now_ms=now_ms)
+            return out
         if blockers:
             # AŞAMA 3: _entry_blockers engelleri geri alınabilir (pause/
             # yön kilidi/T0/HALT/sahiplik/mutabakat) → karar tüketilMEZ
@@ -1923,6 +2143,12 @@ class LiveCanary:
             try:
                 with entry_gate(self.db_path, timeout_s=30.0):
                     gate_blockers = self._final_entry_gate(direction)
+                    self._gate_vec_add(rec, GATE_FINAL,
+                                       GATE_RED if gate_blockers
+                                       else GATE_PASS,
+                                       raw=list(gate_blockers),
+                                       reason=" | ".join(
+                                           gate_blockers)[:200])
                     if gate_blockers:
                         # AŞAMA 3: kapı altı yeniden okuma (pause/HALT/yön)
                         # → geri alınabilir engel, tüketilMEZ
@@ -1939,7 +2165,13 @@ class LiveCanary:
                         # atomik risk kapısı (canary_risk kural 10)
                         self.rm.check_order(symbol, direction,
                                             qty * ref_px, now_ms)
+                        self._gate_vec_add(rec, GATE_RISK, GATE_PASS,
+                                           raw=f"notional="
+                                               f"{qty * ref_px:.2f}")
                     except OrderRejected as e:
+                        self._gate_vec_add(rec, GATE_RISK, GATE_RED,
+                                           raw=str(e)[:200],
+                                           reason=str(e)[:200])
                         # AŞAMA 3: risk kapısı kesin retti → kalıcı ret
                         self._brain_sig_write(decision_id,
                                               BD_PERMANENT_REJECT)
@@ -1967,10 +2199,34 @@ class LiveCanary:
                     # ayrıldı (cid sahiplendi; mükerrer POST önlenir)
                     self._brain_sig_write(decision_id, BD_RESERVED_INTENT)
                     try:
-                        resp = self.exchange.new_order(
+                        # AŞAMA 5.5 (R3/R4): TEK zorunlu gönderim kapısı —
+                        # ENTRY sınıfı burada yetki/pause/yön/HALT'ı SON
+                        # KEZ doğrular (flock altında; TOCTOU kapalı)
+                        resp = self._submit_exchange_order(
                             symbol, "BUY" if direction > 0 else "SELL",
-                            "MARKET", quantity=qty_str, client_order_id=cid,
-                            new_order_resp_type="RESULT")
+                            "MARKET", quantity=qty_str,
+                            client_order_id=cid, intent="ENTRY")
+                    except EntryNotAuthorized as e:
+                        # R3: geçiş RED → rezervasyon GERİ ALINIR (INTENT
+                        # satırı REJECTED; pending taramasına girmez)
+                        self._upsert_order(
+                            cid, "ENTRY", symbol, O_REJECTED,
+                            result={"code": "ENTRY_NOT_AUTHORIZED",
+                                    "msg": f"{e.code}: {e.detail}"[:250]})
+                        self._brain_sig_write(decision_id,
+                                              BD_RETRYABLE_BLOCK, now_ms)
+                        rec["result"] = f"BLOCKED (yetki geçidi: {e.code})"
+                        rec["blockers"] = [f"ENTRY_AUTH:{e.code}:"
+                                           f"{e.detail}"[:200]]
+                        self._log("live_orders.jsonl", rec)
+                        self.rm._event("ENTRY_BLOCKED",
+                                       f"{symbol} yetki geçidi RED: "
+                                       f"{e.code} {e.detail}"[:300])
+                        self.entry_auth.audit_decision(
+                            allowed=False, gate_vector=rec["gate_vector"],
+                            symbol=symbol, direction=direction,
+                            now_ms=now_ms)
+                        return out
                     except UnknownResult as e:
                         self._upsert_order(cid, "ENTRY", symbol, O_UNKNOWN,
                                            result={"error": str(e)})
@@ -2004,6 +2260,9 @@ class LiveCanary:
                     # AŞAMA 3: POST başarılı → karar tüketildi (SUBMITTED;
                     # anında dolduysa _on_entry_filled FILLED'a yazar)
                     self._brain_sig_write(decision_id, BD_SUBMITTED)
+                    self.entry_auth.audit_decision(
+                        allowed=True, gate_vector=rec["gate_vector"],
+                        symbol=symbol, direction=direction, now_ms=now_ms)
                     rec["entry_client_id"] = cid
                     if resp.get("status") == O_FILLED:
                         rec.update(self._on_entry_filled(cid, resp, symbol,
@@ -2028,10 +2287,16 @@ class LiveCanary:
         kontrolünden sonra değişmiş olabilir. HALT da yeniden doğrulanır.
         BLOK32 görev-2: yön canlı giriş izni de burada YENİDEN okunur
         (sinyal değerlendirmesi ile emir arasındaki yarış penceresi kapalı).
-        Boş liste = geçer."""
+        Boş liste = geçer.
+
+        AŞAMA 5.5 (R6/R13): bağımsız ENTRY yetkisi de burada YENİDEN
+        okunur; PAUSE katı parser ile (bilinmeyen değer RED — R13)."""
         reasons = []
-        if self.entry_paused:
+        p = parse_flag_strict(self._get_state(ENTRY_PAUSE_KEY))
+        if p == FLAG_TRUE:
             reasons.append("ENTRY_PAUSED (operatör giriş duraklatması)")
+        elif p == FLAG_UNKNOWN:
+            reasons.append("ENTRY_PAUSED (değer BİLİNMEYOR — RED)")
         if self.rm.status == STATUS_HALTED or \
                 self.halt_state != HALT_ACTIVE:
             reasons.append(f"HALT ({self.rm.status}/{self.halt_state})")
@@ -2040,6 +2305,10 @@ class LiveCanary:
                 f"{_direction_disabled_label(direction)} "
                 f"(yön kilidi: {direction} canlı girişe KAPALI — "
                 "dir_enabled_* anahtarı '1' değil, fail-closed)")
+        auth = self._entry_auth_status()
+        if not auth.authorized:
+            reasons.append(f"ENTRY_AUTH ({auth.code}: {auth.detail}) — "
+                           "bağımsız giriş yetkisi YOK")
         return reasons
 
     # ---- fill doğrulama (GÖREV 2026-11-27 kusur 1 — ENA vakası) -----------
@@ -2564,10 +2833,13 @@ class LiveCanary:
         self._update_live_pos(pos_id, protection_client_id=cid,
                               protection_status=P_PENDING)
         try:
-            resp = self.exchange.new_algo_order(
+            # AŞAMA 5.5 (R3/R4): koruma emri de TEK gönderim kapısından —
+            # closePosition=true → PROTECT sınıfı → yetki kapısına tabi
+            # DEĞİL (R7: koruma EXIT'in bağımsızlığını korur)
+            resp = self._submit_exchange_order(
                 symbol, side, "STOP_MARKET", trigger_price=stop,
                 working_type="MARK_PRICE", close_position=True,
-                client_algo_id=cid)
+                client_algo_id=cid, intent="PROTECT")
         except UnknownResult as e:
             self._upsert_order(cid, "PROTECTION", symbol, O_UNKNOWN,
                                pos_id=pos_id, result={"error": str(e)})
@@ -2823,9 +3095,12 @@ class LiveCanary:
         self.rm._event("EXIT_INTENT",
                        f"pos {pos_id} {symbol} qty {qty_str} reason {reason}")
         try:
-            resp = self.exchange.new_order(
+            # AŞAMA 5.5 (R3/R4/R7): çıkış emri de TEK gönderim kapısından —
+            # reduceOnly=true → REDUCE sınıfı → yetkiye/pause'a bağımlı
+            # DEĞİL (R7: EXIT bağımsızlığı)
+            resp = self._submit_exchange_order(
                 symbol, side, "MARKET", quantity=qty_str, reduce_only=True,
-                client_order_id=cid, new_order_resp_type="RESULT")
+                client_order_id=cid, intent="EXIT")
         except UnknownResult as e:
             self._upsert_order(cid, "EXIT", symbol, O_UNKNOWN, pos_id=pos_id,
                                attempt=attempt, result={"error": str(e)})
@@ -3904,6 +4179,20 @@ class LiveCanary:
                 "'PARTIALLY_FILLED') OR (status='FILLED' AND (pos_id IS "
                 "NULL OR pos_id='')))").fetchall():
             self._resolve_entry_order(row[0], row[1])
+        # 3.7) AŞAMA 5.5 (R7): pause/revoke sonrası dolmamış giriş emri
+        # politikası (~60s'de bir; varsayılan YALNIZ görünür alarm — iptal
+        # bayrağı operatör kararı). Çıkış/koruma akışlarından BAĞIMSIZ ve
+        # onları etkilemez.
+        if now - int(self._get_state("last_resting_policy_check") or 0) \
+                > 60_000:
+            self._set_state("last_resting_policy_check", now)
+            try:
+                pol = self._resting_entry_policy(now)
+                if pol:
+                    cyc["resting_entry_policy"] = pol
+            except Exception as e:
+                self.rm._event("RESTING_POLICY_ERROR",
+                               f"{type(e).__name__}: {e}")
         # 4) limit değerlendirme (SAFE_EXIT / HALT tetikleri)
         try:
             actions = self.rm.enforce(now)
