@@ -50,9 +50,27 @@ CREATE TABLE IF NOT EXISTS positions (
     symbol TEXT NOT NULL, direction INTEGER NOT NULL,
     units REAL NOT NULL, entry_px REAL NOT NULL, entry_ts INTEGER NOT NULL,
     entry_comm REAL NOT NULL DEFAULT 0,
+    -- AŞAMA 5.2 (GÖREV 8 P0 2026-12-02'den taşındı) — giriş komisyonu
+    -- KAYNAK durumu:
+    --   CONFIRMED : gerçek fill'lerden (entry_fills) doğrulandı, kesin değer
+    --   UNKNOWN   : henüz doğrulanmadı; sayısal değer muhafazakâr TAHMİN
+    --               (taker oranı × notional) — 0 YAZILMAZ (zarar alkalanmaz)
+    --   ESTIMATED : doğrulama terminal olarak başarısız (USDT dışı komisyon
+    --               varlığı / geçmiş bulunamadı) — tahmin kalıcı, emekli
     status TEXT NOT NULL DEFAULT 'OPEN',       -- OPEN / CLOSED / SAFE_EXIT
     exit_px REAL, exit_ts INTEGER, exit_comm REAL,
-    realized REAL NOT NULL DEFAULT 0);
+    realized REAL NOT NULL DEFAULT 0,
+    entry_comm_status TEXT NOT NULL DEFAULT 'UNKNOWN');
+-- AŞAMA 5.2 (GÖREV 8 P0 2026-12-02'den taşındı) — fill kimliği üzerinden
+-- idempotent giriş fill defteri: (order_id, trade_id) birincil anahtar →
+-- aynı fill yeniden işlendiğinde İKİNCİ KEZ komisyon EKLENMEZ.
+-- positions.entry_comm bu defterden HESAPLANAN tek değerle yazılır (net
+-- zarara yalnız bir kez düşer — çift sayım kapalı).
+CREATE TABLE IF NOT EXISTS entry_fills (
+    order_id TEXT NOT NULL, trade_id TEXT NOT NULL,
+    symbol TEXT, price REAL, qty REAL,
+    commission REAL, commission_asset TEXT, ts INTEGER,
+    PRIMARY KEY (order_id, trade_id));
 CREATE TABLE IF NOT EXISTS funding (
     pos_id INTEGER NOT NULL, ts INTEGER NOT NULL, amount REAL NOT NULL,
     PRIMARY KEY (pos_id, ts));
@@ -80,6 +98,18 @@ class RiskManager:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         self.db.commit()
+        # AŞAMA 5.2 (GÖREV 8 P0'dan taşındı) — eski DB'ler için geçiş:
+        # positions tablosu entry_comm_status sütununu taşımıyorsa ekle
+        # (varsayılan UNKNOWN — eski satırların 0'lık entry_comm'i YENİDEN
+        # YAZILMAZ/değiştirilMEZ; yalnız etiketlenir: kaynak bilinmiyor).
+        # Yeni tablo entry_fills SCHEMA ile zaten oluşur (IF NOT EXISTS).
+        try:
+            self.db.execute("ALTER TABLE positions ADD COLUMN "
+                            "entry_comm_status TEXT NOT NULL "
+                            "DEFAULT 'UNKNOWN'")
+            self.db.commit()
+        except sqlite3.OperationalError:
+            pass                      # sütun zaten var — değişiklik yok
         if self._get_state("status") is None:
             self._set_state("status", STATUS_ACTIVE)
         # B.1 İŞ 4: hesap-seviyesi CROSS risk kapısı (canary_account_risk_gate.
@@ -147,30 +177,102 @@ class RiskManager:
 
     # ---- pozisyon muhasebesi ----------------------------------------------
     def open_position(self, symbol, direction, notional, entry_px, now_ms,
-                      entry_comm=0.0):
-        """check_order ile onaylanmış emrin sonucunu kaydeder."""
+                      entry_comm=0.0, entry_comm_status="UNKNOWN"):
+        """check_order ile onaylanmış emrin sonucunu kaydeder.
+
+        AŞAMA 5.2 (GÖREV 8 P0'dan taşındı): entry_comm artık KAYNAK
+        etiketiyle yazılır (CONFIRMED/UNKNOWN/ESTIMATED — bkz. SCHEMA
+        yorumu). Gerçek fill verisi yoksa çağıran 0 DEĞİL muhafazakâr
+        tahmin yazar; 0 yazmak yasaklandı (zarar alkalanamaz)."""
         with self._lock:
             units = notional / entry_px
             cur = self.db.execute(
                 "INSERT INTO positions (symbol, direction, units, entry_px,"
-                " entry_ts, entry_comm) VALUES (?,?,?,?,?,?)",
-                (symbol, direction, units, entry_px, now_ms, entry_comm))
+                " entry_ts, entry_comm, entry_comm_status) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (symbol, direction, units, entry_px, now_ms, entry_comm,
+                 entry_comm_status))
             self.db.commit()
             return cur.lastrowid
 
     def close_position(self, pos_id, exit_px, now_ms, exit_comm=0.0):
-        """Risk AZALTAN işlem — HALT'ta da çağrılabilir (kural 9)."""
+        """Risk AZALTAN işlem — HALT'ta da çağrılabilir (kural 9).
+
+        AŞAMA 5.2 (GÖREV 8 P0'dan taşındı): kapanışta hâlâ UNKNOWN olan
+        giriş komisyonu ESTIMATED'a emekli edilir (doğrulama penceresi
+        kapandı — açık pozisyon döngüsü artık sorgulamaz; tahmin kalıcı
+        ve ETİKETLİ kalır, sayısal değer DEĞİŞMEZ)."""
         with self._lock:
             pos = self._pos(pos_id)
             realized = (pos["direction"] * pos["units"] *
                         (exit_px - pos["entry_px"]))
             self.db.execute(
                 "UPDATE positions SET status='CLOSED', exit_px=?, exit_ts=?,"
-                " exit_comm=?, realized=? WHERE pos_id=?",
+                " exit_comm=?, realized=?, "
+                "entry_comm_status=CASE WHEN entry_comm_status='UNKNOWN' "
+                "THEN 'ESTIMATED' ELSE entry_comm_status END "
+                "WHERE pos_id=?",
                 (exit_px, now_ms, exit_comm, realized, pos_id))
             self.db.commit()
             self.enforce(now_ms)
             return realized
+
+    def note_entry_fill(self, order_id, trade_id, symbol=None, price=None,
+                        qty=None, commission=None, commission_asset=None,
+                        ts=None):
+        """Fill kimliğiyle idempotent giriş fill kaydı (AŞAMA 5.2 — GÖREV
+        8 P0'dan taşındı). (order_id, trade_id) birincil anahtar → INSERT
+        OR IGNORE: aynı fill yeniden işlendiğinde İKİNCİ KEZ komisyon
+        eklenmez. Dönüş: yeni satır yazıldıysa 1, zaten varsa 0."""
+        with self._lock:
+            # NOT: bu derlemede (Python 3.12.3/sqlite 3.45.1) INSERT
+            # imlecinin rowcount'u -1 döner — güvenilir ayrım connection
+            # total_changes deltasıyla kurulur (UPDATE rowcount güvenlidir)
+            before = self.db.total_changes
+            self.db.execute(
+                "INSERT OR IGNORE INTO entry_fills (order_id, trade_id,"
+                " symbol, price, qty, commission, commission_asset, ts) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (str(order_id), str(trade_id), symbol, price, qty,
+                 commission, commission_asset, ts))
+            n = self.db.total_changes - before
+            self.db.commit()
+            return n
+
+    def entry_fill_totals(self, order_id):
+        """Emrin doğrulanmış fill toplamları: komisyon toplamı, miktar
+        toplamı, satır sayısı, USDT-dışı varlık var mı."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT COALESCE(SUM(commission),0), COALESCE(SUM(qty),0),"
+                " COUNT(*), SUM(CASE WHEN commission_asset IS NOT NULL AND"
+                " commission_asset!='USDT' THEN 1 ELSE 0 END) "
+                "FROM entry_fills WHERE order_id=?",
+                (str(order_id),)).fetchone()
+            return {"commission": row[0], "qty": row[1], "fills": row[2],
+                    "non_usdt": (row[3] or 0) > 0}
+
+    def set_entry_comm(self, pos_id, comm, status, force=False):
+        """Giriş komisyonunu kaynağıyla yazar (AŞAMA 5.2 — GÖREV 8 P0'dan
+        taşındı). Korumalar:
+          - CONFIRMED değer/konu ASLA ezilmez (force=False'ta) — yeniden
+            doğrulama döngüsü kesin değeri bozamaz;
+          - force=True yalnız kısmi-fill BÜYÜMESİ için: eski kesin kısım +
+            yeni tahmin karışımı → UNKNOWN'a düşer, sonraki doğrulama
+            döngüsü tüm fill'leri yeniden toplar."""
+        with self._lock:
+            if not force:
+                cur = self.db.execute(
+                    "UPDATE positions SET entry_comm=?, entry_comm_status=? "
+                    "WHERE pos_id=? AND (entry_comm_status IS NULL OR "
+                    "entry_comm_status!='CONFIRMED')",
+                    (comm, status, pos_id))
+            else:
+                cur = self.db.execute(
+                    "UPDATE positions SET entry_comm=?, entry_comm_status=? "
+                    "WHERE pos_id=?", (comm, status, pos_id))
+            self.db.commit()
+            return cur.rowcount == 1
 
     def note_funding(self, pos_id, ts_ms, amount):
         with self._lock:
