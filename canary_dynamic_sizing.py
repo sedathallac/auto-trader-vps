@@ -48,7 +48,7 @@ import math
 from typing import List, Optional
 
 from canary_liquidation import liquidation_price
-from canary_risk import MAX_POSITION_NOTIONAL
+from canary_risk import MAX_POSITION_NET_LOSS, MAX_POSITION_NOTIONAL
 
 # ---- ret kodları (DS_ = dynamic sizing) -------------------------------------
 DS_PARAMS_UNCONFIGURED = "DS_PARAMS_UNCONFIGURED"
@@ -146,6 +146,7 @@ def dynamic_size(*, symbol: str, direction: int, price: float,
                  brackets: Optional[List[dict]] = None,
                  filters: Optional[dict] = None,
                  notional_hard_cap: float = MAX_POSITION_NOTIONAL,
+                 risk_hard_cap: float = MAX_POSITION_NET_LOSS,
                  wallet_eff: Optional[float] = None) -> dict:
     """Dinamik pozisyon büyüklüğü hesabı (saf fonksiyon).
 
@@ -175,6 +176,13 @@ def dynamic_size(*, symbol: str, direction: int, price: float,
       filters            — {stepSize, minQty, minNotional, quantityPrecision}
       notional_hard_cap  — sembol notional hard cap (guardrail; varsayılan
                            MAX_POSITION_NOTIONAL — operatör politikası)
+      risk_hard_cap      — pozisyon başı TOPLAM net risk hard cap (USDT).
+                           AŞAMA 5.4: koruma stop'u (canary_stop_risk)
+                           pozisyonun stop_risk_usdt'sini BÜTÇE olarak
+                           kullanır ve bu değer MAX_POSITION_NET_LOSS'U
+                           AŞAMAZ — sizing bu tavana uyarsa teorik risk =
+                           fiili koruma riski (tek sözleşme). risk_final
+                           bu cap'i ASLA aşamaz (guardrail, hedef DEĞİL).
       wallet_eff         — likidasyon modeli cross cüzdanı (None → equity)
 
     Dönüş: {ok, reasons, warnings, notional, qty, qty_str, audit} —
@@ -290,7 +298,16 @@ def dynamic_size(*, symbol: str, direction: int, price: float,
     # kısılır (1/(1 + Σ|corr|×risk/portföy bütçesi) — SizingBrain formülü)
     portfolio_factor = 1.0 / (1.0 + corr_weighted / portfolio_budget)
     audit["portfolio_factor"] = portfolio_factor
-    risk_final = min(risk_scaled, portfolio_remaining) * portfolio_factor
+    # AŞAMA 5.4: risk_hard_cap — pozisyon başı net risk, koruma stop'unun
+    # icra edebileceği MAX_POSITION_NET_LOSS sözleşmesini AŞAMAZ. Aşsaydı
+    # teorik sizing riski ile fiili koruma stop'u tutarsız kalırdı (stop
+    # teoriyi karşılayamazdı). Bu mevcut operatör hard limitidir (icat değil).
+    if not _finite_pos(risk_hard_cap) or float(risk_hard_cap) <= 0:
+        return _out(False, [f"DS_INVALID_INPUT:risk_hard_cap={risk_hard_cap!r}"],
+                    warnings, audit)
+    audit["risk_hard_cap"] = float(risk_hard_cap)
+    risk_final = min(risk_scaled, portfolio_remaining,
+                     float(risk_hard_cap)) * portfolio_factor
     audit["risk_final"] = risk_final
     if risk_final <= 0:
         return _out(False, [DS_ZERO_SIZE + ":risk_final<=0"], warnings, audit)
