@@ -122,6 +122,20 @@ CALIBRATION_8SYM = {
 # tekilleştirme operatör kararıdır (rapor:
 # ~/canary-stage-s4-calibration-return-basis-20261129.md).
 CALIBRATION_RETURN_BASIS = "NET_OF_COSTS"
+
+# AŞAMA 5.1 (2026-12-04): aday kayıtlarında taşıyan şeffaflık notu.
+# 'expected_gross_return_pct' alan adı yanıltıcıdır: değer KALİBRASYON NET
+# beklentisidir (maliyetler kalibrasyonda zaten düşüldü — S4 kanıtı);
+# 'expected_net_return_pct' ise sembol maliyetlerinin İKİNCİ kez düşülmesi
+# (bilinçli ek konservatif tampon, tekilleştirme operatör kararı bekler).
+# Aşama 4 denetiminde alan '1bp edge' olarak YANLIŞ okundu — kayıtta
+# görünür not yanlış okumayı engeller. Alan adlarının değiştirilmesi şema
+# kırılımıdır → operatör kararı, bu aşamada YAPILMADI.
+COST_BASIS_NOTE = (
+    "getiri_tabani: expected_gross_return_pct=kalibrasyon NET beklentisi "
+    "(maliyetler kalibrasyonda dusuldu, S4 kaniti); "
+    "expected_net_return_pct=ayni sembol maliyetlerinin IKINCI kez "
+    "dusulmesi (S4 konservatif tampon; tekillestirme operator karari)")
 CALIBRATION_SOURCE = {
     "path": "~/blok32-calibration/result.json",
     "sha256": "ae9bc3924b81d7f2363bc2c06c8b49dbbc5fdd56a0de5ab1bfaee4310e873df9",
@@ -255,19 +269,33 @@ def roundtrip_cost_pct(spread_pct: Optional[float],
                  MALİYET sayılır — BLOK32 kalibrasyon semantiği)
 
     spread/funding None veya hold_bars <= 0 → None (fail-closed: maliyet
-    hesaplanamıyansa pozitif sinyal İLAN EDİLMEZ)."""
-    if spread_pct is None or spread_pct < 0 or \
-            last_funding_rate is None or not (hold_bars > 0):
+    hesaplanamıyansa pozitif sinyal İLAN EDİLMEZ).
+
+    AŞAMA 5.1 (2026-12-04): NaN/±inf girişleri de None (fail-closed). Eski
+    kodda NaN spread/rate CPython'da max(taban, nan) → taban sıralamasıyla
+    SESSİZCE tabana dönüşüyordu (fail-open) ve ±inf `spread_pct < 0`
+    filtresini geçiyordu. Artık bütün girişler ve SONUÇ finite
+    doğrulanır; finite olmayan maliyet 'hesaplanamadı' sayılır → RED."""
+    if spread_pct is None or last_funding_rate is None:
+        return None
+    if not (math.isfinite(spread_pct) and spread_pct >= 0
+            and math.isfinite(last_funding_rate)
+            and math.isfinite(hold_bars) and hold_bars > 0):
         return None
     slip_side = max(SLIPPAGE_FLOOR_PCT, spread_pct / 2.0)
     fund_bar = max(FUNDING_FLOOR_PER_BAR, abs(last_funding_rate) * 100.0 / 2.0)
-    return 2.0 * (TAKER_FEE_PCT + slip_side) + fund_bar * hold_bars
+    costs = 2.0 * (TAKER_FEE_PCT + slip_side) + fund_bar * hold_bars
+    return costs if math.isfinite(costs) else None
 
 
 def slippage_estimate_pct(spread_pct: Optional[float]) -> Optional[float]:
     """Yön başına slippage tahmini (YÜZDE-NOKTA): taban ile anlık yarı-spread'in
-    büyüğü. Spread yok → None."""
-    if spread_pct is None or spread_pct < 0:
+    büyüğü. Spread yok → None.
+
+    AŞAMA 5.1 (2026-12-04): NaN/±inf spread de None (fail-closed) — eski
+    kodda max(taban, nan) sırası NaN'i sessizce tabana çeviriyordu."""
+    if spread_pct is None or not (math.isfinite(spread_pct)
+                                   and spread_pct >= 0):
         return None
     return max(SLIPPAGE_FLOOR_PCT, spread_pct / 2.0)
 
@@ -332,9 +360,24 @@ def gate_market_data(symbol: str, *, ticker: Optional[dict],
         return UniverseGateResult(
             symbol, False, (f"{BR_STALE_MARKET_DATA}:parse={type(e).__name__}",))
 
+    # AŞAMA 5.1 (2026-12-04): ±inf fiyatlar `> 0` filtresini geçiyordu
+    # (fail-open) — isfinite doğrulaması eklendi. NaN zaten `> 0`
+    # karşılaştırmalarında False döndüğü için elenir; ±inf elenmiyordu.
+    if not (math.isfinite(last) and math.isfinite(bid)
+            and math.isfinite(ask)):
+        return UniverseGateResult(
+            symbol, False, (f"{BR_STALE_MARKET_DATA}:nonfinite_prices",))
     if not (last > 0 and bid > 0 and ask > 0 and ask >= bid):
         return UniverseGateResult(
             symbol, False, (f"{BR_STALE_MARKET_DATA}:invalid_prices",))
+    # AŞAMA 5.1 (2026-12-04): funding oranı ve 24h hacim finite değilse RED.
+    # Eski kodda NaN qv `qv < min` karşılaştırmasını False yaparak likidite
+    # kapısını SESSİZCE geçiyordu; NaN rate aşağı akışta maliyet modelinde
+    # tabana dönüşüyordu. İkisi de artık görünür ret nedenidir (fail-closed).
+    if not math.isfinite(rate):
+        reasons.append(f"{BR_STALE_MARKET_DATA}:nonfinite_funding_rate")
+    if not math.isfinite(qv):
+        reasons.append(f"{BR_STALE_MARKET_DATA}:nonfinite_quote_volume")
     # EK AŞAMA A (K7) 2026-11-29: timestamp ZORUNLU ve doğrulanmış —
     # age=None üzerinden güvenli kabul YOK (eski davranış fail-open'di).
     age = None
@@ -452,7 +495,10 @@ class BrainScanner:
                                f"score={score:.1f}<{theta:.1f}")
         if costs is None:
             reasons.append(f"{BR_COSTS_EXCEED_EXPECTED_EDGE}:costs_uncomputable")
-        elif net is not None and net <= 0:
+        # AŞAMA 5.1 (2026-12-04): `net <= 0` NaN'de False dönerdi (fail-open
+        # — NaN net geçerli sayılıyordu). `not (net > 0)` NaN ve −inf net'i
+        # de RED eder; +inf net zaten costs=None yolunda elenir.
+        elif net is not None and not (net > 0):
             reasons.append(f"{BR_COSTS_EXCEED_EXPECTED_EDGE}:"
                            f"net={net:+.3f}%<=0")
 
@@ -460,6 +506,10 @@ class BrainScanner:
             decision = DECISION_REJECTED
         else:
             decision = DECISION_CANDIDATE
+
+        # AŞAMA 5.1 (2026-12-04): aday kaydında getiri tabanı şeffaflık notu
+        # (COST_BASIS_NOTE) — karar gerekçesi loglarda/kayıtta görünür.
+        notes = (COST_BASIS_NOTE,) if decision == DECISION_CANDIDATE else ()
 
         return PredictionRecord(
             symbol=symbol, direction=direction, ts=now_ms, cycle_id=cycle_id,
@@ -488,7 +538,7 @@ class BrainScanner:
             volume_confirmation=vol_conf, sigma_bar=sigma_bar,
             sigma_annualized=(sigma_bar * math.sqrt(6.0 * 365.0)
                               if sigma_bar else None),
-            sizing=sizing)
+            sizing=sizing, notes=notes)
 
 
 def cycle_decision(records) -> str:
