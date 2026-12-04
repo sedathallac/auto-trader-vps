@@ -177,7 +177,9 @@ class NewUsdtBase(unittest.TestCase):
 
     def rebuild_brain_db(self):
         brain_fixture_db(self.brain_path, [{
-            "cycle_id": 11, "ts": NOW, "decision": "CANDIDATE",
+            # AŞAMA 5.5 (R8): döngü ts'si kayıtlarla ve saatla uyumlu —
+            # clock'tan ileride bir ts BA_CLOCK_FUTURE ile RED olurdu
+            "cycle_id": 11, "ts": self.clock(), "decision": "CANDIDATE",
             "model_version": MODEL_VERSION, "universe_eligible": 2,
             "records": self.records}])
 
