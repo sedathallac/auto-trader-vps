@@ -64,10 +64,18 @@ from canary_exchange import (ExchangeError, ExchangeUnavailable,
 from canary_liquidation import (LiquidationModel, LIQUIDATION_RISK_UNVERIFIED,
                                 round_to_tick)
 from h1_adapter import H1SignalEngine
-from canary_brain import TAKER_FEE_PCT
+from canary_brain import (TAKER_FEE_PCT, CALIBRATION_8SYM,
+                          calibration_confidence, roundtrip_cost_pct)
 from canary_brain_adapter import (SIGNAL_SOURCE_H1, SIGNAL_SOURCE_BRAIN,
                                   BrainDecisionSource,
                                   decision_bar_open_ts_for)
+from canary_dynamic_sizing import (DynamicSizingParams, dynamic_size,
+                                   validate_params,
+                                   DS_STOP_UNAVAILABLE,
+                                   DS_EQUITY_STALE, DS_EQUITY_UNAVAILABLE,
+                                   DS_COSTS_UNAVAILABLE,
+                                   DS_HELD_RISK_UNAVAILABLE,
+                                   DS_MARGIN_UNVERIFIED)
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -95,6 +103,27 @@ BRAIN_EXIT_POLICY_RISK_ONLY = "RISK_ONLY"
 BRAIN_EXIT_POLICY_RISK_AND_H1 = "RISK_AND_H1"
 BRAIN_EXIT_POLICIES = (BRAIN_EXIT_POLICY_RISK_ONLY,
                        BRAIN_EXIT_POLICY_RISK_AND_H1)
+
+# AŞAMA 5.3 (2026-12-04) — pozisyon büyüklüğü modu: operatör canary_state
+# onay kapısı (brain_exit_policy deseniyle aynı — fail-closed). İki değer:
+#   FIXED_NOTIONAL (varsayılan/anahtar yok) — mevcut kanonik davranış:
+#                 CANARY_NOTIONAL×(1−ENTRY_SIZE_BUFFER) sabit hedef, beyin
+#                 önerisi yalnız tavana kadar KISILARAK kabul edilir.
+#   DYNAMIC_RISK  — equity×operatör oranı risk bütçesi / stop+maliyet
+#                 birim riski (canary_dynamic_sizing). sizing_params YOKSA
+#                 ya da herhangi bir girdi doğrulanamazsa giriş ENGELLENİR
+#                 (sabit boyuta sessiz dönüş YOKTUR — fail-closed).
+# Hard notional/loss limitleri (100/100/5/10 USDT) her iki modda da
+# guardrail olarak ÇALIŞMAYA DEVAM EDER (hedef değil, güvenlik tavanı).
+SIZING_MODE_KEY = "sizing_mode"
+SIZING_MODE_FIXED = "FIXED_NOTIONAL"
+SIZING_MODE_DYNAMIC = "DYNAMIC_RISK"
+# dinamik modda GERİ ALINABİLİR (veri geçiciliği) DS ret kodları — beyin
+# kararı tazelik penceresi içinde yeniden değerlendirilir; kalanlar kalıcı
+# (yapılandırma/filtre/kısıt kaynaklı)
+DS_RETRYABLE_CODES = (DS_EQUITY_STALE, DS_EQUITY_UNAVAILABLE,
+                      DS_COSTS_UNAVAILABLE, DS_HELD_RISK_UNAVAILABLE,
+                      DS_MARGIN_UNVERIFIED)
 
 # AŞAMA 3 (P1) 2026-11-28 — beyin kararı dedup YAŞAM DÖNGÜSÜ değerleri
 # (brainsig:{decision_id} anahtarının DEĞERİ). Eski biçim (yalnız yön
@@ -498,7 +527,8 @@ class LiveCanary:
                  filters=None, liq_model: Optional[LiquidationModel] = None,
                  clock_ms=None, log_dir=None, entry_policy=None,
                  signal_source=SIGNAL_SOURCE_H1,
-                 brain_source: Optional[BrainDecisionSource] = None):
+                 brain_source: Optional[BrainDecisionSource] = None,
+                 sizing_params: Optional[DynamicSizingParams] = None):
         self.db_path = str(db_path)
         self.dir = Path(log_dir or os.path.dirname(self.db_path))
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -546,6 +576,10 @@ class LiveCanary:
             raise ValueError("BRAIN_PRIMARY modu brain_source ister "
                              "(BrainDecisionSource)")
         self.brain_source = brain_source
+        # AŞAMA 5.3: dinamik boyutlama operatör parametreleri (runner env'den
+        # kurulur; None → dinamik mod kullanılamaz → sizing_mode=DYNAMIC_RISK
+        # iken her giriş DS_PARAMS_UNCONFIGURED ile ENGELLENİR — fail-closed)
+        self.sizing_params = sizing_params
         # kalite modeli: engine durumunu OKUR (closes/var), kendi hacim/
         # sigma penceresini canlı + warmup replay barlarıyla besler
         self.quality = cq.QualityModel(self.engine)
@@ -1582,12 +1616,134 @@ class LiveCanary:
         prec = int(f.get("quantityPrecision", 8))
         return f"{qty:.{prec}f}", None
 
+    # ---- AŞAMA 5.3: equity-risk tabanlı dinamik boyutlama -------------------
+
+    def _sizing_mode(self):
+        """Operatör boyutlama modu (canary_state.sizing_mode; anahtar yok =
+        FIXED_NOTIONAL — kanonik davranış). Bilinmeyen değer → FIXED
+        (fail-safe: dinamik mod YALNIZ açık onayla çalışır)."""
+        mode = str(self._get_state(SIZING_MODE_KEY) or SIZING_MODE_FIXED)
+        return mode if mode in (SIZING_MODE_FIXED, SIZING_MODE_DYNAMIC) \
+            else SIZING_MODE_FIXED
+
+    def _dynamic_sizing(self, symbol, direction, ref_px, now_ms,
+                        stop_pct=None):
+        """canary_dynamic_sizing.dynamic_size için CANLI girdi toplama.
+
+        Equity kaynağı: rm.account_gate (runner bağlar) REST baseline'ı —
+        cross wallet + cross uPnL (AccountGate denetimiyle aynı tanım);
+        güncellik equity_max_age_ms parametresiyle kapılı (age=None → STALE).
+
+        Maliyet: canary_brain.roundtrip_cost_pct TEK KAYNAK — spread
+        bookTicker'dan (taze icra fiyatının kaynağı), funding premiumIndex
+        lastFundingRate'dan, tutma süresi OOS kalibrasyonundan
+        (CALIBRATION_8SYM). Bileşen eksik → maliyet hesaplanamıyor → RET.
+
+        Held risk: position_net_loss (NET semantik — brüt realized ile
+        KARIŞTIRILMAZ; Aşama 5.2) + tahmini çıkış komisyonu (taker —
+        ETİKETLİ tahmin). entry_comm_status etiketleri denetime taşınır
+        (UNKNOWN/ESTIMATED doğrulanmış gibi DEĞERLENDİRİLMEZ).
+
+        Korelasyon: bu dikişte None (konservatif 1.0 harcırah) — bar serisi
+        korelasyon kaynağı beyin tarama katmanındadır; üretim şartı olarak
+        raporlanır (eksik = harcırahın ÜSTÜ, fail-safe yön).
+        """
+        def _ret(reasons):
+            return {"ok": False, "reasons": list(reasons), "audit": {}}
+
+        # 0) operatör parametreleri — EN ÖNCE (canlı veri toplamadan):
+        #    eksik/geçersiz konfigün ret nedeni karışMASIN (parametresiz
+        #    dinamik mod equity/stop retleriyle MASKÖLENMEZ)
+        bad_params = validate_params(self.sizing_params)
+        if bad_params:
+            return _ret(bad_params)
+
+        # 1) stop: dinamik mod stop mesafesi OLMADAN boyutlandıramaz (H1
+        #    yolu stop üretmez → RET; sabit moda sessiz dönüş YOK)
+        if stop_pct is None:
+            return _ret([DS_STOP_UNAVAILABLE])
+        # 2) equity: AccountGate baseline (runner bağlıysa)
+        gate = getattr(self.rm, "account_gate", None)
+        if gate is None:
+            return _ret([DS_EQUITY_UNAVAILABLE +
+                         ":account_gate bağlı değil (runner)"])
+        try:
+            baseline = gate._baseline()
+        except Exception as e:
+            return _ret([f"{DS_EQUITY_UNAVAILABLE}:baseline:{type(e).__name__}"])
+        t2 = getattr(baseline, "totals_v2", None)
+        b3 = getattr(baseline, "balance_v3", None)
+        if t2 is None or b3 is None:
+            return _ret([DS_EQUITY_UNAVAILABLE +
+                         ":totals_v2/balance_v3 bileşeni yok"])
+        try:
+            equity = (t2.totalCrossWalletBalance + t2.totalCrossUnPnl)
+            avail = b3.usdt().availableBalance
+        except Exception as e:
+            return _ret([f"{DS_EQUITY_UNAVAILABLE}:parse:{type(e).__name__}"])
+        age = gate._age_ms(baseline, now_ms)
+        # 3) maliyet: spread (bookTicker) + funding (premiumIndex) + hold
+        try:
+            book = self.exchange.book_ticker(symbol)
+            bid, ask = float(book["bidPrice"]), float(book["askPrice"])
+        except Exception as e:
+            return _ret([f"{DS_COSTS_UNAVAILABLE}:bookTicker:{type(e).__name__}"])
+        mid = (bid + ask) / 2.0
+        if not (mid > 0) or not math.isfinite(mid):
+            return _ret([f"{DS_COSTS_UNAVAILABLE}:spread=geçersiz book"])
+        spread_pct = (ask - bid) / mid * 100.0
+        rate = None
+        try:
+            for row in (self.exchange.premium_index() or []):
+                if row.get("symbol") == symbol:
+                    rate = float(row.get("lastFundingRate"))
+                    break
+        except (TypeError, ValueError, ExchangeUnavailable):
+            rate = None
+        hold_bars = CALIBRATION_8SYM[direction]["oos_hold_bars"]
+        costs = roundtrip_cost_pct(spread_pct, rate, hold_bars)
+        if costs is None:
+            return _ret([DS_COSTS_UNAVAILABLE +
+                         ":roundtrip hesaplanamadı (spread/funding/hold)"])
+        # 4) held pozisyonlar: close-out NET risk + 5.2 etiketleri
+        held = []
+        for pos in self.rm.open_positions():
+            loss = self.rm.position_net_loss(pos, now_ms)
+            if loss is None:
+                return _ret([f"{DS_HELD_RISK_UNAVAILABLE}:{pos['symbol']} net zarar hesaplanamıyor (mark yok/stale)"])
+
+            mark = self.rm._mark(pos["symbol"], now_ms) or pos["entry_px"]
+            cur_notional = abs(pos["units"]) * mark
+            # tahmini çıkış komisyonu — taker oranı, ETİKETLİ tahmin
+            loss += cur_notional * TAKER_FEE_PCT / 100.0
+            held.append({"symbol": pos["symbol"], "corr": None,
+                         "risk_usdt": max(0.0, loss),
+                         "comm_status": (pos.get("entry_comm_status")
+                                         or "UNKNOWN")})
+        # 5) kanıt gücü (OOS kalibrasyon — yalnız KESİNTİ yönünde)
+        confidence = calibration_confidence(direction)
+        # 6) bracket + filtre
+        brackets = (self.liq.brackets or {}).get(symbol)
+        return dynamic_size(
+            symbol=symbol, direction=direction, price=ref_px,
+            stop_pct=stop_pct, roundtrip_cost_pct=costs,
+            cost_source="TAKER_ESTIMATE", equity=equity,
+            equity_age_ms=age, params=self.sizing_params,
+            confidence=confidence, held_positions=held,
+            available_balance=avail, brackets=brackets,
+            filters=self.filters.get(symbol))
+
     def try_entry(self, symbol, direction, ref_px, bar_ts, now_ms=None,
-                  qv=None, signal_px=None, decision_id=None, notional=None):
+                  qv=None, signal_px=None, decision_id=None, notional=None,
+                  stop_pct=None):
         """Tam giriş zinciri (§5 adım 1-9). ref_px = İCRA ANI fiyatı
         (BLOK31: strateji yolu bookTicker ask/bid getirir; eski bar açılışı
         ASLA kullanılmaz); signal_px = sinyal barı kapanışı (sapma kaydı).
         Ret/engel her durumda kayda geçer.
+
+        AŞAMA 5.3: stop_pct (YÜZDE-NOKTA) — dinamik boyutlama modunun stop
+        mesafesi girdisi (beyin kararının sigma tabanlı stop'u). Sabit
+        modda YOK SAYILIR (mevcut davranış değişmez).
 
         GÖREV §2 (2026-11-26): decision_id verilirse (BRAIN_PRIMARY yolu)
         idempotency çapası budur — brainsig:{decision_id} kalıcı anahtarı
@@ -1648,7 +1804,37 @@ class LiveCanary:
         # görev §2); hiçbir durumda operatör 100 USDT hard cap'ini aşamaz.
         # H1 yolu ve önerisiz beyin kaydı kanonik politika boyutunu kullanır.
         target_notional = CANARY_NOTIONAL * (1 - ENTRY_SIZE_BUFFER)
-        if notional is not None:
+        # AŞAMA 5.3 (2026-12-04): operatör sizing_mode=DYNAMIC_RISK onayıyla
+        # equity-risk tabanlı dinamik boyutlama. Beyin önerisi ve sabit
+        # politika boyutu bu modda YOK SAYILIR — motor çıktısı TEK yetkili
+        # (yine _sizing filtreleri + rm.check_order hard limitlerinden
+        # geçer). Motor ret → giriş ENGELLENİR (sabit boyuta sessiz dönüş
+        # YOKTUR — fail-closed); veri geçiciliği kaynaklı retler geri
+        # alınabilir (tazelik penceresi içinde yeniden değerlendirilir).
+        if self._sizing_mode() == SIZING_MODE_DYNAMIC:
+            dyn = self._dynamic_sizing(symbol, direction, ref_px, now_ms,
+                                       stop_pct=stop_pct)
+            rec["dynamic_sizing"] = {
+                k: dyn.get(k) for k in ("ok", "reasons", "capped_by")}
+            if not dyn.get("ok"):
+                retryable = any(r.startswith(DS_RETRYABLE_CODES)
+                                for r in dyn.get("reasons") or [])
+                self._brain_sig_write(
+                    decision_id,
+                    BD_RETRYABLE_BLOCK if retryable else
+                    BD_PERMANENT_REJECT, now_ms)
+                rec["result"] = "BLOCKED"
+                rec["blockers"] = list(dyn.get("reasons") or [])
+                self._log("live_orders.jsonl", rec)
+                self.rm._event(
+                    "ENTRY_BLOCKED",
+                    f"{symbol} dinamik boyutlama red: "
+                    f"{' | '.join(rec['blockers'])[:300]}")
+                return out
+            target_notional = dyn["notional"]
+            rec["dynamic_sizing"]["effective_risk_usdt"] = \
+                dyn.get("effective_risk_usdt")
+        elif notional is not None:
             # AŞAMA 5 (S5-A) 2026-11-28: NaN `<= 0` karşılaştırması False
             # üretir — sessizce min(nan, tavan)=nan boyutlamaya düşer ve
             # _sizing "nan" qty üretirdi; ±Infinity de öneri olarak
@@ -3991,7 +4177,10 @@ class LiveCanary:
         recs = self.try_entry(dec.symbol, dec.direction, px, bar_open,
                               now_ms, signal_px=dec.price,
                               decision_id=dec.decision_id,
-                              notional=dec.suggested_notional)
+                              notional=dec.suggested_notional,
+                              stop_pct=(float(dec.stop_distance_pct)
+                                        if dec.stop_distance_pct
+                                        is not None else None))
         # try_entry sonucu BRAIN_DECISION kaydına da bağlanır (denetim
         # izi: beyin kaydı → execution değerlendirmesi tek kayıtta görünür)
         rec["result"] = recs[0].get("result")
