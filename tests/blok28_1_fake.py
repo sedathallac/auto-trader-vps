@@ -16,6 +16,7 @@ Gerçek sözleşme davranışları:
     kalan EXPIRED (IOC benzeri).
   - outage: GET → ExchangeUnavailable; POST/DELETE → UnknownResult.
 """
+import secrets
 import time
 
 from canary_exchange import (ExchangeUnavailable, UnknownResult,
@@ -509,11 +510,63 @@ def make_canary(tmpdir, ex=None, t0=T0, verified_liq=True, symbols=None,
     if signal_source is not None:
         kw["signal_source"] = signal_source
         kw["brain_source"] = brain_source
-    return LiveCanary(db, ex, symbols=symbols or ex.symbols, t0_ms=t0,
-                      filters=ex.filters, liq_model=liq,
-                      clock_ms=ex._clock, log_dir=str(tmpdir),
-                      entry_policy=entry_policy or cq.ENTRY_POLICY_FLIP_ONLY,
-                      **kw)
+    lc = LiveCanary(db, ex, symbols=symbols or ex.symbols, t0_ms=t0,
+                    filters=ex.filters, liq_model=liq,
+                    clock_ms=ex._clock, log_dir=str(tmpdir),
+                    entry_policy=entry_policy or cq.ENTRY_POLICY_FLIP_ONLY,
+                    **kw)
+    # AŞAMA 5.5: test fixture'ı operatör grant'ini modeller (aşağıda).
+    grant_entry_auth(lc)
+    return lc
+
+
+def grant_entry_auth(lc, ttl_ms=None):
+    """AŞAMA 5.5 test fixture'ı: operatör ENTRY yetki grant'ini modeller.
+
+    Üretimde yetkiyi ON yapabilen TEK yol operatör CLI grant'ıdır
+    (canary_entry_auth.EntryAuthStore.grant; TTL ≤ 7200s). Test
+    fixture'ı, FakeClock'ın uzun pencerelerini (bazı senaryolar saatı
+    100-500 bar ≈ 17-84 gün ileri alır; test_brain_primary T0→NOW+400bar)
+    desteklemek için doğrudan GEÇERLİ bir durum satırı yazar: etiket
+    compute_state_tag ile üretilir → status() doğrulaması GERÇEK yolunu
+    izler (HMAC + instance + TTL). Bu YALNIZ test kodudur; üretim
+    modüllerinde eşdeğeri YOKTUR (E6 statik test kanıtlar). Varsayılan
+    TTL 400 gündür (saat atlamaları); TTL davranışını test eden
+    senaryolar ttl_ms'i AÇIKÇA verir.
+
+    restart sonrası lc2 gibi YENİ süreç örnekleri için yeniden
+    çağrılır (instance bağlaması nedeniyle eski grant zaten geçersiz)."""
+    import sqlite3
+
+    from canary_entry_auth import EntryAuthStore, compute_state_tag
+    store = EntryAuthStore(lc.db_path, now_ms=lc._now)
+    key = store._ensure_key()
+    now = lc._now()
+    ttl = int(ttl_ms or (400 * 24 * 3600 * 1000))
+    grant_id = "GT" + secrets.token_hex(8)
+    nonce = secrets.token_hex(16)
+    tag = compute_state_tag(
+        key, authorized=1, grant_id=grant_id, nonce=nonce,
+        operator="test-fixture", reason="test fixture operator grant",
+        issued_at_ms=now, expires_at_ms=now + ttl,
+        process_instance=lc._process_instance)
+    db = sqlite3.connect(lc.db_path, timeout=30)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM entry_auth_state")
+        db.execute(
+            "INSERT INTO entry_auth_state (singleton, authorized,"
+            " grant_id, nonce, operator, reason, issued_at_ms,"
+            " expires_at_ms, process_instance, integrity_tag)"
+            " VALUES (1,1,?,?,?,?,?,?,?,?)",
+            (grant_id, nonce, "test-fixture",
+             "test fixture operator grant", now, now + ttl,
+             lc._process_instance, tag))
+        db.commit()
+    finally:
+        db.close()
+    return {"grant_id": grant_id, "expires_at_ms": now + ttl}
 
 
 def prime(lc):

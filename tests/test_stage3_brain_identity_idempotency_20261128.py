@@ -134,7 +134,7 @@ class TestT0GateBarOpen(BrainPrimaryBase):
         make_brain_db(self.brain_path, [brain_record(SYM, 1, ts=NOW)])
         lc = self._make(t0=NOW)          # karar barı NOW'da kapandı
         prime(lc)                        # reconciled_ok miras alınmaz (§569)
-        out = lc.strategy_tick(now_ms=self.clock())
+        out = self._brain_tick(lc)  # AŞAMA 5.5 (R8): saat NOW'a uyum
         attempts = [r for r in out if r.get("kind") == "LIVE_ENTRY_ATTEMPT"]
         self.assertEqual(len(attempts), 1)
         self.assertEqual(attempts[0]["result"], "BLOCKED")
@@ -152,7 +152,7 @@ class TestT0GateBarOpen(BrainPrimaryBase):
         lc = self._make(t0=BAR_OPEN + BAR // 2)     # bar ortası
         prime(lc)                        # reconciled_ok miras alınmaz (§569)
         set_direction_enabled(lc.db_path, 1, True, "t", "test")
-        out = lc.strategy_tick(now_ms=self.clock())
+        out = self._brain_tick(lc)  # AŞAMA 5.5 (R8): saat NOW'a uyum
         attempts = [r for r in out if r.get("kind") == "LIVE_ENTRY_ATTEMPT"]
         self.assertEqual(len(attempts), 1)
         self.assertNotIn("T0 öncesi/eski sinyal",
@@ -172,7 +172,9 @@ class TestDedupLifecycle(BrainPrimaryBase):
         return expected_did(SYM, 1)
 
     def _tick(self):
-        return self.lc.strategy_tick(now_ms=self.clock())
+        # AŞAMA 5.5 (R8): beyin kayıtları ts=NOW — _brain_tick saat uyumunu
+        # ve taze mark modelini sağlar (gelecek-dated kayıt RED olurdu)
+        return self._brain_tick()
 
     def _refresh_marks(self):
         """Saat ilerletildikten sonra mark tazeliğini koru (üretim
