@@ -27,6 +27,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary, prime,
+    grant_entry_auth,
                                  open_one, loss_mark, T0)
 
 BAR = 4 * 3600 * 1000
@@ -193,6 +194,7 @@ class TotalHaltTests(unittest.TestCase):
                          t0_ms=T0, filters=self.ex.filters, liq_model=liq,
                          clock_ms=self.ex._clock,
                          log_dir=self.tmp.name)
+        grant_entry_auth(lc2)
         self.assertEqual(lc2.halt_state, HALT_LOCKED)      # durum KALICI
         self.assertEqual(lc2.rm.status, STATUS_HALTED)
         out = lc2.try_entry("LINKUSDT", 1, 100.0, T0 + 9 * BAR,

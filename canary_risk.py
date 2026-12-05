@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS positions (
     symbol TEXT NOT NULL, direction INTEGER NOT NULL,
     units REAL NOT NULL, entry_px REAL NOT NULL, entry_ts INTEGER NOT NULL,
     entry_comm REAL NOT NULL DEFAULT 0,
-    -- GÖREV 8 (P0) 2026-12-02 — giriş komisyonu KAYNAK durumu:
+    -- AŞAMA 5.2 (GÖREV 8 P0 2026-12-02'den taşındı) — giriş komisyonu
+    -- KAYNAK durumu:
     --   CONFIRMED : gerçek fill'lerden (entry_fills) doğrulandı, kesin değer
     --   UNKNOWN   : henüz doğrulanmadı; sayısal değer muhafazakâr TAHMİN
     --               (taker oranı × notional) — 0 YAZILMAZ (zarar alkalanmaz)
@@ -72,12 +73,18 @@ CREATE TABLE IF NOT EXISTS positions (
     status TEXT NOT NULL DEFAULT 'OPEN',       -- OPEN / CLOSED / SAFE_EXIT
     exit_px REAL, exit_ts INTEGER, exit_comm REAL,
     realized REAL NOT NULL DEFAULT 0,
-    entry_comm_status TEXT NOT NULL DEFAULT 'UNKNOWN');
--- GÖREV 8 (P0) 2026-12-02 — fill kimliği üzerinden idempotent giriş fill
--- defteri: (order_id, trade_id) birincil anahtar → aynı fill yeniden
--- işlendiğinde İKİNCİ KEZ komisyon EKLENMEZ. positions.entry_comm bu
--- defterden HESAPLANAN tek değerle yazılır (net zarara yalnız bir kez
--- düşer — çift sayım kapalı).
+    entry_comm_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+    -- AŞAMA 5.4: dinamik boyutlama (5.3) sözleşmesinin İCRA stop'una
+    -- bağlandığı pozisyon-başı net stop-risk bütçesi (USDT). NULL = FIXED
+    -- mod / eski satır → _place_protection MAX_POSITION_NET_LOSS kullanır
+    -- (önceki davranış birebir). Dinamik modda = sizing'in
+    -- effective_risk_usdt'si; HARD SINIR MAX_POSITION_NET_LOSS (aşılamaz).
+    stop_risk_usdt REAL);
+-- AŞAMA 5.2 (GÖREV 8 P0 2026-12-02'den taşındı) — fill kimliği üzerinden
+-- idempotent giriş fill defteri: (order_id, trade_id) birincil anahtar →
+-- aynı fill yeniden işlendiğinde İKİNCİ KEZ komisyon EKLENMEZ.
+-- positions.entry_comm bu defterden HESAPLANAN tek değerle yazılır (net
+-- zarara yalnız bir kez düşer — çift sayım kapalı).
 CREATE TABLE IF NOT EXISTS entry_fills (
     order_id TEXT NOT NULL, trade_id TEXT NOT NULL,
     symbol TEXT, price REAL, qty REAL,
@@ -110,15 +117,25 @@ class RiskManager:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         self.db.commit()
-        # GÖREV 8 (P0) 2026-12-02 — eski DB'ler için geçiş: positions tablosu
-        # entry_comm_status sütununu taşımıyorsa ekle (varsayılan UNKNOWN —
-        # eski satırların 0'lık entry_comm'i YENİDEN YAZILMAZ/değiştirilMEZ;
-        # yalnız etiketlenir: kaynak bilinmiyor). Yeni tablo entry_fills
-        # SCHEMA ile zaten oluşur (IF NOT EXISTS).
+        # AŞAMA 5.2 (GÖREV 8 P0'dan taşındı) — eski DB'ler için geçiş:
+        # positions tablosu entry_comm_status sütununu taşımıyorsa ekle
+        # (varsayılan UNKNOWN — eski satırların 0'lık entry_comm'i YENİDEN
+        # YAZILMAZ/değiştirilMEZ; yalnız etiketlenir: kaynak bilinmiyor).
+        # Yeni tablo entry_fills SCHEMA ile zaten oluşur (IF NOT EXISTS).
         try:
             self.db.execute("ALTER TABLE positions ADD COLUMN "
                             "entry_comm_status TEXT NOT NULL "
                             "DEFAULT 'UNKNOWN'")
+            self.db.commit()
+        except sqlite3.OperationalError:
+            pass                      # sütun zaten var — değişiklik yok
+        # AŞAMA 5.4 — eski DB'ler için geçiş: positions tablosu
+        # stop_risk_usdt sütununu taşımıyorsa ekle (NULL = FIXED mod;
+        # eski satırlar DEĞİŞTİRİLMEZ — koruma bütçeleri özgün −5 sözleşmesi
+        # ile kalır, yalnız dinamik modda açılan YENİ pozisyonlar değer yazar).
+        try:
+            self.db.execute("ALTER TABLE positions ADD COLUMN "
+                            "stop_risk_usdt REAL")
             self.db.commit()
         except sqlite3.OperationalError:
             pass                      # sütun zaten var — değişiklik yok
@@ -189,31 +206,37 @@ class RiskManager:
 
     # ---- pozisyon muhasebesi ----------------------------------------------
     def open_position(self, symbol, direction, notional, entry_px, now_ms,
-                      entry_comm=0.0, entry_comm_status="UNKNOWN"):
+                      entry_comm=0.0, entry_comm_status="UNKNOWN",
+                      stop_risk_usdt=None):
         """check_order ile onaylanmış emrin sonucunu kaydeder.
 
-        GÖREV 8 (P0) 2026-12-02: entry_comm artık KAYNAK etiketiyle yazılır
-        (CONFIRMED/UNKNOWN/ESTIMATED — bkz. SCHEMA yorumu). Gerçek fill
-        verisi yoksa çağıran 0 DEĞİL muhafazakâr tahmin yazar; 0 yazmak
-        yasaklandı (zarar alkalanamaz)."""
+        AŞAMA 5.2 (GÖREV 8 P0'dan taşındı): entry_comm artık KAYNAK
+        etiketiyle yazılır (CONFIRMED/UNKNOWN/ESTIMATED — bkz. SCHEMA
+        yorumu). Gerçek fill verisi yoksa çağıran 0 DEĞİL muhafazakâr
+        tahmin yazar; 0 yazmak yasaklandı (zarar alkalanamaz).
+
+        AŞAMA 5.4: stop_risk_usdt — dinamik boyutlama sözleşmesinin icra
+        stop'una bağlanacağı pozisyon-başı net stop-risk bütçesi (USDT).
+        None (varsayılan) = FIXED mod → _place_protection yalnız
+        MAX_POSITION_NET_LOSS kullanır (önceki davranış birebir)."""
         with self._lock:
             units = notional / entry_px
             cur = self.db.execute(
                 "INSERT INTO positions (symbol, direction, units, entry_px,"
-                " entry_ts, entry_comm, entry_comm_status) "
-                "VALUES (?,?,?,?,?,?,?)",
+                " entry_ts, entry_comm, entry_comm_status, stop_risk_usdt) "
+                "VALUES (?,?,?,?,?,?,?,?)",
                 (symbol, direction, units, entry_px, now_ms, entry_comm,
-                 entry_comm_status))
+                 entry_comm_status, stop_risk_usdt))
             self.db.commit()
             return cur.lastrowid
 
     def close_position(self, pos_id, exit_px, now_ms, exit_comm=0.0):
         """Risk AZALTAN işlem — HALT'ta da çağrılabilir (kural 9).
 
-        GÖREV 8 (P0) 2026-12-02: kapanışta hâlâ UNKNOWN olan giriş komisyonu
-        ESTIMATED'a emekli edilir (doğrulama penceresi kapandı — açık
-        pozisyon döngüsü artık sorgulamaz; tahmin kalıcı ve ETİKETLİ kalır,
-        sayısal değer DEĞİŞMEZ)."""
+        AŞAMA 5.2 (GÖREV 8 P0'dan taşındı): kapanışta hâlâ UNKNOWN olan
+        giriş komisyonu ESTIMATED'a emekli edilir (doğrulama penceresi
+        kapandı — açık pozisyon döngüsü artık sorgulamaz; tahmin kalıcı
+        ve ETİKETLİ kalır, sayısal değer DEĞİŞMEZ)."""
         with self._lock:
             pos = self._pos(pos_id)
             realized = (pos["direction"] * pos["units"] *
@@ -232,10 +255,10 @@ class RiskManager:
     def note_entry_fill(self, order_id, trade_id, symbol=None, price=None,
                         qty=None, commission=None, commission_asset=None,
                         ts=None):
-        """Fill kimliğiyle idempotent giriş fill kaydı (GÖREV 8 P0).
-        (order_id, trade_id) birincil anahtar → INSERT OR IGNORE: aynı fill
-        yeniden işlendiğinde İKİNCİ KEZ komisyon eklenmez. Dönüş: yeni satır
-        yazıldıysa 1, zaten varsa 0."""
+        """Fill kimliğiyle idempotent giriş fill kaydı (AŞAMA 5.2 — GÖREV
+        8 P0'dan taşındı). (order_id, trade_id) birincil anahtar → INSERT
+        OR IGNORE: aynı fill yeniden işlendiğinde İKİNCİ KEZ komisyon
+        eklenmez. Dönüş: yeni satır yazıldıysa 1, zaten varsa 0."""
         with self._lock:
             # NOT: bu derlemede (Python 3.12.3/sqlite 3.45.1) INSERT
             # imlecinin rowcount'u -1 döner — güvenilir ayrım connection
@@ -252,8 +275,8 @@ class RiskManager:
             return n
 
     def entry_fill_totals(self, order_id):
-        """Emrin doğrulanmış fill toplamları: (komisyon toplamı, miktar
-        toplamı, satır sayısı, USDT-dışı varlık var mı)."""
+        """Emrin doğrulanmış fill toplamları: komisyon toplamı, miktar
+        toplamı, satır sayısı, USDT-dışı varlık var mı."""
         with self._lock:
             row = self.db.execute(
                 "SELECT COALESCE(SUM(commission),0), COALESCE(SUM(qty),0),"
@@ -265,7 +288,8 @@ class RiskManager:
                     "non_usdt": (row[3] or 0) > 0}
 
     def set_entry_comm(self, pos_id, comm, status, force=False):
-        """Giriş komisyonunu kaynağıyla yazar (GÖREV 8 P0). Korumalar:
+        """Giriş komisyonunu kaynağıyla yazar (AŞAMA 5.2 — GÖREV 8 P0'dan
+        taşındı). Korumalar:
           - CONFIRMED değer/konu ASLA ezilmez (force=False'ta) — yeniden
             doğrulama döngüsü kesin değeri bozamaz;
           - force=True yalnız kısmi-fill BÜYÜMESİ için: eski kesin kısım +

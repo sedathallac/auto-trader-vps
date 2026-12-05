@@ -16,6 +16,7 @@ Gerçek sözleşme davranışları:
     kalan EXPIRED (IOC benzeri).
   - outage: GET → ExchangeUnavailable; POST/DELETE → UnknownResult.
 """
+import secrets
 import time
 
 from canary_exchange import (ExchangeUnavailable, UnknownResult,
@@ -96,12 +97,16 @@ class FakeExchange:
         self.algo_fail = {}                 # client_algo_id → BinanceApiError
         self.cancel_fills_first = set()     # iptal yarışı: önce dol
         self.partial_fill_qty = {}          # client_id → dolacak miktar
-        # GÖREV 8 (2026-12-02): üretim-gerçekçi RESULT respType — açıkken
-        # emir yanıtlarından (POST + query) fills[] KALDIRILIR ama userTrades
-        # kayıtları normal üretilir (üretimdeki ayrım birebir: POST yanıtında
-        # fill YOK, userTrades GET'te VAR). Varsayılan KAPALI → mevcut
-        # testlerin davranışı DEĞİŞMEZ.
+        # AŞAMA 5.2 (GÖREV 8'den taşındı): üretim-gerçekçi RESULT
+        # respType — açıkken emir yanıtlarından (POST + query) fills[]
+        # KALDIRILIR ama userTrades kayıtları normal üretilir (üretimdeki
+        # ayrım birebir: POST yanıtında fill YOK, userTrades GET'te VAR).
+        # Varsayılan KAPALI → mevcut testlerin davranışı DEĞİŞMEZ.
         self.resp_no_fills = False
+        # AŞAMA 5.3: premiumIndex satırları gerçek Binance gibi
+        # lastFundingRate TAŞIR (dinamik boyutlama maliyet girdisi);
+        # sembol bazlı override — varsayılan 0.0001 (üretim tipik değeri)
+        self.premium_funding_rate = {s: 0.0001 for s in self.symbols}
         self.post_calls = []                # tüm mutasyon çağrı kaydı
         self.kline_data = {}                # symbol → klines
         self.book_ticker_fail = set()       # sembol bazlı bookTicker hatası
@@ -169,7 +174,8 @@ class FakeExchange:
         return [{"symbol": s, "markPrice": str(self.mark_px[s]),
                  "time": self.mark_ts[s],
                  "indexPrice": str(self.mark_px[s]),
-                 "estimatedSettlePrice": str(self.mark_px[s])}
+                 "estimatedSettlePrice": str(self.mark_px[s]),
+                 "lastFundingRate": str(self.premium_funding_rate.get(s, 0.0001))}
                 for s in self.symbols]
 
     def klines(self, symbol, interval="4h", limit=410):
@@ -346,8 +352,9 @@ class FakeExchange:
             "price": str(fill_px), "qty": str(fill_qty),
             "commission": str(comm), "buyer": side == "BUY"}
         if self.resp_no_fills:
-            # üretim userTrades kaydı orderId/tradeId/commissionAsset
-            # TAŞIR — yalnız üretim modunda (eski testler etkilenmez)
+            # AŞAMA 5.2 (GÖREV 8'den taşındı): üretim userTrades kaydı
+            # orderId/tradeId/commissionAsset TAŞIR — yalnız üretim
+            # modunda (eski testler etkilenmez)
             trade.update({"orderId": oid, "tradeId": self._next_id(),
                           "commissionAsset": "USDT"})
         self.trades.append(trade)
@@ -360,12 +367,13 @@ class FakeExchange:
             "clientOrderId": client_order_id or f"auto{self._seq}",
             "reduceOnly": bool(reduce_only),
             # gerçek Binance emir yanıtı her zaman updateTime taşır (fill
-            # anı) — userTrades pencere kurulumı için gerekli (GÖREV 8)
+            # anı) — userTrades pencere kurulumu için gerekli (AŞAMA 5.2)
             "updateTime": int(self._clock()),
         }
         if not self.resp_no_fills:
-            # üretim newOrderRespType=RESULT yanıtı fills[] TAŞIMAZ —
-            # yalnız üretim-dışı varsayılan modda taşır (eski testler)
+            # AŞAMA 5.2 (GÖREV 8'den taşındı): üretim
+            # newOrderRespType=RESULT yanıtı fills[] TAŞIMAZ — yalnız
+            # üretim-dışı varsayılan modda taşır (eski testler)
             order["fills"] = [{"commission": str(comm),
                                "price": str(fill_px),
                                "qty": str(fill_qty)}]
@@ -510,11 +518,63 @@ def make_canary(tmpdir, ex=None, t0=T0, verified_liq=True, symbols=None,
         # OPERATIONAL_MAX_OPEN_POSITIONS=2'ye düşer (operasyonel cap'in
         # kendisi tests/test_operational_two_position_cap_20261202.py'de).
         kw["operational_max_positions"] = operational_max_positions
-    return LiveCanary(db, ex, symbols=symbols or ex.symbols, t0_ms=t0,
-                      filters=ex.filters, liq_model=liq,
-                      clock_ms=ex._clock, log_dir=str(tmpdir),
-                      entry_policy=entry_policy or cq.ENTRY_POLICY_FLIP_ONLY,
-                      **kw)
+    lc = LiveCanary(db, ex, symbols=symbols or ex.symbols, t0_ms=t0,
+                    filters=ex.filters, liq_model=liq,
+                    clock_ms=ex._clock, log_dir=str(tmpdir),
+                    entry_policy=entry_policy or cq.ENTRY_POLICY_FLIP_ONLY,
+                    **kw)
+    # AŞAMA 5.5: test fixture'ı operatör grant'ini modeller (aşağıda).
+    grant_entry_auth(lc)
+    return lc
+
+
+def grant_entry_auth(lc, ttl_ms=None):
+    """AŞAMA 5.5 test fixture'ı: operatör ENTRY yetki grant'ini modeller.
+
+    Üretimde yetkiyi ON yapabilen TEK yol operatör CLI grant'ıdır
+    (canary_entry_auth.EntryAuthStore.grant; TTL ≤ 7200s). Test
+    fixture'ı, FakeClock'ın uzun pencerelerini (bazı senaryolar saatı
+    100-500 bar ≈ 17-84 gün ileri alır; test_brain_primary T0→NOW+400bar)
+    desteklemek için doğrudan GEÇERLİ bir durum satırı yazar: etiket
+    compute_state_tag ile üretilir → status() doğrulaması GERÇEK yolunu
+    izler (HMAC + instance + TTL). Bu YALNIZ test kodudur; üretim
+    modüllerinde eşdeğeri YOKTUR (E6 statik test kanıtlar). Varsayılan
+    TTL 400 gündür (saat atlamaları); TTL davranışını test eden
+    senaryolar ttl_ms'i AÇIKÇA verir.
+
+    restart sonrası lc2 gibi YENİ süreç örnekleri için yeniden
+    çağrılır (instance bağlaması nedeniyle eski grant zaten geçersiz)."""
+    import sqlite3
+
+    from canary_entry_auth import EntryAuthStore, compute_state_tag
+    store = EntryAuthStore(lc.db_path, now_ms=lc._now)
+    key = store._ensure_key()
+    now = lc._now()
+    ttl = int(ttl_ms or (400 * 24 * 3600 * 1000))
+    grant_id = "GT" + secrets.token_hex(8)
+    nonce = secrets.token_hex(16)
+    tag = compute_state_tag(
+        key, authorized=1, grant_id=grant_id, nonce=nonce,
+        operator="test-fixture", reason="test fixture operator grant",
+        issued_at_ms=now, expires_at_ms=now + ttl,
+        process_instance=lc._process_instance)
+    db = sqlite3.connect(lc.db_path, timeout=30)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM entry_auth_state")
+        db.execute(
+            "INSERT INTO entry_auth_state (singleton, authorized,"
+            " grant_id, nonce, operator, reason, issued_at_ms,"
+            " expires_at_ms, process_instance, integrity_tag)"
+            " VALUES (1,1,?,?,?,?,?,?,?,?)",
+            (grant_id, nonce, "test-fixture",
+             "test fixture operator grant", now, now + ttl,
+             lc._process_instance, tag))
+        db.commit()
+    finally:
+        db.close()
+    return {"grant_id": grant_id, "expires_at_ms": now + ttl}
 
 
 def prime(lc):

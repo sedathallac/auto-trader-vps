@@ -271,7 +271,9 @@ class TestStopConsistencyVisibility(BrainPrimaryBase):
         set_direction_enabled(self.lc.db_path, 1, True, "t", "test")
         rec = dict(brain_record(SYM, 1), **extra)
         make_brain_db(self.brain_path, [rec])
-        out = self.lc.strategy_tick(now_ms=self.clock())
+        # AŞAMA 5.5 (R8): beyin kayıtları ts=NOW — saat uyumu için
+        # _brain_tick (gelecek-dated kayıt BA_CLOCK_FUTURE RED olurdu)
+        out = self._brain_tick()
         atts = [r for r in out if r.get("kind") == "LIVE_ENTRY_ATTEMPT"]
         decs = [r for r in out if r.get("kind") == "BRAIN_DECISION"]
         return (atts[0] if atts else None), (decs[0] if decs else None)
