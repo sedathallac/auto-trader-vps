@@ -55,6 +55,7 @@ from contract_discovery import (discover_contracts, LIVE_ELIGIBLE,
 from canary_brain import (BrainScanner, gate_market_data,
                           eligible_symbols, cycle_decision,
                           DECISION_CANDIDATE, DECISION_REJECTED,
+                          BR_STALE_MARKET_DATA,
                           roundtrip_cost_pct,
                           calibration_confidence, MODEL_VERSION)
 from canary_brain_sizing import SizingBrain
@@ -547,6 +548,10 @@ class BrainRunner:
         # 6) her sembol+yön değerlendirmesi
         records = []
         candidates = []
+        # GÖREV 9 §8: feature-hesap başarısı ve skorlanan sembol sayıları
+        # (gözlemlenebilirlik — API çağrısı EKLENMEZ, yalnız kayıt)
+        quality_computed_syms = set()
+        signal_scored_syms = set()
         for s in warm_syms:
             st = engine._state(s)
             closes, n = st["closes"], st["n"]
@@ -556,6 +561,10 @@ class BrainRunner:
                 else None
             for d in (1, -1):
                 q = quality.compute(s, d)
+                if q is not None:
+                    quality_computed_syms.add(s)
+                    if q.get("quality_score") is not None:
+                        signal_scored_syms.add(s)
                 sizing_out = None
                 # aday olabilecek yönlerde (kalite geçti + veri tamam)
                 # maliyet/boyutlama hesapla — kayda denetim izi olarak girer
@@ -662,7 +671,31 @@ class BrainRunner:
             "rejection_reason_counts": dict(sorted(
                 reason_counts.items(), key=lambda kv: -kv[1])),
             "eliminated_by_reason": eliminated_by_reason,
+            # GÖREV 9 §8 (2026-12-02) — tarama gözlemlenebilirliği.
+            # Yalnız KAYIT eklenir; API çağrı sayısı DEĞİŞMEZ.
+            "scan_started_ms": t_start,
+            "scan_ended_ms": self._now_ms(),
+            "kline_error_types": dict(sorted(
+                (t, sum(1 for v in fetch_errors.values() if v == t))
+                for t in set(fetch_errors.values()))),
+            "quality_computed_symbols": len(quality_computed_syms),
+            "signal_scored_symbols": len(signal_scored_syms),
+            "stale_market_data_symbols": sum(
+                1 for s in symbols
+                if not gates[s].eligible and gates[s].reasons
+                and gates[s].reasons[0].startswith(BR_STALE_MARKET_DATA)),
         }
+        # KISMI EVREN KAPISI: snapshot listesi TAM evreni kapsamıyorsa
+        # döngü 'tam tarama' olarak raporlanMAZ — açık bayrak + not.
+        funnel["market_data_missing_symbols"] = (
+            funnel["universe_eligible"] - funnel["market_data_covered"])
+        funnel["market_data_coverage_complete"] = (
+            funnel["market_data_missing_symbols"] == 0)
+        if not funnel["market_data_coverage_complete"]:
+            notes.append(
+                f"KISMİ PİYASA VERİSİ: {funnel['market_data_covered']}/"
+                f"{funnel['universe_eligible']} sembol — tam evren DEĞİL "
+                f"(bu döngünün kayıtları eksik kapsam sınırla okunmalı)")
 
         summary = {"cycle_id": cycle_id, "ts": now_ms, "decision": decision,
                    "universe_eligible": len(symbols),
@@ -690,6 +723,10 @@ class BrainRunner:
                 "scheduler_weight_used": self.sched.used_total,
                 "scheduler_calls": self.sched.calls,
                 "last_used_weight_1m_header": self.sched.last_used_weight_1m,
+                # GÖREV 9 §8: sembol-bazlı son tarama damgası — yalnız
+                # jsonl kaydında (DB özet satırı kompakt kalır). Değerler
+                # bu döngünün now_ms'i; sonraki döngü üzerine yazar.
+                "last_scanned": {s: now_ms for s in symbols},
                 "duration_ms": self._now_ms() - t_start})
         except Exception as e:
             print(f"BRAIN_CYCLE_LOG_ERROR (döngü DB'ye işlendi,"

@@ -1,0 +1,865 @@
+"""brain_replay.py — GÖREV 11 P0-1: CANARY Replay Engine (2026-12-02).
+
+AMAÇ: CANARY'nin KENDİ üretim koduyla geçmişi simüle edebilmesi. Bu modül
+strateji KOPYASI İÇERMEZ — gerçek üretim zinciri
+(canary_brain_runner.BrainRunner.run_cycle → gate_market_data →
+H1SignalEngine → QualityModel → SizingBrain → BrainScanner.evaluate →
+cycle_decision) DEĞİŞTİRİLMEDEN çalışır; yalnızca GİRDİLER tarihsel
+veriden beslenir:
+
+  Market Data        HistoricalSession (duck-typed requests.Session; ağ YOK)
+  Zaman              ReplayClock (deterministik: bar kapanışı + 60s —
+                     üretim serve() hizalamasıyla birebir)
+  Bellek             replay BrainDB (araştırma dosyası; canlı DB DEĞİL)
+  Hesap defteri      SimulationExecution'ın sim defteri (mode=ro okunur —
+                     üretimde beyin canary DB'sini böyle okur)
+
+TASARIM KURALLARI (görev §3):
+  - Determinizm: karar girdisi olarak duvar saati YOK (ReplayClock);
+    rastgelelik YOK (zincirde random kullanımı yok — raporda kanıtlı);
+    aynı girdi + aynı kod → aynı karar (test: determinism).
+  - Gelecek veri: HistoricalSession yalnız close_time <= now servis eder;
+    servis edilen TÜM kline satırları kayda geçer (denetim izi —
+    assert_no_future_data bunu tarar).
+  - Eksik veri UYDURULMAZ: eksik bar atlanır, sembol o barda verisi yoksa
+    evren dışıdır; NaN asla 'gerçek' gibi sunulmaz.
+  - Warm-up: üretim KLINES_LIMIT=410 bar çeker; 180 barlık TSMom warm-up
+    bu pencerenin içindedir. ReplayEngine.run ilk karar barının en az
+    KLINES_LIMIT bar bağlamdan sonra olmasını ZORUNLU kılar (warm-up
+    performansa ASLA girmez).
+  - Point-in-time evren: bir sembol ancak İLK barı kapanmışsa evrendedir
+    (listeleme tarafı ölçülebilir). DELIST tespit edileMEZ — bu kısıt
+    run meta verisinde açıkça taşınır (survivorship bias sınırlaması).
+
+YÜRÜTME SİMÜLASYONU (SimulationExecution) — üretim SEMANTİĞİ, icat YOK:
+  - Aday sıralama: ÜRETİM fonksiyonu canary_live.LiveCanary
+    ._brain_candidate_order_key (Görev 7 P0 düzeltmesi).
+  - Risk kapısı: GERÇEK canary_risk.RiskManager (submit_order/enforce/
+    close_position — 2 pozisyon / 100+100 notional / −5 pozisyon /
+    −10 toplam, atomik; kapı reddi OrderRejected ile görünür).
+  - Boyut: üretim try_entry kuralı — min(beyin önerisi, 100×0.99);
+    öneri yoksa kanonik 99 USDT.
+  - Çıkışlar (üretimden türetilmiş; TP/maks-tutma İCAT EDİLMEDİ):
+      QUALITY_TARGET_FLIP_EXIT — hedef yön (momentum işareti, taşıma
+        semantiği) pozisyon yönüne döndüğünde; üretimde flip bar kapanışında
+        saptanır ve SONRAKİ bar açılışında tüketilir — simülasyonda da
+        saptama bar B, icra bar B+1 (close-only veri: açılış fiyatı yok —
+        kapanış vekili, raporda etiketli).
+      SL_EXIT — üretim stop mesafesi (2σ, SizingBrain çıktısı); close-only
+        veri: yalnız bar KAPANIŞINDA kontrol (intrabar SL tespit
+        edilemez — veri yetersizliği raporda).
+      SAFE_EXIT — pozisyon net zararı −5 (RiskManager.enforce, GERÇEK).
+      HALT — toplam −10 (RiskManager, GERÇEK; yeni giriş yok).
+      REPLAY SONU (OPEN_AT_END) — ÇIKIŞ DEĞİL, SANSÜR: run bittiğinde
+        açık pozisyonlar yapay biçimde kapatılmaz; gerçekleşmiş PnL
+        ÜRETİLMEZ (alanlar NULL). MFE/MAE ve maliyet-siz mark-to-market
+        brüt değer ayrı alanlarda taşınır (Görev 11.1 düzeltmesi B).
+  - Emir gönderme YOKTUR: bu modülde borsa bağlantısı/istemci YOKTUR;
+    dolgu fiyatları senaryo slippage ile referanstan türetilir.
+
+VERİ KISITLARI (dürüst etiket):
+  - Tarihsel spread/slippage/funding VERİLMEMİŞTİR (klines_long.json
+    yalnız close+volume). Senaryo sabitleri kullanılır (üretim kalibrasyon
+    tabanlarıyla hizalı): spread %0,06 taban senaryo (+duyarlılık
+    senaryoları), slippage %0,03/yön, funding tabanı %0,005/bar.
+    Sıfır-slippage TEMEL senaryo DEĞİLDİR.
+  - OHLC yok → MFE/MAE ve SL yalnız kapanış bazlı.
+  - Borsa emir filtreleri (lot/tick) modellenmez — notional bazlı dolgu.
+
+EMRİ YOKTUR; canlı DB'ye yazmaz; canlı servise bağlanmaz.
+"""
+import hashlib
+import json
+import math
+import os
+import sqlite3
+
+from canary_brain import (MODEL_VERSION, TAKER_FEE_PCT, SLIPPAGE_FLOOR_PCT,
+                          FUNDING_FLOOR_PER_BAR)
+from canary_brain_runner import (BrainRunner, KLINES_LIMIT, BAR_MS,
+                                  MARKET_SNAPSHOT_DELAY_S)
+from canary_brain_adapter import BrainDecisionSource
+from canary_risk import RiskManager, OrderRejected, MAX_POSITION_NOTIONAL
+
+# ---- senaryo sabitleri (ÜRETİM kalibrasyon tabanlarından; icat YOK) ---------
+# Spread senaryoları (%-nokta, toplam bid-ask): üretim kapısı max %0,10;
+# maliyet modeli yarı-spread'i slippage tabanıyla max() eder.
+SPREAD_SCENARIOS_PCT = {"narrow": 0.02, "base": 0.06, "wide": 0.18}
+# Dolgu vekili: yön başına olumsuz slippage (ÜRETİM SLIPPAGE_FLOOR_PCT).
+SLIPPAGE_SIDE_PCT = SLIPPAGE_FLOOR_PCT
+# Üretim try_entry boyut politikası: CANARY_NOTIONAL*(1-ENTRY_SIZE_BUFFER).
+ENTRY_NOTIONAL_CAP = MAX_POSITION_NOTIONAL * (1.0 - 0.01)
+
+# Üretim exchangeInfo keşfinin kabul ettiği sözleşme şekli.
+_EXINFO_TEMPLATE = {"status": "TRADING", "contractType": "PERPETUAL",
+                    "underlyingType": "COIN", "quoteAsset": "USDT",
+                    "marginAsset": "USDT"}
+
+STRATEGY_CODE_FILES = ("canary_brain.py", "canary_quality.py",
+                       "h1_adapter.py", "canary_brain_sizing.py",
+                       "canary_brain_runner.py", "canary_brain_adapter.py",
+                       "canary_risk.py")
+
+
+def strategy_code_hash(repo_dir: str = ".") -> str:
+    """Üretim strateji zinciri kodlarının sha256 özeti (gölge kayıtların
+    code_hash alanı — aynı sürüm kanıtı)."""
+    h = hashlib.sha256()
+    for name in STRATEGY_CODE_FILES:
+        with open(os.path.join(repo_dir, name), "rb") as f:
+            h.update(name.encode())
+            h.update(f.read())
+    return h.hexdigest()
+
+
+class ReplayClock:
+    """Deterministik saat: set edilen değerden okur; unset okuma hatadır
+    (yanlışlıkla duvar saati kullanımı sessiz kalamaz)."""
+
+    def __init__(self):
+        self._now_ms = None
+
+    def set(self, now_ms: int):
+        self._now_ms = int(now_ms)
+
+    def __call__(self) -> int:
+        if self._now_ms is None:
+            raise RuntimeError("ReplayClock: zaman set edilmedi "
+                               "(karar girdisi olarak duvar saati YOK)")
+        return self._now_ms
+
+
+def decision_now_ms(bar_open_ts: int) -> int:
+    """Üretim serve() hizalaması: bar kapanışı + 60s (anlık görüntü gecikmesi)."""
+    return bar_open_ts + BAR_MS + MARKET_SNAPSHOT_DELAY_S * 1000
+
+
+class HistoricalMarketData:
+    """Tarihsel veri deposu + point-in-time erişim.
+
+    Biçim: {symbol: {open_ts_ms: [close, base_volume, quote_volume]}}
+    (klines_long.json ile uyumlu). Timestamp'ler ortak 4h ızgarasına
+    hizalı OLMALIDIR (değilse ValueError — hizasız/eksik veri uydurulmaz).
+    """
+
+    def __init__(self, data: dict, *, spread_scenario: str = "base"):
+        if spread_scenario not in SPREAD_SCENARIOS_PCT:
+            raise ValueError(f"bilinmeyen spread senaryosu: "
+                             f"{spread_scenario!r}")
+        self.spread_scenario = spread_scenario
+        self.spread_pct = SPREAD_SCENARIOS_PCT[spread_scenario]
+        self._data = {}
+        for sym, m in data.items():
+            bars = {}
+            for ts, v in m.items():
+                ts = int(ts)
+                if ts % BAR_MS != 0:
+                    raise ValueError(f"{sym}: ts {ts} 4h ızgarasına hizalı "
+                                     "değil — veri UYDURULMAZ")
+                close = float(v[0])
+                qv = float(v[2]) if len(v) > 2 else 0.0
+                if not (close > 0) or not math.isfinite(close):
+                    raise ValueError(f"{sym}@{ts}: geçersiz close {close}")
+                bars[ts] = (close, qv)
+            self._data[str(sym)] = bars
+        self.symbols = sorted(self._data)
+        grid = sorted({ts for m in self._data.values() for ts in m})
+        if grid and any(b - a != BAR_MS for a, b in zip(grid, grid[1:])):
+            raise ValueError("evren 4h ızgarası delikli — ortak ızgaraya "
+                             "hizalanamıyor (eksik bar uydurulMAZ)")
+        self.grid = grid
+        self._first_ts = {s: min(m) for s, m in self._data.items()}
+        # kısıtlar (rapora taşınır — survivorship dürüstlüğü)
+        self.limitations = {
+            "delist_undetectable": True,
+            "spread_source": f"senaryo {spread_scenario}="
+                             f"{self.spread_pct}%-nokta (tarihsel spread YOK)",
+            "funding_source": "taban %0,005/bar (tarihsel funding YOK)",
+            "ohlc": False,
+            "note": "bugünkü fetch listesinde olmayan (delist olmuş) "
+                    "semboller veride HİÇ yok — point-in-time evren "
+                    "listeleme tarafı için tam, delist tarafı için EKSİK",
+        }
+
+    # ---- temel erişim -------------------------------------------------------
+    def bars_closed(self, symbol: str, now_ms: int, limit: int):
+        """close_time <= now olan son `limit` bar → (open_ts, close, qv).
+        Eksik bar UYDURULMAZ — var olan kadar döner."""
+        m = self._data.get(symbol)
+        if not m:
+            return []
+        out = []
+        for ts in sorted(m):
+            if ts + BAR_MS - 1 > now_ms:
+                break
+            out.append((ts, m[ts][0], m[ts][1]))
+            if len(out) > limit:
+                out.pop(0)
+        return out
+
+    def close_asof(self, symbol: str, bar_open_ts: int, now_ms):
+        """Bar kapanışı `now_ms` anında biliniyorsa close, yoksa None.
+        now_ms verilmezse veri-sonu (yalnız sonuç ÖLÇÜMÜ/analiz içindir —
+        karar zinciri her zaman now_ms ile çağırır)."""
+        m = self._data.get(symbol)
+        if not m or bar_open_ts not in m:
+            return None
+        if now_ms is not None and bar_open_ts + BAR_MS - 1 > now_ms:
+            return None          # gelecek veri OKUNAMAZ
+        return m[bar_open_ts][0]
+
+    def universe_symbols(self, now_ms: int):
+        """Point-in-time evren: ilk barı KAPANMIŞ semboller (listeleme
+        tarafı; delist tarafı ölçülemez — limitations'a bakınız)."""
+        return [s for s in self.symbols
+                if self._first_ts[s] + BAR_MS - 1 <= now_ms]
+
+    def listing_report(self, now_ms: int) -> dict:
+        listed = len(self.universe_symbols(now_ms))
+        return {"symbols_in_data": len(self.symbols),
+                "listed_asof": listed,
+                "not_yet_listed": len(self.symbols) - listed,
+                "delist_undetectable": True}
+
+    # ---- anlık görüntü sentezi (senaryolar açıkça etiketli) -----------------
+    def snapshot(self, symbol: str, now_ms: int):
+        """Üretim kapısının beklediği (ticker, book, premium) üçlüsü —
+        tarihsel barlardan sentez. spread/funding SENARYO (veri yok)."""
+        bars = self.bars_closed(symbol, now_ms, 6)
+        if not bars:
+            return None, None, None
+        last = bars[-1][1]
+        qv24 = sum(b[2] for b in bars)      # son 6 bar = 24h trailing
+        s = self.spread_pct / 100.0
+        ticker = {"symbol": symbol, "lastPrice": f"{last:.10g}",
+                  "quoteVolume": f"{qv24:.10g}"}
+        book = {"symbol": symbol, "bidPrice": f"{last*(1-s/2):.10g}",
+                "askPrice": f"{last*(1+s/2):.10g}"}
+        premium = {"symbol": symbol, "markPrice": f"{last:.10g}",
+                   "lastFundingRate": "0.0",      # taban funding uygulanır
+                   "time": now_ms - 1000}          # taze (age=1s)
+        return ticker, book, premium
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self.status_code = 200
+        self.headers = {}
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        pass
+
+
+class HistoricalSession:
+    """Duck-typed requests.Session — ağ YOK. Üretim BrainRunner._get'inin
+    çağırdığı 5 public endpoint'i tarihsel veriden servis eder. Yapılan
+    istekler ve servis edilen kline satırları request_log'a yazılır
+    (assert_no_future_data: her satırın close_time'ı istek anı now'dan
+    büyük/eşit olmalı — gelecek veri sızıntısı sessiz kalamaz). Günlük
+    SON log_capacity istekle sınırlıdır: büyük evrenlerde ~522 istek/
+    çevrim × 410 satır sonsuza dek tutulamaz (bellek). Kapalı-bar
+    garantisinin kendisi bars_closed'da YAPISALDIR; günlük denetim
+    kaydıdır — küçük koşular tamamen günlüklenir."""
+
+    def __init__(self, data: HistoricalMarketData, clock: ReplayClock,
+                 *, log_capacity: int = 1200):
+        self.data = data
+        self.clock = clock
+        self.request_log = []
+        self._log_capacity = int(log_capacity)
+
+    def get(self, url, params=None, timeout=None):
+        path = url.split("binance.com")[-1]
+        now = self.clock()
+        params = params or {}
+        entry = {"path": path, "params": dict(params), "now_ms": now,
+                 "kline_rows": []}
+        self.request_log.append(entry)
+        if len(self.request_log) > self._log_capacity:
+            del self.request_log[:len(self.request_log)
+                                 - self._log_capacity]
+        if path == "/fapi/v1/exchangeInfo":
+            syms = []
+            for s in self.data.universe_symbols(now):
+                row = dict(_EXINFO_TEMPLATE)
+                row["symbol"] = s
+                row["baseAsset"] = s[:-4] if s.endswith("USDT") else s
+                syms.append(row)
+            return _FakeResponse({"symbols": syms})
+        if path in ("/fapi/v1/ticker/24hr", "/fapi/v1/ticker/bookTicker",
+                    "/fapi/v1/premiumIndex"):
+            idx = {"/fapi/v1/ticker/24hr": 0,
+                   "/fapi/v1/ticker/bookTicker": 1,
+                   "/fapi/v1/premiumIndex": 2}[path]
+            rows = []
+            for s in self.data.universe_symbols(now):
+                snap = self.data.snapshot(s, now)
+                if snap[idx] is not None:
+                    rows.append(snap[idx])
+            return _FakeResponse(rows)
+        if path == "/fapi/v1/klines":
+            symbol = params.get("symbol")
+            limit = int(params.get("limit") or 500)
+            rows = []
+            for (ts, close, qv) in self.data.bars_closed(symbol, now,
+                                                         limit):
+                # üretim yalnız [0],[4],[6],[7] okur; biçim birebir
+                rows.append([ts, "0", "0", "0", f"{close:.10g}", "0",
+                             ts + BAR_MS - 1, f"{qv:.10g}", 0])
+            entry["kline_rows"] = rows
+            return _FakeResponse(rows)
+        raise ValueError(f"HistoricalSession: beklenmeyen endpoint {path}")
+
+    def assert_no_future_data(self):
+        """Servis edilen her kline satırı istek anında KAPANMIŞ olmalı."""
+        n = 0
+        for req in self.request_log:
+            now = req["now_ms"]
+            for row in req["kline_rows"]:
+                n += 1
+                if int(row[6]) > now:
+                    raise AssertionError(
+                        "FUTURE DATA LEAK: kline close_time "
+                        f"{row[6]} > istek anı {now}")
+        return n
+
+
+class ReplayResultStore:
+    """Replay yürütme sonuçları — AYRI araştırma SQLite'ı (canlı DB DEĞİL).
+
+    Tablolar: replay_runs / replay_cycle_events / replay_entry_attempts /
+    replay_trades. Duvar saati YAZILMAZ (determinizm: aynı girdi → aynı
+    satırlar; RiskManager'ın kendi risk_events.ts duvar saati denetim
+    kaydıdır, karar girdisi değildir — raporda belirtilir)."""
+
+    SCHEMA = """
+    CREATE TABLE IF NOT EXISTS replay_runs (
+        run_id INTEGER PRIMARY KEY, params_json TEXT NOT NULL,
+        code_hash TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS replay_cycle_events (
+        run_id INTEGER NOT NULL, bar_ts INTEGER NOT NULL,
+        cycle_id INTEGER NOT NULL, decision TEXT, universe INTEGER,
+        liquid INTEGER, history_warm INTEGER, candidates INTEGER,
+        long_candidates INTEGER, short_candidates INTEGER,
+        funnel_json TEXT, PRIMARY KEY(run_id, bar_ts));
+    CREATE TABLE IF NOT EXISTS replay_entry_attempts (
+        run_id INTEGER NOT NULL, decision_id TEXT NOT NULL,
+        cycle_id INTEGER NOT NULL, bar_ts INTEGER NOT NULL,
+        symbol TEXT NOT NULL, direction INTEGER NOT NULL,
+        candidate_rank INTEGER, result TEXT NOT NULL,
+        reject_reason TEXT, notional REAL, PRIMARY KEY(run_id,
+        decision_id));
+    CREATE TABLE IF NOT EXISTS replay_trades (
+        run_id INTEGER NOT NULL, decision_id TEXT NOT NULL,
+        symbol TEXT NOT NULL, direction INTEGER NOT NULL,
+        cycle_id INTEGER, entry_bar_ts INTEGER NOT NULL,
+        entry_now_ms INTEGER NOT NULL, entry_ref_px REAL NOT NULL,
+        entry_fill_px REAL NOT NULL, notional REAL NOT NULL,
+        units REAL NOT NULL, stop_distance_pct REAL,
+        exit_bar_ts INTEGER, exit_now_ms INTEGER, exit_ref_px REAL,
+        exit_fill_px REAL, exit_reason TEXT, hold_bars INTEGER,
+        gross_pnl_ref REAL, slippage_cost REAL, commission_cost REAL,
+        funding_cost REAL, net_pnl REAL, ledger_realized REAL,
+        mfe_pct REAL, mae_pct REAL, unrealized_pnl_mark REAL,
+        PRIMARY KEY(run_id, decision_id));
+    """
+
+    def __init__(self, db_path: str):
+        d = os.path.dirname(os.path.abspath(db_path))
+        os.makedirs(d, exist_ok=True)
+        self.db = sqlite3.connect(db_path)
+        self.db.executescript(self.SCHEMA)
+        self.db.commit()
+
+    def start_run(self, params: dict, code_hash: str) -> int:
+        cur = self.db.execute(
+            "INSERT INTO replay_runs (params_json, code_hash) VALUES (?,?)",
+            (json.dumps(params, sort_keys=True), code_hash))
+        self.db.commit()
+        return cur.lastrowid
+
+    def log_cycle(self, run_id, summary):
+        f = summary["funnel"]
+        self.db.execute(
+            "INSERT OR REPLACE INTO replay_cycle_events VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?)",
+            (run_id, ((summary["ts"] // BAR_MS) - 1) * BAR_MS,
+             summary["cycle_id"], summary["decision"],
+             f["universe_eligible"], f["liquid"], f["history_warm"],
+             f["candidates"], f["long_candidates"], f["short_candidates"],
+             json.dumps(f, sort_keys=True)))
+        self.db.commit()
+
+    def log_attempt(self, run_id, dec_id, cycle_id, bar_ts, symbol,
+                    direction, rank, result, reject_reason, notional):
+        self.db.execute(
+            "INSERT OR REPLACE INTO replay_entry_attempts VALUES "
+            "(?,?,?,?,?,?,?,?,?,?)",
+            (run_id, dec_id, cycle_id, bar_ts, symbol, direction, rank,
+             result, reject_reason, notional))
+        self.db.commit()
+
+    def open_trade(self, run_id, dec_id, symbol, direction, cycle_id,
+                   entry_bar_ts, entry_now_ms, entry_ref_px, entry_fill_px,
+                   notional, units, stop_distance_pct):
+        self.db.execute(
+            "INSERT OR REPLACE INTO replay_trades (run_id, decision_id,"
+            " symbol, direction, cycle_id, entry_bar_ts, entry_now_ms,"
+            " entry_ref_px, entry_fill_px, notional, units,"
+            " stop_distance_pct) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (run_id, dec_id, symbol, direction, cycle_id, entry_bar_ts,
+             entry_now_ms, entry_ref_px, entry_fill_px, notional, units,
+             stop_distance_pct))
+        self.db.commit()
+
+    def close_trade(self, run_id, dec_id, *, exit_bar_ts, exit_now_ms,
+                    exit_ref_px, exit_fill_px, exit_reason, hold_bars,
+                    gross_pnl_ref, slippage_cost, commission_cost,
+                    funding_cost, net_pnl, ledger_realized, mfe_pct,
+                    mae_pct):
+        self.db.execute(
+            "UPDATE replay_trades SET exit_bar_ts=?, exit_now_ms=?,"
+            " exit_ref_px=?, exit_fill_px=?, exit_reason=?, hold_bars=?,"
+            " gross_pnl_ref=?, slippage_cost=?, commission_cost=?,"
+            " funding_cost=?, net_pnl=?, ledger_realized=?, mfe_pct=?,"
+            " mae_pct=? WHERE run_id=? AND decision_id=?",
+            (exit_bar_ts, exit_now_ms, exit_ref_px, exit_fill_px,
+             exit_reason, hold_bars, gross_pnl_ref, slippage_cost,
+             commission_cost, funding_cost, net_pnl, ledger_realized,
+             mfe_pct, mae_pct, run_id, dec_id))
+        self.db.commit()
+
+    def mark_trade_open_at_end(self, run_id, dec_id, *, last_bar_ts,
+                               last_now_ms, mark_px, hold_bars, mfe_pct,
+                               mae_pct, unrealized_pnl_mark):
+        """Sansürlü işlem kaydı (OPEN_AT_END): replay sonu gerçek çıkış
+        koşulu HENÜZ gerçekleşmemiş pozisyonlar için. Gerçekleşmiş PnL
+        alanları (gross/net/maliyetler/ledger_realized) bilinçli olarak
+        NULL kalır — yapay kapanış PnL'si ÜRETİLMEZ. exit_ref_px yalnız
+        son-bar KAPANIŞ referansıdır (dolgu DEĞİL); unrealized_pnl_mark
+        maliyet-siz mark-to-market brüt değerdir (ayrı etiketli)."""
+        self.db.execute(
+            "UPDATE replay_trades SET exit_bar_ts=?, exit_now_ms=?,"
+            " exit_ref_px=?, exit_fill_px=NULL, exit_reason='OPEN_AT_END',"
+            " hold_bars=?, gross_pnl_ref=NULL, slippage_cost=NULL,"
+            " commission_cost=NULL, funding_cost=NULL, net_pnl=NULL,"
+            " ledger_realized=NULL, mfe_pct=?, mae_pct=?,"
+            " unrealized_pnl_mark=? WHERE run_id=? AND decision_id=?",
+            (last_bar_ts, last_now_ms, mark_px, hold_bars, mfe_pct,
+             mae_pct, unrealized_pnl_mark, run_id, dec_id))
+        self.db.commit()
+
+    def dump(self, table):
+        return self.db.execute(f"SELECT * FROM {table}").fetchall()
+
+    def close(self):
+        self.db.close()
+
+
+class SimulationExecution:
+    """Emirsiz yürütme simülasyonu — GERÇEK üretim parçalarıyla.
+
+    Kullanılan ÜRETİM kodu (kopya YOK):
+      - canary_live.LiveCanary._brain_candidate_order_key (aday sıralama)
+      - canary_risk.RiskManager (submit_order/enforce/close_position/
+        note_funding/update_mark — 2/100/100/−5/−10 atomik kapı)
+      - canary_brain_adapter.BrainDecisionSource (aday okuma, mode=ro)
+    Simüle edilen: dolgu fiyatı (senaryo slippage). Borsa emir filtreleri
+    modellenmez. Aynı-sembole ikinci açık pozisyon AÇILMAZ (üretim
+    same-symbol/flat-doğrulama kapısı semantiği).
+    """
+
+    def __init__(self, data: HistoricalMarketData, *,
+                 sim_ledger_path: str, brain_db_path: str,
+                 store: ReplayResultStore, run_id: int,
+                 max_age_ms: int = 5 * 3600 * 1000):
+        self.data = data
+        self.store = store
+        self.run_id = run_id
+        self.rm = RiskManager(sim_ledger_path)          # GERÇEK risk kapısı
+        self.source = BrainDecisionSource(              # GERÇEK okuyucu
+            db_path=brain_db_path, max_age_ms=max_age_ms,
+            expected_model_version=MODEL_VERSION)
+        self.consumed = set()          # decision_id dedup (üretim brainsig)
+        self._target_dir = {}          # sembol → hedef yön (taşıma semantiği)
+        self._pending_flip = {}        # sembol → pos_id (icra SONRAKİ bar)
+        self._open_meta = {}           # pos_id → karar/denetim meta verisi
+        self._exited_this_bar = set()
+
+    # ---- hedef yön (üretim H1 semantiği: işaret değişince flip; sıfır/
+    #      eksik veri önceki yönü TAŞIR; motor dir=0'dan başlar) -------------
+    def _update_target_dirs(self, now_ms):
+        for pos in self.rm.open_positions():
+            sym = pos["symbol"]
+            bars = self.data.bars_closed(sym, now_ms, 181)
+            if len(bars) < 181:
+                continue                   # warm-up dışı — yön bilinmez
+            m = bars[-1][1] / bars[-181][1] - 1.0
+            sig = 1 if m > 0 else (-1 if m < 0 else 0)
+            if sig != 0:
+                self._target_dir[sym] = sig
+
+    # ---- bar işleme -----------------------------------------------------------
+    def on_bar(self, bar_ts: int, now_ms: int):
+        """Bir karar barında simülasyon adımları (üretim sırası: risk/çıkış
+        önce, giriş sonra). Dönen dict denetim özetidir."""
+        self._exited_this_bar = set()
+        events = {"exits": [], "entries": [], "blocked": []}
+        # mark güncelle (açık pozisyonlar — risk hesabı taze mark ister)
+        for pos in self.rm.open_positions():
+            c = self.data.close_asof(pos["symbol"], bar_ts, now_ms)
+            if c is not None:
+                self.rm.update_mark(pos["symbol"], c, now_ms)
+        # 1) bekleyen flip çıkışları (bar B−1 kapanışında saptandı; üretimde
+        #    B açılışında tüketilir — close-only vekil: B kapanışı)
+        for sym, pos_id in list(self._pending_flip.items()):
+            pos = self._pos_or_none(pos_id)
+            self._pending_flip.pop(sym)
+            if pos is not None and pos["status"] != "CLOSED":
+                self._exit(pos, bar_ts, now_ms, "QUALITY_TARGET_FLIP_EXIT")
+                events["exits"].append({"symbol": sym,
+                                        "reason": "QUALITY_TARGET_FLIP_EXIT"})
+        # 2) funding yerleşimi (açık pozisyon, bar başına taban maliyet —
+        #    konservatif her-zaman-maliyet, üretim maliyet modeli semantiği)
+        for pos in self.rm.open_positions():
+            c = self.data.close_asof(pos["symbol"], bar_ts, now_ms) \
+                or pos["entry_px"]
+            cost = pos["units"] * c * FUNDING_FLOOR_PER_BAR / 100.0
+            self.rm.note_funding(pos["pos_id"], now_ms, -cost)
+        # 3) SL (close-only) + SAFE_EXIT (enforce GERÇEK) + flip saptama
+        self.rm.enforce(now_ms)
+        self._update_target_dirs(now_ms)
+        for pos in self.rm.open_positions():
+            sym, pos_id = pos["symbol"], pos["pos_id"]
+            close = self.data.close_asof(sym, bar_ts, now_ms)
+            if close is None:
+                continue            # sembol bu barda veri yok — dokunma
+            self.rm.update_mark(sym, close, now_ms)
+            meta = self._open_meta.get(pos_id) or {}
+            stop_pct = meta.get("stop_distance_pct")
+            adverse = (-pos["direction"] * (close / pos["entry_px"] - 1.0)
+                       * 100.0)
+            if stop_pct is not None and adverse >= stop_pct:
+                self._exit(pos, bar_ts, now_ms, "SL_EXIT")
+                events["exits"].append({"symbol": sym, "reason": "SL_EXIT"})
+                continue
+            if pos["status"] == "SAFE_EXIT":
+                self._exit(pos, bar_ts, now_ms, "SAFE_EXIT")
+                events["exits"].append({"symbol": sym,
+                                        "reason": "SAFE_EXIT"})
+                continue
+            tdir = self._target_dir.get(sym, 0)
+            if tdir != 0 and tdir != pos["direction"]:
+                self._pending_flip[sym] = pos_id
+        # 4) HALT sonrası yeni giriş YOK (check_order GERÇEK kapı)
+        # 5) girişler — ÜRETİM sıralamasıyla
+        events["entries"], events["blocked"] = self._entries(bar_ts, now_ms)
+        return events
+
+    def _pos_or_none(self, pos_id):
+        try:
+            pos = self.rm._pos(pos_id)
+            return pos if pos else None
+        except (TypeError, sqlite3.Error):
+            return None
+
+    def _exit(self, pos, bar_ts, now_ms, reason):
+        close = self.data.close_asof(pos["symbol"], bar_ts, now_ms)
+        if close is None:
+            return
+        slip = SLIPPAGE_SIDE_PCT / 100.0
+        fill = close * (1.0 - pos["direction"] * slip)
+        pos_id = pos["pos_id"]
+        meta = self._open_meta.pop(pos_id, {})
+        realized = self.rm.close_position(pos_id, fill, now_ms,
+                                          exit_comm=0.0)
+        dec_id = meta.get("decision_id")
+        entry_ref = meta.get("entry_ref_px")
+        notional = meta.get("notional")
+        e_bar = meta.get("entry_bar_ts")
+        if dec_id is None or entry_ref is None:
+            return
+        units = pos["units"]
+        hold_bars = max(0, (bar_ts - e_bar) // BAR_MS)
+        exit_comm = TAKER_FEE_PCT / 100.0 * units * fill
+        entry_comm = TAKER_FEE_PCT / 100.0 * notional
+        fund = self._funding_paid(pos_id)
+        gross = pos["direction"] * units * (close - entry_ref)
+        slip_cost = slip * (notional + units * fill)
+        net = gross - slip_cost - entry_comm - exit_comm - fund
+        # MFE/MAE: giriş barı SONRASI .. çıkış barı (close-only)
+        mfe = mae = None
+        path = self._close_path(pos["symbol"], e_bar, bar_ts)
+        if path:
+            rets = [pos["direction"] * (c / entry_ref - 1.0) * 100.0
+                    for c in path]
+            mfe, mae = round(max(rets), 6), round(min(rets), 6)
+        self.store.close_trade(
+            self.run_id, dec_id, exit_bar_ts=bar_ts, exit_now_ms=now_ms,
+            exit_ref_px=close, exit_fill_px=fill, exit_reason=reason,
+            hold_bars=hold_bars, gross_pnl_ref=round(gross, 10),
+            slippage_cost=round(slip_cost, 10),
+            commission_cost=round(entry_comm + exit_comm, 10),
+            funding_cost=round(fund, 10), net_pnl=round(net, 10),
+            ledger_realized=round(realized, 10), mfe_pct=mfe, mae_pct=mae)
+        self._exited_this_bar.add(pos["symbol"])
+
+    def _entries(self, bar_ts, now_ms):
+        fresh = self.source.fresh_candidates(now_ms=now_ms)
+        entered, blocked = [], []
+        if not fresh.get("ok"):
+            return entered, blocked
+        from canary_live import LiveCanary      # ÜRETİM sıralama anahtarı
+        ordered = sorted(fresh["candidates"],
+                         key=LiveCanary._brain_candidate_order_key)
+        open_syms = {p["symbol"] for p in self.rm.open_positions()}
+        for rank, dec in enumerate(ordered, start=1):
+            if dec.decision_id in self.consumed:
+                continue
+            self.consumed.add(dec.decision_id)
+            rec = dec.record or {}
+            ref = rec.get("price")
+            if ref is None or self.data.close_asof(dec.symbol, bar_ts,
+                                                   now_ms) is None:
+                self.store.log_attempt(self.run_id, dec.decision_id,
+                                       dec.cycle_id, bar_ts, dec.symbol,
+                                       dec.direction, rank, "REJECTED",
+                                       "NO_REF_PRICE", None)
+                blocked.append((dec.decision_id, "NO_REF_PRICE"))
+                continue
+            if dec.symbol in open_syms or dec.symbol in self._exited_this_bar:
+                # üretim same-symbol/flat-doğrulama kapısı semantiği
+                why = ("SAME_SYMBOL_OPEN" if dec.symbol in open_syms
+                       else "SAME_SYMBOL_FLAT_WAIT")
+                self.store.log_attempt(self.run_id, dec.decision_id,
+                                       dec.cycle_id, bar_ts, dec.symbol,
+                                       dec.direction, rank, "REJECTED",
+                                       why, None)
+                blocked.append((dec.decision_id, why))
+                continue
+            sug = dec.suggested_notional
+            notional = ENTRY_NOTIONAL_CAP if sug is None \
+                else min(float(sug), ENTRY_NOTIONAL_CAP)
+            slip = SLIPPAGE_SIDE_PCT / 100.0
+            fill = ref * (1.0 + dec.direction * slip)
+            # mark'ı tazele (üretimde risk döngüsü premiumIndex mark'ını
+            # sürekli örnekler; check_order taze mark ister — vekil: karar
+            # barı kapanışı)
+            self.rm.update_mark(dec.symbol, ref, now_ms)
+            try:
+                pos_id = self.rm.submit_order(          # GERÇEK kapı
+                    dec.symbol, dec.direction, notional, fill, now_ms,
+                    entry_comm=TAKER_FEE_PCT / 100.0 * notional)
+            except OrderRejected as e:
+                self.store.log_attempt(self.run_id, dec.decision_id,
+                                       dec.cycle_id, bar_ts, dec.symbol,
+                                       dec.direction, rank, "REJECTED",
+                                       str(e), notional)
+                blocked.append((dec.decision_id, str(e)))
+                continue
+            self.store.log_attempt(self.run_id, dec.decision_id,
+                                   dec.cycle_id, bar_ts, dec.symbol,
+                                   dec.direction, rank, "FILLED",
+                                   None, notional)
+            self.store.open_trade(
+                self.run_id, dec.decision_id, dec.symbol, dec.direction,
+                dec.cycle_id, bar_ts, now_ms, ref, fill, notional,
+                notional / fill, (dec.sizing or {}).get(
+                    "stop_distance_pct"))
+            self._open_meta[pos_id] = {
+                "decision_id": dec.decision_id, "entry_ref_px": ref,
+                "notional": notional, "entry_bar_ts": bar_ts,
+                "stop_distance_pct": (dec.sizing or {}).get(
+                    "stop_distance_pct")}
+            open_syms.add(dec.symbol)
+            entered.append({"decision_id": dec.decision_id,
+                            "symbol": dec.symbol, "pos_id": pos_id})
+        return entered, blocked
+
+    # ---- yardımcılar ---------------------------------------------------------
+    def _funding_paid(self, pos_id):
+        row = self.rm.db.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM funding WHERE pos_id=?",
+            (pos_id,)).fetchone()
+        return -row[0]
+
+    def _close_path(self, symbol, e_bar, x_bar):
+        out = []
+        ts = e_bar + BAR_MS
+        while ts <= x_bar:
+            c = self.data.close_asof(symbol, ts, None)   # ölçüm (son-sonra)
+            if c is not None:
+                out.append(c)
+            ts += BAR_MS
+        return out
+
+    def mark_open_at_end(self, bar_ts, now_ms):
+        """Replay sonu: hâlâ AÇIK pozisyonları yapay biçimde KAPATMAZ —
+        sansürlü (censored / OPEN_AT_END) olarak işaretler (Görev 11.1
+        düzeltmesi B: gerçek çıkış koşulu gerçekleşmediği sürece gerçekleşmiş
+        PnL ÜRETİLMEZ).
+
+        - Sim defterinde pozisyon AÇIK kalır (close_position ÇAĞRILMAZ —
+          ledger'da gerçekleşmiş PnL yazılmaz).
+        - replay_trades satırı: exit_reason='OPEN_AT_END'; gerçekleşmiş
+          PnL/maliyet alanları NULL; yalnız MFE/MAE (close-only yol) ve
+          maliyet-siz mark-to-market brüt değer (unrealized_pnl_mark)
+          kaydedilir — bunlar ölçüm alanlarıdır, gerçekleşmiş PnL DEĞİL.
+        - Ufuk sonuçları shadow tarafında kendi PENDING akışıyla ölçülür;
+          buradaki mark fiyatı kararlara GİRMEZ."""
+        for pos in self.rm.open_positions():
+            meta = self._open_meta.get(pos["pos_id"]) or {}
+            dec_id = meta.get("decision_id")
+            if dec_id is None:
+                continue
+            mark_px = self.data.close_asof(pos["symbol"], bar_ts, now_ms)
+            if mark_px is None:
+                mark_px = pos.get("entry_px")
+            if mark_px is None:
+                continue
+            e_bar = meta.get("entry_bar_ts")
+            entry_ref = meta.get("entry_ref_px")
+            if e_bar is None or entry_ref is None:
+                continue
+            units = pos["units"]
+            hold_bars = max(0, (bar_ts - e_bar) // BAR_MS)
+            unrealized = pos["direction"] * units * (mark_px - entry_ref)
+            mfe = mae = None
+            path = self._close_path(pos["symbol"], e_bar, bar_ts)
+            if path:
+                rets = [pos["direction"] * (c / entry_ref - 1.0) * 100.0
+                        for c in path]
+                mfe, mae = round(max(rets), 6), round(min(rets), 6)
+            self.store.mark_trade_open_at_end(
+                self.run_id, dec_id, last_bar_ts=bar_ts,
+                last_now_ms=now_ms, mark_px=mark_px, hold_bars=hold_bars,
+                mfe_pct=mfe, mae_pct=mae,
+                unrealized_pnl_mark=round(unrealized, 10))
+
+
+class ReplayEngine:
+    """Replay motoru: gerçek BrainRunner.run_cycle + SimulationExecution
+    + gölge kayıt entegrasyonunu bar bar sürer."""
+
+    def __init__(self, data: HistoricalMarketData, *,
+                 work_dir: str, spread_scenario: str = "base",
+                 brain_db_name: str = "replay_brain.db",
+                 sim_ledger_name: str = "replay_sim_ledger.db",
+                 store_name: str = "replay_results.db"):
+        os.makedirs(work_dir, exist_ok=True)
+        self.data = data
+        self.work_dir = work_dir
+        self.brain_db_path = os.path.join(work_dir, brain_db_name)
+        self.sim_ledger_path = os.path.join(work_dir, sim_ledger_name)
+        self.store_path = os.path.join(work_dir, store_name)
+        for p in (self.brain_db_path, self.sim_ledger_path,
+                  self.store_path):
+            if os.path.exists(p):
+                os.remove(p)          # taze koşu — determinizm kanıtına uygun
+        self.clock = ReplayClock()
+        self.session = HistoricalSession(data, self.clock)
+        log_dir = os.path.join(work_dir, "logs")
+        # RateScheduler pacer'ı devre dışı (ağ YOK — karar girdisi değil;
+        # üretim bütçesi 400 yalnız canlı ağ tavlama kaygısıdır).
+        self.runner = BrainRunner(
+            db_path=self.brain_db_path, log_dir=log_dir,
+            weight_budget_1m=10 ** 9,
+            session=self.session, sleep=lambda s: None, now_ms=self.clock,
+            canary_db_path=self.sim_ledger_path)
+        self.store = ReplayResultStore(self.store_path)
+        self.run_id = self.store.start_run(
+            {"spread_scenario": spread_scenario,
+             "symbols": len(data.symbols),
+             "grid_bars": len(data.grid),
+             "limitations": data.limitations,
+             "rate_pacer": "disabled (no network; not a decision input)"},
+            strategy_code_hash())
+        self.sim = SimulationExecution(
+            data, sim_ledger_path=self.sim_ledger_path,
+            brain_db_path=self.brain_db_path, store=self.store,
+            run_id=self.run_id)
+
+    def run(self, start_bar_index: int, end_bar_index: int):
+        """Karar barları [start, end) — grid indeksleri. İlk karar barı
+        en az KLINES_LIMIT bar bağlamdan SONRA olmalıdır (warm-up dışı)."""
+        if start_bar_index < KLINES_LIMIT:
+            raise ValueError(f"start_bar_index ({start_bar_index}) "
+                             f"< KLINES_LIMIT ({KLINES_LIMIT}) — 180 bar "
+                             "warm-up performansa GİRMEMELİ")
+        out = []
+        for i in range(start_bar_index, min(end_bar_index,
+                                            len(self.data.grid))):
+            bar_ts = self.data.grid[i]
+            now = decision_now_ms(bar_ts)
+            self.clock.set(now)
+            # sim defterini checkpoint et — beyin mode=ro WAL okuyabilsin
+            # (üretimde beyin canary DB'sini mode=ro okur; aynı sözleşme)
+            self.sim.rm.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            summary = self.runner.run_cycle()
+            self.store.log_cycle(self.run_id, summary)
+            events = self.sim.on_bar(bar_ts, now)
+            out.append({"bar_ts": bar_ts, "cycle_id": summary["cycle_id"],
+                        "decision": summary["decision"], **events})
+        return out
+
+    def finish(self, end_bar_index: int):
+        """Run sonu: açık pozisyonları sansürle (OPEN_AT_END) — yapay
+        kapanış PnL'si ÜRETİLMEZ (Görev 11.1 düzeltmesi B)."""
+        idx = min(end_bar_index, len(self.data.grid)) - 1
+        bar_ts = self.data.grid[idx]
+        self.sim.mark_open_at_end(bar_ts, decision_now_ms(bar_ts))
+
+
+def trade_accounting(store: ReplayResultStore, run_id=None) -> dict:
+    """Replay işlem muhasebesi ÖZETİ — dürüst ayrıştırma (Görev 11.1
+    düzeltmeleri B+E):
+
+    - gerçekleşmiş (REAL exits: SL/SAFE/FLIP) ve sansürlü (OPEN_AT_END)
+      işlemler AYRI raporlanır; sansürlere gerçekleşmiş PnL YAZILMAZ;
+    - maliyetler SENARYO sabitleridir (ölçülmüş DEĞİL) — etiket taşınır;
+      brüt (gross_pnl_ref, komisyon-siz referans) ile net AYRI verilir;
+    - ölçülmüş maliyet YALNIZ gerçek (canlı) işlem muhasebesinde olur —
+      replay'de yoktur, 'measured' alanı daima None'dur (uydurma YOK).
+    """
+    db = store.db
+    q = ("SELECT exit_reason, COUNT(*), ROUND(SUM(gross_pnl_ref),6),"
+         " ROUND(SUM(commission_cost),6), ROUND(SUM(slippage_cost),6),"
+         " ROUND(SUM(funding_cost),6), ROUND(SUM(net_pnl),6),"
+         " ROUND(SUM(ledger_realized),6) FROM replay_trades"
+         " WHERE exit_reason IS NOT NULL AND exit_reason != 'OPEN_AT_END'")
+    args = ()
+    if run_id is not None:
+        q += " AND run_id=?"
+        args = (run_id,)
+    q += " GROUP BY exit_reason"
+    real = {}
+    for (reason, n, gross, comm, slip, fund, net, led) in \
+            db.execute(q, args).fetchall():
+        real[reason] = {"n": n, "gross_pnl_ref": gross,
+                        "commission_cost_scenario": comm,
+                        "slippage_cost_scenario": slip,
+                        "funding_cost_scenario": fund, "net_pnl": net,
+                        "ledger_realized": led}
+    q2 = ("SELECT COUNT(*), ROUND(SUM(unrealized_pnl_mark),6) FROM"
+          " replay_trades WHERE exit_reason='OPEN_AT_END'")
+    args2 = ()
+    if run_id is not None:
+        q2 += " AND run_id=?"
+        args2 = (run_id,)
+    n_open, unref = db.execute(q2, args2).fetchone()
+    return {
+        "realized_exits": real,
+        "realized_total_net_pnl": round(
+            sum(v["net_pnl"] or 0.0 for v in real.values()), 6),
+        "censored_open_at_end": {
+            "n": n_open,
+            "unrealized_pnl_mark_gross_no_costs": unref,
+            "note": "gerçekleşmiş PnL DEĞİL — çıkış koşulu henüz gerçekleşmedi"},
+        "cost_basis": "SENARYO (slippage %0,03/yön + komisyon %0,05/yön + "
+                      "funding tabanı %0,005/bar) — ölçülmüş DEĞİL",
+        "measured_costs": None,
+    }

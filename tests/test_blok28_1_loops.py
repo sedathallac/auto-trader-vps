@@ -15,6 +15,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary, prime,
+    grant_entry_auth,
                                  open_one, loss_mark, T0)
 from tests.blok28_1_stopfire import arm_triggered_stop, enrich_user_trades
 
@@ -65,6 +66,13 @@ class LoopTests(unittest.TestCase):
 
     def test_mark_stale_boundary_29s_vs_31s(self):
         """30s eşiği (PROVIZYONEL): 29s → hesap yapılır; 31s → fail-closed."""
+        # GÖREV 2026-12-01: mark-staleness eşiği izole edilir — operasyonel
+        # cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02
+        # düzeltmesi) (cap testleri:
+        # tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         rec = open_one(self.lc, "ETHUSDT", 1)
         self.ex.algos["C281P1"]["status"] = "CANCELED"
         # 29s: eşik içi → loss hesaplanır (-5.00 → SAFE_EXIT)
@@ -138,6 +146,7 @@ class LoopTests(unittest.TestCase):
                          t0_ms=T0, filters=self.ex.filters, liq_model=liq,
                          clock_ms=self.ex._clock, log_dir=self.tmp.name,
                          entry_policy=ENTRY_POLICY_FLIP_ONLY)
+        grant_entry_auth(lc2)
         # mutabakat YOK → giriş engelli
         out = lc2.try_entry("SOLUSDT", 1, 100.0, T0 + 2 * BAR,
                             self.clock())

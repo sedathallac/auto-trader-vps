@@ -8,10 +8,14 @@ calibrate.py üretim formülü):
     metrics()['exp'] = mean(net_usdt)   →  exp alanı NET'tir
 Sayısal kanıt: exp*n = net (OOS LONG 44*1.604=70.58).
 
-Bu aşama davranışı DEĞİŞTİRMEZ: ikinci maliyet çıkarması bilinçli ek
-konservatif tampon olarak belgelendi (CALIBRATION_RETURN_BASIS/
-CALIBRATION_SOURCE metadata); tekilleştirme operatör kararıdır. Testler
-sözleşmeyi KİLER ve çift düşüşü matematiksel olarak GÖSTERİR.
+Bu aşama davranışı DEĞİŞTİRMEZDİ: ikinci maliyet çıkarması bilinçli ek
+konservatif tampon olarak belgelenmişti (CALIBRATION_RETURN_BASIS/
+CALIBRATION_SOURCE metadata); tekilleştirme operatör kararına
+bırakılmıştı. GÖREV 9 §4 (2026-12-02) operatör kararı VERİLDİ: çifte
+kesinti düzeltildi (net_edge_pct — yalnızca sembol-bazlı maliyetin gömülü
+varsayımı AŞAN kısmı bir kez düşülür). Aşağıdaki davranış testleri YENİ
+tek-çıkarım sözleşmesini KİLER; eski çift düşüşün aritmetiği tarihsel
+kanıt olarak korunur.
 
 Yalnızca BU aşamanın YENİ senaryoları. Ağ YOK; dış dosya testleri dosya
 yoksa skip edilir (repo-dışı bağımlılık zorunlu KİLMEZ).
@@ -154,46 +158,62 @@ class DoubleCostDeductionTests(unittest.TestCase):
         self.assertAlmostEqual(cal_cost, 1.0315, places=3)
 
     def test_double_deduction_arithmetic_documented(self):
-        """ÇİFT düşüşün matematiksel ispatı: alan değeri zaten NET (1.604,
-        maliyet ~1.03 zaten düşülmüş); evaluate() aynı ~1.03'ü İKİNCİ KEZ
-        düşer → kayıttaki net 0.5725, gerçek net 1.604."""
+        """ÇİFT düşüşün TARİHSEL matematiksel kanıtı (Görev 8 §5): alan
+        değeri zaten NET (1.604, maliyet ~1.03 zaten düşülmüş); ESKİ
+        evaluate() aynı ~1.03'ü İKİNCİ KEZ düşer → kayıttaki net 0.5725,
+        gerçek net 1.604. Görev 9 §4 ile düzeltildi; bu test eski değerin
+        nasıl oluştuğunu kanıt olarak korur."""
         hold = CALIBRATION_8SYM[1]["oos_hold_bars"]
         value_net = CALIBRATION_8SYM[1]["oos_expectancy_pct"]   # NET taban
         costs = roundtrip_cost_pct(0.0, 0.0, hold)              # ikinci kez
         net_field = value_net - costs
         self.assertAlmostEqual(costs, 1.0315, places=3)
         self.assertAlmostEqual(net_field, 0.5725, places=3)
-        self.assertLess(net_field, value_net)   # muhafazakâr yönde sapma
+        self.assertLess(net_field, value_net)   # eski sapma (muafazakâr)
         # gerçek (tek düşüşlü) net = alanın kendisi:
         self.assertAlmostEqual(value_net, 1.604, places=3)
 
-    def test_evaluate_record_fields_show_second_deduction(self):
-        """Kayıt alanları güncel davranışı KİLER (değişiklik YOK): gross
-        alanı NET tabanlı değeri taşır, net alanından maliyet bir kez daha
-        düşülür; dar spread + düşük funding ile aday YİNE geçer."""
+    def test_evaluate_record_fields_single_deduction(self):
+        """GÖREV 9 §4 YENİ sözleşme: dar spread + düşük funding maliyeti
+        gömülü varsayımla EŞİT → ek kesinti SIFIR → net alanı, kalibrasyon
+        exp değeriyle AYNI (çifte düşüş YOK)."""
         rec = _evaluate(_gate(spread_pct=0.02, rate=0.0001))
         self.assertEqual(rec.decision, DECISION_CANDIDATE)
         self.assertAlmostEqual(rec.expected_gross_return_pct, 1.604,
-                               places=3)      # aslında NET tabanlı (S4)
+                               places=3)      # NET tabanlı alan (S4)
         costs = roundtrip_cost_pct(
             0.02, 0.0001, CALIBRATION_8SYM[1]["oos_hold_bars"])
         self.assertAlmostEqual(rec.expected_transaction_costs_pct, costs,
                                places=3)
-        self.assertAlmostEqual(rec.expected_net_return_pct,
-                               1.604 - costs, places=3)
+        # taban maliyet == gömülü maliyet → net == gross (ek kesinti yok)
+        self.assertAlmostEqual(rec.expected_net_return_pct, 1.604,
+                               places=3)
         self.assertGreater(rec.expected_net_return_pct, 0)
 
-    def test_wide_spread_rejected_only_because_of_double_deduction(self):
-        """Kapı etkisi (kilitlenen konservatif davranış): geniş spread'te
-        ikinci maliyet düşüşü adayı RED der — oysa alan değeri NET tabanlı
-        ve pozitif (1.604>0) olduğundan tek düşüşlü sözleşmede GEÇERDİ.
-        Davranış değişikliği operatör kararına kadar KORUNUR."""
+    def test_wide_spread_excess_deducted_once(self):
+        """GÖREV 9 §4 YENİ sözleşme: geniş spread'te yalnızca gömülü
+        varsayımı AŞAN kısım bir kez düşülür. spread 1.2% → excess ~1.14 →
+        net = 1.604 − 1.14 = ~0.46 → hâlâ CANDIDATE (eski çifte düşüşte
+        RED'leniyordu — kapı etkisi kaldırıldı). Üretimde bu spread'i
+        universe kapısı (BR_SPREAD_TOO_WIDE, max %0.10) ayrıca eler."""
         rec = _evaluate(_gate(spread_pct=1.2, rate=0.0001))
+        self.assertEqual(rec.decision, DECISION_CANDIDATE)
+        hold = CALIBRATION_8SYM[1]["oos_hold_bars"]
+        costs = roundtrip_cost_pct(1.2, 0.0001, hold)
+        embedded = roundtrip_cost_pct(0.0, 0.0, hold)   # gömülü varsayım
+        excess = costs - embedded
+        self.assertAlmostEqual(rec.expected_net_return_pct,
+                               1.604 - excess, places=3)
+        self.assertGreater(rec.expected_net_return_pct, 0)
+
+    def test_extreme_spread_rejected_after_single_deduction(self):
+        """Tek-çıkarım sözleşmesi maliyet kapısını KORUR: aşırı spread
+        (2.4%) excess'i edge'i AŞAR → net ≤ 0 → RED. (Beklenti düşürülmedi
+        — eşik tek-çıkarım aritmetiğiyle doğru hesaplanıyor.)"""
+        rec = _evaluate(_gate(spread_pct=2.4, rate=0.0001))
         self.assertEqual(rec.decision, DECISION_REJECTED)
         self.assertTrue(any(r.startswith(BR_COSTS_EXCEED_EXPECTED_EDGE)
                             for r in rec.rejection_reasons))
-        # çelişkiyi görünür kıl: 'gross' alanı pozitif, net alanı negatif
-        self.assertGreater(rec.expected_gross_return_pct, 0)
         self.assertLessEqual(rec.expected_net_return_pct, 0)
 
 
