@@ -117,6 +117,12 @@ class NotionalTests(unittest.TestCase):
         tam boyutlu pozisyon açıkken ikinci giriş TOPLAM kapısından
         reddedilir. Operatör kuralı 'iki pozisyonun toplamı 100 USDT'yi
         geçmez'in doğrudan uygulaması; limit yükseltilmez."""
+        # GÖREV 2026-12-01: toplam-notional risk kapısı izole edilir —
+        # operasyonel cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02 düzeltmesi) (cap testleri:
+        # tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         rec = open_one(self.lc, "ETHUSDT", 1)      # 100 @100
         self.assertEqual(rec["result"], "FILLED")
         out = self.lc.try_entry("SOLUSDT", 1, 100.0, T0 + 2 * BAR,

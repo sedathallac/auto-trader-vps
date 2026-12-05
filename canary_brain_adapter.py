@@ -73,6 +73,12 @@ BA_NO_CYCLE = "BA_NO_CYCLE"
 BA_CYCLE_STALE = "BA_CYCLE_STALE"
 BA_MODEL_MISMATCH = "BA_MODEL_MISMATCH"
 BA_CYCLE_NO_TRADE = "BA_CYCLE_NO_TRADE"
+# AŞAMA 5.5 (R8) zaman güvenliği: döngü/kayıt ts'si gelecekteyse aday
+# VERİLMEZ (bozuk saat / Kurcalanmış kayıt — fail-closed). Tolerans:
+# küçük saat kaymaları (recvWindow 5s ölçeğinin üstünde, bar taraması
+# gecikmesinin altında) kabul edilir.
+BA_CLOCK_FUTURE = "BA_CLOCK_FUTURE"
+BA_CLOCK_TOLERANCE_MS = 300_000
 
 DEFAULT_DB = "/var/lib/futures-canary-brain/brain.db"
 
@@ -221,8 +227,10 @@ class BrainDecisionSource:
         taşır — execution eski/bilinmeyen model çıktısıyla emir YAPMAZ.
         """
         now = now_ms if now_ms is not None else self._now_ms()
-        out = {"ok": False, "reasons": [], "cycle_id": None,
-               "cycle_ts": None, "age_ms": None, "candidates": []}
+        # AŞAMA 5.5: değer türleri heterojen (bool/list/None/int) —
+        # Any olmadan mypy değerleri 'object' çıkarıp .append'i reddeder
+        out: dict = {"ok": False, "reasons": [], "cycle_id": None,
+                     "cycle_ts": None, "age_ms": None, "candidates": []}
         if not os.path.exists(self.db_path):
             out["reasons"].append(f"{BA_DB_MISSING}:{self.db_path}")
             return out
@@ -239,6 +247,12 @@ class BrainDecisionSource:
         out["cycle_id"] = cyc["cycle_id"]
         out["cycle_ts"] = cyc["ts"]
         out["age_ms"] = now - cyc["ts"]
+        # AŞAMA 5.5 (R8): döngü ts'si gelecekte → aday YOK (fail-closed)
+        if out["age_ms"] < -BA_CLOCK_TOLERANCE_MS:
+            out["reasons"].append(
+                f"{BA_CLOCK_FUTURE}:cycle ts gelecekte (age="
+                f"{out['age_ms']}ms < -{BA_CLOCK_TOLERANCE_MS}ms)")
+            return out
         if out["age_ms"] > self.max_age_ms:
             out["reasons"].append(
                 f"{BA_CYCLE_STALE}:age={out['age_ms']}ms>"
@@ -251,6 +265,15 @@ class BrainDecisionSource:
                 f"beklenen={self.expected_model_version!r}")
             return out
         cands = self.candidates(cyc["cycle_id"])
+        # AŞAMA 5.5 (R8): kayıt ts'si gelecekte olan adaylar VERİLMEZ
+        # (bozuk/sahte kayıt — fail-closed; döngü taze olsa bile)
+        future = [c for c in cands if c.ts > now + BA_CLOCK_TOLERANCE_MS]
+        if future:
+            out["reasons"].append(
+                f"{BA_CLOCK_FUTURE}:{len(future)} kayıt ts gelecekte — "
+                "elendi (fail-closed)")
+            cands = [c for c in cands
+                     if c.ts <= now + BA_CLOCK_TOLERANCE_MS]
         if not cands:
             out["reasons"].append(
                 f"{BA_CYCLE_NO_TRADE}:cycle {cyc['cycle_id']} "

@@ -116,12 +116,27 @@ CALIBRATION_8SYM = {
 # kanıt: exp*n = net (ör. OOS LONG 44*1.604=70.58=result.json 'net'). Canary
 # maliyet parametreleri kalibrasyonunkiyle BİREBİR ÖRTÜŞÜR (TAKER_FEE_PCT
 # 0.05 + SLIPPAGE_FLOOR_PCT 0.03 = COST_SIDE 0.08%/yön; FUNDING_FLOOR_PER_BAR
-# 0.005 = COST_FUND_BAR) → evaluate()'deki roundtrip_cost_pct çıkarması aynı
-# maliyeti İKİNCİ KEZ düşer (LONG OOS: 1.604-1.0315=0.5725). Bu bilinçli
-# ekstra konservatif tampondur; davranış bu aşamada DEĞİŞTİRİLMEDİ —
-# tekilleştirme operatör kararıdır (rapor:
-# ~/canary-stage-s4-calibration-return-basis-20261129.md).
+# 0.005 = COST_FUND_BAR) → eski evaluate() aynı maliyeti İKİNCİ KEZ
+# düşüyordu (LONG OOS: 1.604-1.0315=0.5725). GÖREV 9 §4 (2026-12-02) bu
+# çifte kesinti DÜZELTTİ: artık net_edge_pct() yalnızca sembol-bazlı
+# maliyetin gömülü varsayımı AŞAN kısmını bir kez düşer (bkz.
+# ~/canary-stage-s4-calibration-return-basis-20261129.md ve Görev 8 raporu
+# §5).
 CALIBRATION_RETURN_BASIS = "NET_OF_COSTS"
+
+# AŞAMA 5.1 (2026-12-04): aday kayıtlarında taşıyan şeffaflık notu.
+# 'expected_gross_return_pct' alan adı yanıltıcıdır: değer KALİBRASYON NET
+# beklentisidir (maliyetler kalibrasyonda zaten düşüldü — S4 kanıtı);
+# 'expected_net_return_pct' ise sembol maliyetlerinin İKİNCİ kez düşülmesi
+# (bilinçli ek konservatif tampon, tekilleştirme operatör kararı bekler).
+# Aşama 4 denetiminde alan '1bp edge' olarak YANLIŞ okundu — kayıtta
+# görünür not yanlış okumayı engeller. Alan adlarının değiştirilmesi şema
+# kırılımıdır → operatör kararı, bu aşamada YAPILMADI.
+COST_BASIS_NOTE = (
+    "getiri_tabani: expected_gross_return_pct=kalibrasyon NET beklentisi "
+    "(maliyetler kalibrasyonda dusuldu, S4 kaniti); "
+    "expected_net_return_pct=ayni sembol maliyetlerinin IKINCI kez "
+    "dusulmesi (S4 konservatif tampon; tekillestirme operator karari)")
 CALIBRATION_SOURCE = {
     "path": "~/blok32-calibration/result.json",
     "sha256": "ae9bc3924b81d7f2363bc2c06c8b49dbbc5fdd56a0de5ab1bfaee4310e873df9",
@@ -190,11 +205,20 @@ class PredictionRecord:
     rejection_reasons: Tuple[str, ...] = ()
     model_version: str = MODEL_VERSION
     calibration_domain: str = CALIBRATION_DOMAIN
+    # GÖREV 9 §9: denetlenebilirlik — beklenen getiri hangi maliyet
+    # sözleşmesiyle hesaplandı (NET_OF_COSTS → net_edge_pct tek-çıkarım;
+    # GROSS → tam maliyet) ve hangi kalibrasyon dosyasından (sha256
+    # öneki). Değer uydurma YOK — modül sabitlerinden gelir.
+    expected_return_basis: str = CALIBRATION_RETURN_BASIS
+    calibration_version: str = CALIBRATION_SOURCE["sha256"][:12]
     # bağlam (denetim izi)
     price: Optional[float] = None
     spread_pct: Optional[float] = None
     quote_volume_24h: Optional[float] = None
     last_funding_rate: Optional[float] = None
+    # GÖREV 9 §9: karar anında piyasa verisinin yaşı (ms) — veri damgası
+    # denetimi (None = kapı yaş kanıtı taşımıyor; evaluate REDder)
+    market_data_age_ms: Optional[int] = None
     momentum: Optional[float] = None
     mom_t: Optional[float] = None
     trend_confirmation: Optional[float] = None
@@ -227,9 +251,12 @@ class PredictionRecord:
              "rejection_reasons": list(self.rejection_reasons),
              "model_version": self.model_version,
              "calibration_domain": self.calibration_domain,
+             "expected_return_basis": self.expected_return_basis,
+             "calibration_version": self.calibration_version,
              "price": self.price, "spread_pct": self.spread_pct,
              "quote_volume_24h": self.quote_volume_24h,
              "last_funding_rate": self.last_funding_rate,
+             "market_data_age_ms": self.market_data_age_ms,
              "momentum": self.momentum, "mom_t": self.mom_t,
              "trend_confirmation": self.trend_confirmation,
              "volatility_context": self.volatility_context,
@@ -255,19 +282,75 @@ def roundtrip_cost_pct(spread_pct: Optional[float],
                  MALİYET sayılır — BLOK32 kalibrasyon semantiği)
 
     spread/funding None veya hold_bars <= 0 → None (fail-closed: maliyet
-    hesaplanamıyansa pozitif sinyal İLAN EDİLMEZ)."""
-    if spread_pct is None or spread_pct < 0 or \
-            last_funding_rate is None or not (hold_bars > 0):
+    hesaplanamıyansa pozitif sinyal İLAN EDİLMEZ).
+
+    AŞAMA 5.1 (2026-12-04): NaN/±inf girişleri de None (fail-closed). Eski
+    kodda NaN spread/rate CPython'da max(taban, nan) → taban sıralamasıyla
+    SESSİZCE tabana dönüşüyordu (fail-open) ve ±inf `spread_pct < 0`
+    filtresini geçiyordu. Artık bütün girişler ve SONUÇ finite
+    doğrulanır; finite olmayan maliyet 'hesaplanamadı' sayılır → RED."""
+    if spread_pct is None or last_funding_rate is None:
+        return None
+    if not (math.isfinite(spread_pct) and spread_pct >= 0
+            and math.isfinite(last_funding_rate)
+            and math.isfinite(hold_bars) and hold_bars > 0):
         return None
     slip_side = max(SLIPPAGE_FLOOR_PCT, spread_pct / 2.0)
     fund_bar = max(FUNDING_FLOOR_PER_BAR, abs(last_funding_rate) * 100.0 / 2.0)
-    return 2.0 * (TAKER_FEE_PCT + slip_side) + fund_bar * hold_bars
+    costs = 2.0 * (TAKER_FEE_PCT + slip_side) + fund_bar * hold_bars
+    return costs if math.isfinite(costs) else None
+
+
+def calibration_embedded_cost_pct(hold_bars: float) -> Optional[float]:
+    """Kalibrasyon 'exp' değerine GÖMÜLÜ maliyet (YÜZDE-NOKTA, notional).
+
+    ~/blok32-calibration/calibrate.py: net = gross − (2×COST_SIDE +
+    COST_FUND_BAR×hold); COST_SIDE = komisyon 0.05 + slippage tabanı 0.03
+    (%-nokta/yön), COST_FUND_BAR = funding tabanı 0.005 (%-nokta/bar).
+    Yani kalibrasyon exp'i bu maliyeti ZATEN düşmüştür — üretim tarafında
+    tekrar düşülmesi ÇİFTE KESİNTİ olur (Görev 8 §5 kanıtı)."""
+    if not (hold_bars > 0):
+        return None
+    return 2.0 * (TAKER_FEE_PCT + SLIPPAGE_FLOOR_PCT) \
+        + FUNDING_FLOOR_PER_BAR * hold_bars
+
+
+def net_edge_pct(gross_pct: float,
+                 costs_pct: Optional[float],
+                 hold_bars: float) -> Optional[float]:
+    """Görev 9 §4 — maliyet TEKİKLEŞTİRME kuralı (tek çıkarım garantisi).
+
+    NET_OF_COSTS : kalibrasyon getirisi maliyet SONRASI ise tam maliyet
+                   tekrar düşülMEZ; yalnızca sembol-bazlı gerçek maliyetin
+                   kalibrasyonun gömülü varsayımını AŞAN kısmı bir kez
+                   düşülür (excess < 0 → geri EKLENMEZ: icat edilmiş edge
+                   yok, konservatif).
+    GROSS        : kalibrasyon getirisi maliyet ÖNCESİ ise tam maliyet
+                   bir kez düşülür.
+    bilinmeyen   : None (fail-closed — belirsiz tabanla otomatik işlem
+                   beklentisi ÜRETİLMEZ)."""
+    basis = CALIBRATION_RETURN_BASIS
+    if basis == "NET_OF_COSTS":
+        if costs_pct is None:
+            return None
+        embedded = calibration_embedded_cost_pct(hold_bars)
+        if embedded is None:
+            return None
+        excess = costs_pct - embedded
+        return gross_pct - max(0.0, excess)
+    if basis == "GROSS":
+        return (gross_pct - costs_pct) if costs_pct is not None else None
+    return None
 
 
 def slippage_estimate_pct(spread_pct: Optional[float]) -> Optional[float]:
     """Yön başına slippage tahmini (YÜZDE-NOKTA): taban ile anlık yarı-spread'in
-    büyüğü. Spread yok → None."""
-    if spread_pct is None or spread_pct < 0:
+    büyüğü. Spread yok → None.
+
+    AŞAMA 5.1 (2026-12-04): NaN/±inf spread de None (fail-closed) — eski
+    kodda max(taban, nan) sırası NaN'i sessizce tabana çeviriyordu."""
+    if spread_pct is None or not (math.isfinite(spread_pct)
+                                   and spread_pct >= 0):
         return None
     return max(SLIPPAGE_FLOOR_PCT, spread_pct / 2.0)
 
@@ -332,9 +415,24 @@ def gate_market_data(symbol: str, *, ticker: Optional[dict],
         return UniverseGateResult(
             symbol, False, (f"{BR_STALE_MARKET_DATA}:parse={type(e).__name__}",))
 
+    # AŞAMA 5.1 (2026-12-04): ±inf fiyatlar `> 0` filtresini geçiyordu
+    # (fail-open) — isfinite doğrulaması eklendi. NaN zaten `> 0`
+    # karşılaştırmalarında False döndüğü için elenir; ±inf elenmiyordu.
+    if not (math.isfinite(last) and math.isfinite(bid)
+            and math.isfinite(ask)):
+        return UniverseGateResult(
+            symbol, False, (f"{BR_STALE_MARKET_DATA}:nonfinite_prices",))
     if not (last > 0 and bid > 0 and ask > 0 and ask >= bid):
         return UniverseGateResult(
             symbol, False, (f"{BR_STALE_MARKET_DATA}:invalid_prices",))
+    # AŞAMA 5.1 (2026-12-04): funding oranı ve 24h hacim finite değilse RED.
+    # Eski kodda NaN qv `qv < min` karşılaştırmasını False yaparak likidite
+    # kapısını SESSİZCE geçiyordu; NaN rate aşağı akışta maliyet modelinde
+    # tabana dönüşüyordu. İkisi de artık görünür ret nedenidir (fail-closed).
+    if not math.isfinite(rate):
+        reasons.append(f"{BR_STALE_MARKET_DATA}:nonfinite_funding_rate")
+    if not math.isfinite(qv):
+        reasons.append(f"{BR_STALE_MARKET_DATA}:nonfinite_quote_volume")
     # EK AŞAMA A (K7) 2026-11-29: timestamp ZORUNLU ve doğrulanmış —
     # age=None üzerinden güvenli kabul YOK (eski davranış fail-open'di).
     age = None
@@ -416,12 +514,18 @@ class BrainScanner:
         hold_bars = cal["oos_hold_bars"]
         costs = roundtrip_cost_pct(spread_pct, rate, hold_bars)
         slip = slippage_estimate_pct(spread_pct)
-        # EK AŞAMA E (S4): 'gross' yerel adı yanıltıcıdır — alan NET tabanlı
-        # (CALIBRATION_RETURN_BASIS; maliyetler kalibrasyonda zaten düşülmüş).
-        # Aşağıdaki çıkarma aynı maliyeti ikinci kez düşer (bilinçli ek
-        # konservatif tampon; davranış korundu — tekilleştirme operatör kararı).
+        # GÖREV 9 §4 (P0) 2026-12-02 — S4 maliyet TEKİKLEŞTİRMESİ:
+        # Eski davranış: net = gross − costs → kalibrasyon exp alanı
+        # NET_OF_COSTS (sha256 kanıtlı) olduğundan aynı maliyet İKİNCİ KEZ
+        # düşülüyordu (Görev 8 §5: LONG edge'in %64'ü, SHORT %98'i fazladan
+        # düşülüyordu; LONG/SHORT oranı 32× şişmiş görünüyordu). Yeni
+        # davranış: net_edge_pct() kalibrasyonun GÖMÜLÜ maliyetini hesaba
+        # katar, yalnızca sembol-bazlı AŞAN kısmı bir kez düşer. Getiri
+        # tabanı bilinmiyorsa net=None → fail-closed ret (aşağıda).
+        # NOT: 'gross' yerel adı tarihsel olarak kalır — alan, tabanı
+        # CALIBRATION_RETURN_BASIS ile tanımlı kalibrasyon beklentisidir.
         gross = cal["oos_expectancy_pct"]             # %-nokta (alan tahmini)
-        net = (gross - costs) if costs is not None else None
+        net = net_edge_pct(gross, costs, hold_bars)
         uncertainty = calibration_uncertainty_pct(direction)
         prob = cal["oos_win_rate"]
 
@@ -452,14 +556,30 @@ class BrainScanner:
                                f"score={score:.1f}<{theta:.1f}")
         if costs is None:
             reasons.append(f"{BR_COSTS_EXCEED_EXPECTED_EDGE}:costs_uncomputable")
-        elif net is not None and net <= 0:
+        # AŞAMA 5.1 (2026-12-04): `net <= 0` NaN'de False dönerdi (fail-open
+        # — NaN net geçerli sayılıyordu). `not (net > 0)` NaN ve −inf net'i
+        # de RED eder; +inf net zaten costs=None yolunda elenir.
+        elif net is not None and not (net > 0):
             reasons.append(f"{BR_COSTS_EXCEED_EXPECTED_EDGE}:"
                            f"net={net:+.3f}%<=0")
+        # GÖREV 9 §4: getiri tabanı sözleşmesi bilinmiyorsa otomatik işlem
+        # beklentisi ÜRETİLMEZ (fail-closed — tahmini varsayımla net edge
+        # icat edilmez). net_edge_pct() bu durumda None döner; ret sebebi
+        # ayrıca açıktır.
+        elif net is None and CALIBRATION_RETURN_BASIS not in ("NET_OF_COSTS",
+                                                              "GROSS"):
+            reasons.append(f"{BR_COSTS_EXCEED_EXPECTED_EDGE}:"
+                           f"return_basis_unknown="
+                           f"{CALIBRATION_RETURN_BASIS!r}")
 
         if reasons:
             decision = DECISION_REJECTED
         else:
             decision = DECISION_CANDIDATE
+
+        # AŞAMA 5.1 (2026-12-04): aday kaydında getiri tabanı şeffaflık notu
+        # (COST_BASIS_NOTE) — karar gerekçesi loglarda/kayıtta görünür.
+        notes = (COST_BASIS_NOTE,) if decision == DECISION_CANDIDATE else ()
 
         return PredictionRecord(
             symbol=symbol, direction=direction, ts=now_ms, cycle_id=cycle_id,
@@ -483,12 +603,13 @@ class BrainScanner:
             expected_holding_hours=round(hold_bars * 4.0, 1),
             rejection_reasons=tuple(reasons),
             price=price, spread_pct=spread_pct, quote_volume_24h=qv,
+            market_data_age_ms=gate.market_data_age_ms,
             last_funding_rate=rate, momentum=mom, mom_t=mom_t,
             trend_confirmation=trend_c, volatility_context=vol_ctx,
             volume_confirmation=vol_conf, sigma_bar=sigma_bar,
             sigma_annualized=(sigma_bar * math.sqrt(6.0 * 365.0)
                               if sigma_bar else None),
-            sizing=sizing)
+            sizing=sizing, notes=notes)
 
 
 def cycle_decision(records) -> str:

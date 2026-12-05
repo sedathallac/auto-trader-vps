@@ -17,6 +17,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary, prime,
+    grant_entry_auth,
                                  open_one, T0,
                                  stop_trigger)
 from tests.blok28_1_stopfire import arm_triggered_stop
@@ -104,6 +105,12 @@ class OutageTests(unittest.TestCase):
     # ---- geri dönüş: mutabakat ÖNCE, giriş SONRA -------------------------------------
 
     def test_recovery_reconciles_before_entries(self):
+        # GÖREV 2026-12-01: outage kurtarma + mutabakat kapısı izole edilir
+        # — operasyonel cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02 düzeltmesi) (cap testleri:
+        # tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         open_one(self.lc, "ETHUSDT", 1)
         self.ex.outage = True
         self.clock.advance(60_000)
@@ -130,6 +137,12 @@ class OutageTests(unittest.TestCase):
     def test_recovery_positionrisk_still_down_entries_blocked(self):
         """Feed döndü ama positionRisk hâlâ okunamıyor → mutabakat
         bekleniyor → giriş YOK (normalleşmeden risk yok)."""
+        # GÖREV 2026-12-01: positionRisk kesintisindeki fail-closed davranışı
+        # izole edilir — operasyonel cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02 düzeltmesi) (cap
+        # testleri: tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         open_one(self.lc, "ETHUSDT", 1)
         self.ex.outage = True
         self.clock.advance(60_000)
@@ -178,6 +191,7 @@ class OutageTests(unittest.TestCase):
         lc2 = LiveCanary(self.lc.db_path, self.ex, symbols=self.ex.symbols,
                          t0_ms=T0, filters=self.ex.filters, liq_model=liq,
                          clock_ms=self.ex._clock, log_dir=self.tmp.name)
+        grant_entry_auth(lc2)
         self.assertIsNotNone(lc2._get_state("feed_down_ts"))
         out = lc2.try_entry("SOLUSDT", 1, 100.0, T0 + 2 * BAR,
                             self.clock())

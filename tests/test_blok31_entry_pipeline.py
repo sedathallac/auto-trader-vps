@@ -431,6 +431,12 @@ class Blok31EntryPipelineTests(unittest.TestCase):
     def test_19_total_notional_cap_rejects_second(self):
         """(19) Tam boyutlu pozisyon açıkken ikinci giriş TOPLAM kapıdan
         reddedilir (toplam ≤ 100)."""
+        # GÖREV 2026-12-01: toplam-notional risk kapısı izole edilir —
+        # operasyonel cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02 düzeltmesi) (cap testleri:
+        # tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         self._warmup(T0)
         now = T0 + 2 * BAR
         self._fresh_marks(now)
@@ -618,6 +624,12 @@ class Blok31EntryPipelineTests(unittest.TestCase):
     def test_30_31_protection_verified_before_second_position(self):
         """(30+31) İkinci pozisyon ancak ilk fill+koruma DOĞRULANDIKTAN
         (PROTECTED) sonra açılabilir."""
+        # GÖREV 2026-12-01: ilk-pozisyon koruma doğrulama kapısı izole
+        # edilir — operasyonel cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02 düzeltmesi) (cap
+        # testleri: tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         self._warmup(T0)
         now = T0 + 2 * BAR
         self._fresh_marks(now)

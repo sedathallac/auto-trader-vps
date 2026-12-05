@@ -12,8 +12,14 @@ Kullanım:
          [--reason "..."] [--timeout S]      (on için --confirm ZORUNLU)
   python canary_control.py policy {RISK_ONLY,RISK_AND_H1} --confirm
          --reason "..." [--db PATH] [--timeout S]
-         (GÖREV 2026-11-27 ENGEL 1: beyin çıkış politikası — resmî yazım
+         (GÖREV 2026-11-27 ENGEL 1: beyin çıkış politikası — resmî yazılım
           yolu; canlı DB'ye doğrudan SQL YASAK)
+  python canary_control.py entry-auth status  [--db PATH]
+  python canary_control.py entry-auth grant --reason "..." --ttl S
+         --confirm "GRANT <süreç-örneği> EXPIRES <UTC süre>"
+         [--db PATH] [--timeout S]                (AŞAMA 5.5 R9)
+  python canary_control.py entry-auth revoke --reason "..." [--db PATH]
+         [--timeout S]                            (AŞAMA 5.5 R9)
 
 Davranış sözleşmesi:
   status : salt-okunur (DB mode=ro); PAUSE + HALT + risk durumu + bekleyen
@@ -30,6 +36,16 @@ Davranış sözleşmesi:
            risk_events'e yazılır). HALT/PAUSE/yön kilitleri/pozisyonlara
            DOKUNMAZ. RISK_ONLY = çıkışlar yalnız risk katmanı;
            RISK_AND_H1 = risk katmanı + mevcut H1 hedef-yön çıkışı.
+  entry-auth status : salt-okunur (DB mode=ro) — GLOBAL_ENTRY_AUTHORIZED
+           durumu (grant/TTL/süreç örneği/bütünlük), audit hash zinciri
+           doğrulaması ve diğer giriş kapılarının özeti.
+  entry-auth grant  : pozitif ENTRY yetkisi verir (AŞAMA 5.5 R6/R9).
+           --reason ve --ttl ZORUNLU; TTL ≤ 7200 s. Onay dizesi
+           (--confirm) sürecin örneğini ve beklenen bitiş saatini
+           AÇIKÇA içermelidir: "GRANT <instance> EXPIRES <UTC>".
+           Etkileşimsiz/varsayılan grant YOKTUR — yanlış dize RED.
+  entry-auth revoke : yetkiyi KAPATIR (güvenli yön). DB kilitliyse
+           bağımsız marker dosyasıyla da çalışır (revoke kazanır).
 
 Çıkış kodları: 0 başarı; 2 giriş kapısı kilidi timeout'u (durum DEĞİŞMEDİ);
 3 kullanım hatası.
@@ -43,6 +59,8 @@ from canary_live import (BRAIN_EXIT_POLICIES, EntryGateBusy,
                          entry_gate_lock_path, read_entry_pause,
                          set_brain_exit_policy, set_entry_pause,
                          set_direction_enabled)
+from canary_entry_auth import (EntryAuthStore, MAX_ENTRY_AUTH_TTL_SECONDS,
+                               entry_auth_marker_path)
 
 DEFAULT_DB = os.environ.get(
     "CANARY_DB", "/var/lib/futures-canary/canary_live.db")
@@ -246,6 +264,127 @@ def cmd_policy(args):
     return EXIT_OK
 
 
+# ---------------------------------------------------------------------------
+# AŞAMA 5.5 (R9) — bağımsız ENTRY yetkilendirme operatör komutları
+# ---------------------------------------------------------------------------
+def cmd_entry_auth_status(args):
+    """Salt-okunur yetki görünümü (DB mode=ro; marker yalnız varlığıyla)."""
+    import time
+    store = EntryAuthStore(args.db)
+    inst = store.current_process_instance()
+    st = store.status(now_ms=int(time.time() * 1000),
+                      process_instance=inst)
+    print(f"DB                       : {args.db}")
+    print(f"iptal marker dosyası     : {entry_auth_marker_path(args.db)}"
+          f" (var={'EVET → REVOKED' if os.path.exists(
+              entry_auth_marker_path(args.db)) else 'hayır'})")
+    print(f"GLOBAL_ENTRY_AUTHORIZED  : "
+          f"{'AÇIK' if st.authorized else 'KAPALI'} (code={st.code})")
+    if st.detail:
+        print(f"detay                    : {st.detail}")
+    if st.grant_id:
+        print(f"grant_id                 : {st.grant_id}")
+        print(f"bitiş                    : {_fmt_ts(st.expires_at_ms)}"
+              f" (kalan {max(st.remaining_ms or 0, 0) / 1000:.0f} s)")
+    print(f"grant süreç örneği       : {st.process_instance!r}")
+    print(f"çalışan süreç örneği     : {inst!r}"
+          f"{'  ← UYUŞMUYOR (restart sonrası grant geçersiz)'
+            if inst is not None and st.process_instance is not None
+            and inst != st.process_instance else ''}")
+    print(f"TTL üst sınırı           : {MAX_ENTRY_AUTH_TTL_SECONDS} s")
+    ok, msg = store.verify_chain()
+    print(f"audit hash zinciri       : "
+          f"{'DOĞRULANDI' if ok else 'BOZUK'} ({msg})")
+    # diğer giriş kapılarının özeti (aynı salt-okunur okuma)
+    st2 = read_entry_pause(args.db)
+    print(f"entry_paused             : "
+          f"{'1 (YENİ GİRİŞLER DURDURULDU)' if st2['entry_paused'] else '0'}")
+    print(f"halt_state               : {st2.get('halt_state')}")
+    print(f"rm_status                : {st2.get('rm_status')}")
+    print(f"LONG/SHORT giriş izni    : "
+          f"{'AÇIK' if st2.get('dir_enabled_long') else 'KAPALI'} / "
+          f"{'AÇIK' if st2.get('dir_enabled_short') else 'KAPALI'}")
+    print("RESULT: OK (salt-okunur — borsa API'si çağrılmadı; "
+          "yeni giriş için TÜM kapılar PASS olmalıdır)")
+    return EXIT_OK
+
+
+def cmd_entry_auth_grant(args):
+    """Pozitif yetki verme — açık onay dizesi ZORUNLU (R9).
+
+    Onay dizesi çalışma zamanında hesaplanır: "GRANT <instance> EXPIRES
+    <UTC>". Operatör önce status'u okuyup dizeyi birebir vermelidir;
+    etkileşimsiz/varsayılan/yanlış dize → RED (durum değişmez)."""
+    import time
+    if not args.reason or not str(args.reason).strip():
+        print("HATA: --reason ZORUNLU (audit kaydına yazılır).")
+        print("RESULT: FAILED — yetki değişmedi.")
+        return EXIT_USAGE
+    store = EntryAuthStore(args.db)
+    inst = store.current_process_instance()
+    if not inst:
+        print("HATA: çalışan süreç örneği okunamadı (runner ayakta değil?"
+              ") — grant YALNIZ canlı süreç örneğine bağlanır (R6).")
+        print("RESULT: FAILED — yetki değişmedi.")
+        return EXIT_USAGE
+    now = int(time.time() * 1000)
+    expires_at = now + int(args.ttl) * 1000
+    expected = f"GRANT {inst} EXPIRES {_fmt_ts(expires_at)}"
+    if not args.confirm or args.confirm.strip() != expected:
+        print("HATA: açık onay dizesi eksik/yanlış. Beklenen dize:")
+        print(f"  --confirm \"{expected}\"")
+        print("(Önce 'entry-auth status' ile süreç örneğini doğrulayın; "
+              "etkileşimsiz/varsayılan grant RED'dir — R9.)")
+        print("RESULT: FAILED — yetki değişmedi.")
+        return EXIT_USAGE
+    print(f"GRANT isteği: GLOBAL_ENTRY_AUTHORIZED AÇILACAK "
+          f"(TTL {args.ttl} s, süreç örneği {inst!r}). "
+          "ENTRY_PAUSE/yön kilitleri/HALT/risk kapıları AYNEN geçerli "
+          "kalır; çıkışlar ve korumalar bu yetkiye bağımlı DEĞİLDİR.")
+    r = store.grant(operator=_who(), reason=args.reason,
+                    ttl_seconds=args.ttl, process_instance=inst,
+                    now_ms=now, timeout_s=args.timeout)
+    if not r.get("ok"):
+        print(f"HATA: {r.get('error')}")
+        print("RESULT: FAILED — yetki değişmedi.")
+        return EXIT_USAGE
+    print(f"grant_id                 : {r['grant_id']}")
+    print(f"bitiş                    : {_fmt_ts(r['expires_at_ms'])}"
+          f" (TTL {r['ttl_seconds']} s)")
+    print(f"audit                    : entry_auth_audit → GRANT "
+          f"(operator={_who()!r} reason={args.reason!r})")
+    if r.get("warning"):
+        print(f"UYARI                    : {r['warning']}")
+    print("RESULT: OK — yeni ENTRY emirleri artık 7 kapının TAMAMINDAN "
+          "geçtiklerinde değerlendirilecek (yetki tek başına yetmez).")
+    return EXIT_OK
+
+
+def cmd_entry_auth_revoke(args):
+    """Yetki kapatma (güvenli yön). DB kilitliyse marker kanalı devrede."""
+    if not args.reason or not str(args.reason).strip():
+        print("HATA: --reason ZORUNLU (audit kaydına yazılır).")
+        print("RESULT: FAILED.")
+        return EXIT_USAGE
+    print("REVOKE isteği: GLOBAL_ENTRY_AUTHORIZED KAPATILACAK. "
+          "Mevcut pozisyonlar, koruma emirleri, çıkışlar ve risk döngüsü "
+          "DOKUNULMAZ (R7: EXIT bağımsızdır).")
+    store = EntryAuthStore(args.db)
+    r = store.revoke(operator=_who(), reason=args.reason,
+                     timeout_s=args.timeout)
+    if not r.get("ok"):
+        print(f"HATA: {r.get('error')}")
+        print("RESULT: FAILED.")
+        return EXIT_USAGE
+    print(f"kanal                    : {r['channel']}")
+    print(f"iptal marker             : {entry_auth_marker_path(args.db)}")
+    print("audit                    : entry_auth_audit → REVOKE "
+          f"(operator={_who()!r} reason={args.reason!r})")
+    print("RESULT: OK — yeni ENTRY emirleri reddedilir (marker bağımsız "
+          "kanaldır; grant yeniden AÇMAK açık operatör onayı ister).")
+    return EXIT_OK
+
+
 def main(argv=None):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", default=DEFAULT_DB,
@@ -298,7 +437,36 @@ def main(argv=None):
                        help="audit kaydına yazılacak neden")
     p_pol.add_argument("--timeout", type=float, default=120.0,
                        help="giriş zinciri bekleme süresi sn")
+    # AŞAMA 5.5 (R9): bağımsız ENTRY yetkilendirme komutları
+    p_ea = sub.add_parser("entry-auth", parents=[common],
+                          help="GLOBAL_ENTRY_AUTHORIZED yönetimi "
+                               "(AŞAMA 5.5)")
+    ea_sub = p_ea.add_subparsers(dest="ea_cmd", required=True)
+    ea_sub.add_parser("status", parents=[common],
+                      help="salt-okunur yetki + kapı özeti")
+    p_eag = ea_sub.add_parser("grant", parents=[common],
+                              help="pozitif ENTRY yetkisi ver (TTL ≤ 7200 s)")
+    p_eag.add_argument("--reason", required=True,
+                       help="grant nedeni (audit kaydına yazılır)")
+    p_eag.add_argument("--ttl", type=int, required=True,
+                       help=f"geçerlilik süresi saniye "
+                            f"(1..{MAX_ENTRY_AUTH_TTL_SECONDS})")
+    p_eag.add_argument("--confirm", default=None,
+                       help="açık onay dizesi: "
+                            "\"GRANT <süreç-örneği> EXPIRES <UTC>\"")
+    p_eag.add_argument("--timeout", type=float, default=120.0,
+                       help="giriş zinciri bekleme süresi sn")
+    p_ear = ea_sub.add_parser("revoke", parents=[common],
+                              help="yetkiyi KAPAT (güvenli yön)")
+    p_ear.add_argument("--reason", required=True,
+                       help="revoke nedeni (audit kaydına yazılır)")
+    p_ear.add_argument("--timeout", type=float, default=120.0,
+                       help="giriş zinciri bekleme süresi sn")
     args = ap.parse_args(argv)
+    if args.cmd == "entry-auth":
+        return {"status": cmd_entry_auth_status,
+                "grant": cmd_entry_auth_grant,
+                "revoke": cmd_entry_auth_revoke}[args.ea_cmd](args)
     return {"status": cmd_status, "pause": cmd_pause,
             "resume": cmd_resume, "direction": cmd_direction,
             "policy": cmd_policy}[args.cmd](args)

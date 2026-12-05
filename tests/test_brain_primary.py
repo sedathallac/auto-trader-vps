@@ -29,6 +29,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary,
+    grant_entry_auth,
                                  prime, T0)
 import canary_quality as cq
 from canary_live import LiveCanary, set_entry_pause, set_direction_enabled
@@ -146,8 +147,29 @@ class BrainPrimaryBase(unittest.TestCase):
         self.lc.stop()
         self.tmp.cleanup()
 
-    def _brain_tick(self):
-        return self.lc.strategy_tick(now_ms=self.clock())
+    def _brain_tick(self, lc=None):
+        """Beyin stratejisi tıkı — AŞAMA 5.5 (R8) saat uyumu dahil.
+
+        Beyin kayıtları ts=NOW ile yazılır; karar saati en az NOW olmalı
+        (gelecek-dated kayıt → BA_CLOCK_FUTURE RED, fail-closed). Saat
+        NOW'a dek ilerletilir (idempotent); FakeExchange piyasa damgaları
+        setUp'ta T0'a yazıldığından atlamayla birlikte tazelenir (karar
+        anında taze veri modeli — mark >30s blocker tetiklenmesin) ve
+        risk döngüsü NOW'da çalışmış sayılır (rm.marks tablosu
+        premium_index'ten doldurulur; T0'da kalan satır bayat).
+
+        lc parametresi: T0 kapısı gibi özel t0'lu İKİNCİL canary
+        kullanan senaryolar (stage3) aynı uyumu alır."""
+        lc = lc or self.lc
+        if self.clock() < NOW:
+            self.clock.advance(NOW - self.clock())
+            for s in list(self.ex.mark_ts):
+                self.ex.mark_ts[s] = self.clock()
+            self.ex.book_ticker_time = {}
+            for r in self.ex.premium_index():
+                lc.rm.update_mark(r["symbol"], float(r["markPrice"]),
+                                  int(r["time"]))
+        return lc.strategy_tick(now_ms=self.clock())
 
     def _orders_log(self):
         p = os.path.join(self.tmp.name, "live_orders.jsonl")
@@ -425,11 +447,13 @@ class TestOldStrategyDisabled(BrainPrimaryBase):
             margin_modes=self.ex.margin_modes,
             leverages=self.ex.leverages,
             position_mode=POSITION_MODE_ONEWAY, wallet_usdt=self.ex.wallet)
-        return LiveCanary(os.path.join(self.tmp.name, "h1_control.db"),
-                          self.ex, symbols=self.syms, t0_ms=T0,
-                          filters=self.ex.filters, liq_model=liq,
-                          clock_ms=self.ex._clock, log_dir=self.tmp.name,
-                          entry_policy=cq.ENTRY_POLICY_FLIP_ONLY)
+        h1 = LiveCanary(os.path.join(self.tmp.name, "h1_control.db"),
+                        self.ex, symbols=self.syms, t0_ms=T0,
+                        filters=self.ex.filters, liq_model=liq,
+                        clock_ms=self.ex._clock, log_dir=self.tmp.name,
+                        entry_policy=cq.ENTRY_POLICY_FLIP_ONLY)
+        grant_entry_auth(h1)      # AŞAMA 5.5: operatör grant'i (fixture)
+        return h1
 
     def test_h1_flip_cannot_open_order_in_brain_mode(self):
         set_direction_enabled(self.lc.db_path, 1, True, "t", "test")
@@ -524,7 +548,17 @@ class TestRiskGatesIntact(BrainPrimaryBase):
 
     def test_position_loss_budget_enforced_for_brain_entry(self):
         """Pozisyon başına -5 USDT zarar bütçesi beyin girişinde de
-        uygulanur (risk AZALTAN çıkış serbest)."""
+        uygulanır (risk AZALTAN çıkış serbest).
+
+        AŞAMA 5.5 (R8) fixture notu: beyin kayıtları ts=NOW ile yazıldığı
+        için karar saati NOW'a atlar (BA_CLOCK_FUTURE fail-closed).
+        prime()'ın T0'a damgaladığı 30 s'lik koruma-doğrulama rate-limit'i
+        bu atlamayla dolar → mark, stop tetikleyicisinin (−5 USDT bütçesi)
+        altına inince koruma TRIGGERED kabul edilir ve pozisyon flat
+        doğrulamasıyla KAPANIR. İddia bu yüzden iki kabul edilebilir
+        sonuçtan biridir: SAFE_EXIT (zarar bütçesi aşımı → çıkış akışı)
+        veya CLOSED (stop tetiklendi → flat doğrulandı) — her ikisi de
+        risk AZALTAN çıkıştır, yeni risk ALMAZ."""
         set_direction_enabled(self.lc.db_path, 1, True, "t", "test")
         make_brain_db(self.brain_path, [brain_record(SYM, 1)])
         self._brain_tick()
@@ -535,9 +569,16 @@ class TestRiskGatesIntact(BrainPrimaryBase):
         mark_px = entry - 6.5 / units
         self.ex.set_mark(SYM, mark_px)
         self.lc.risk_tick(now_ms=self.clock())
-        pos2 = [p for p in self.lc.rm.open_positions()
-                if p["pos_id"] == pos["pos_id"]][0]
-        self.assertEqual(pos2["status"], "SAFE_EXIT")
+        still_open = [p for p in self.lc.rm.open_positions()
+                      if p["pos_id"] == pos["pos_id"]]
+        if still_open:
+            # zarar bütçesi aşımı çözümlendi: yeni risk YOK
+            self.assertEqual(still_open[0]["status"], "SAFE_EXIT")
+        else:
+            # stop tetiklendi → flat doğrulandı → kapatıldı
+            closed = self.lc.rm._pos(pos["pos_id"])
+            self.assertEqual(closed["status"], "CLOSED")
+            self.assertIsNotNone(closed["exit_ts"])
 
 
 if __name__ == "__main__":

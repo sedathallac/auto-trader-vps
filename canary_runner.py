@@ -264,6 +264,37 @@ def main():
     lc = LiveCanary(db_path, ex, symbols=universe, t0_ms=t0,
                     filters=filters, liq_model=liq, log_dir=log_dir,
                     signal_source=SIGNAL_SOURCE_BRAIN, brain_source=brain)
+
+    # AŞAMA 5.3: dinamik boyutlama operatör parametreleri — YALNIZ env'den;
+    # hiçbiri ayarlı DEĞİLSE sizing_params=None (sizing_mode=DYNAMIC_RISK
+    # iken her giriş DS_PARAMS_UNCONFIGURED ile ENGELLENİR — fail-closed;
+    # kaynak kodda eşik/oran icat EDİLMEZ, öneriler raporda).
+    #   CANARY_SIZING_RISK_FRACTION_PER_TRADE (equity kesri, 0<x<=1)
+    #   CANARY_SIZING_PORTFOLIO_RISK_FRACTION (equity kesri, 0<x<=1)
+    #   CANARY_SIZING_EQUITY_MAX_AGE_MS (tamsayı ms >= 0)
+    #   CANARY_SIZING_MIN_LIQUIDATION_STOP_RATIO (>= 1.0)
+    from canary_dynamic_sizing import DynamicSizingParams, validate_params
+    _sizing_cfg_log = lambda rec: lc._log("live_orders.jsonl", rec)  # noqa: E731
+    _sp = DynamicSizingParams(
+        _cfg_float("CANARY_SIZING_RISK_FRACTION_PER_TRADE",
+                   log=_sizing_cfg_log),
+        _cfg_float("CANARY_SIZING_PORTFOLIO_RISK_FRACTION",
+                   log=_sizing_cfg_log),
+        _cfg_int("CANARY_SIZING_EQUITY_MAX_AGE_MS",
+                 log=_sizing_cfg_log, minimum=0),
+        _cfg_float("CANARY_SIZING_MIN_LIQUIDATION_STOP_RATIO",
+                   log=_sizing_cfg_log))
+    if validate_params(_sp):
+        # eksik/geçersiz → params BAĞLANMAZ (dinamik mod kullanılamaz;
+        # neden kayda geçti — sessiz yok sayma YOK)
+        _sp = None
+    lc.sizing_params = _sp
+    lc._log("live_orders.jsonl", {
+        "t": int(time.time() * 1000), "kind": "SIZING_PARAMS_ATTACHED",
+        "configured": _sp is not None,
+        "note": "AŞAMA 5.3 dinamik boyutlama parametreleri operatör env "
+                "konfiginden; eksikse sizing_mode=DYNAMIC_RISK girisleri "
+                "DS_PARAMS_UNCONFIGURED ile engellenir (fail-closed)"})
     if first_start:
         lc._set_state("t0", str(t0))
 

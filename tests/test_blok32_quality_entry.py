@@ -827,6 +827,13 @@ class TestT0AndRisk(Blok32Base):
     def test_25_total_notional_cap(self):
         """(25) Toplam 100 USDT cap: ETH pozisyonu açıkken (~98) ikinci
         sembol girişi rm.check_order'dan RED (toplam notional)."""
+        # GÖREV 2026-12-01: toplam-notional risk kapısı izole edilir —
+        # operasyonel cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02 düzeltmesi) (cap testleri:
+        # tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex, entry_policy=POLICY,
+                              operational_max_positions=2)
+        prime(self.lc)
+        self._enable_dirs()
         self._warm({SYM: LOG_UP, "BTCUSDT": LOG_UP})
         # bar 0: ETH kalite geçer (hacim spike), BTC düşük hacimle kalır
         self._tick(0, {SYM: (LOG_UP, 250.0),
