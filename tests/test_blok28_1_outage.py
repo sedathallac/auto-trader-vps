@@ -17,6 +17,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary, prime,
+    grant_entry_auth,
                                  open_one, T0,
                                  stop_trigger)
 from tests.blok28_1_stopfire import arm_triggered_stop
@@ -190,6 +191,7 @@ class OutageTests(unittest.TestCase):
         lc2 = LiveCanary(self.lc.db_path, self.ex, symbols=self.ex.symbols,
                          t0_ms=T0, filters=self.ex.filters, liq_model=liq,
                          clock_ms=self.ex._clock, log_dir=self.tmp.name)
+        grant_entry_auth(lc2)
         self.assertIsNotNone(lc2._get_state("feed_down_ts"))
         out = lc2.try_entry("SOLUSDT", 1, 100.0, T0 + 2 * BAR,
                             self.clock())

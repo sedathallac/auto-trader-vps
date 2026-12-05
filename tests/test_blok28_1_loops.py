@@ -15,6 +15,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary, prime,
+    grant_entry_auth,
                                  open_one, loss_mark, T0)
 from tests.blok28_1_stopfire import arm_triggered_stop, enrich_user_trades
 
@@ -145,6 +146,7 @@ class LoopTests(unittest.TestCase):
                          t0_ms=T0, filters=self.ex.filters, liq_model=liq,
                          clock_ms=self.ex._clock, log_dir=self.tmp.name,
                          entry_policy=ENTRY_POLICY_FLIP_ONLY)
+        grant_entry_auth(lc2)
         # mutabakat YOK → giriş engelli
         out = lc2.try_entry("SOLUSDT", 1, 100.0, T0 + 2 * BAR,
                             self.clock())
