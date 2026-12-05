@@ -181,6 +181,12 @@ class RiskExitTests(unittest.TestCase):
     # ---- §11: API kesintisi / mark staleness ----------------------------------
 
     def test_mark_stale_fail_closed_no_exit_no_entry(self):
+        # GÖREV 2026-12-01: mark-staleness fail-closed çıkış/giriş davranışı
+        # izole edilir — operasyonel cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02 düzeltmesi) (cap
+        # testleri: tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         rec = open_one(self.lc)
         # mark 31s eski → hesap YAPILAMIYOR (fail-closed; kör çıkış yok);
         # mark stop üstünde seçildi (yalnızca staleness testi)

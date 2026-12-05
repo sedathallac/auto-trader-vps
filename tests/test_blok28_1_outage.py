@@ -104,6 +104,12 @@ class OutageTests(unittest.TestCase):
     # ---- geri dönüş: mutabakat ÖNCE, giriş SONRA -------------------------------------
 
     def test_recovery_reconciles_before_entries(self):
+        # GÖREV 2026-12-01: outage kurtarma + mutabakat kapısı izole edilir
+        # — operasyonel cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02 düzeltmesi) (cap testleri:
+        # tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         open_one(self.lc, "ETHUSDT", 1)
         self.ex.outage = True
         self.clock.advance(60_000)
@@ -130,6 +136,12 @@ class OutageTests(unittest.TestCase):
     def test_recovery_positionrisk_still_down_entries_blocked(self):
         """Feed döndü ama positionRisk hâlâ okunamıyor → mutabakat
         bekleniyor → giriş YOK (normalleşmeden risk yok)."""
+        # GÖREV 2026-12-01: positionRisk kesintisindeki fail-closed davranışı
+        # izole edilir — operasyonel cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02 düzeltmesi) (cap
+        # testleri: tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         open_one(self.lc, "ETHUSDT", 1)
         self.ex.outage = True
         self.clock.advance(60_000)

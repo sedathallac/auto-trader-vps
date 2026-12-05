@@ -113,6 +113,13 @@ class FirstPositionTests(unittest.TestCase):
     # ---- ikinci giriş: ilk fill+koruma doğrulanana dek bloke --------------------------
 
     def test_second_entry_blocked_until_first_verified(self):
+        # GÖREV 2026-12-01 (atomik pozisyon kilidi): bu test İLK-POZİSYON
+        # doğrulama kapısını izole eder — operasyonel cap testte AÇIKÇA verilir (üretim değeri
+        # 2 — 2026-12-02 düzeltmesi); cap'in kendi testleri
+        # tests/test_operational_two_position_cap_20261202.py'de.
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         self._warmup(T0)
         now = T0 + 2 * BAR
         self._fresh_marks(now)
@@ -183,6 +190,12 @@ class FirstPositionTests(unittest.TestCase):
         (bar_ts, symbol) sırayla işlenir. BLOK29.1 (100/100): ilk flip
         bütçenin tamamını (100) kullanır; kalan flip'ler toplam-notional
         kapısından reddedilir. Kronoloji sonuç sırasıyla kanıtlanır."""
+        # GÖREV 2026-12-01: kronolojik işleme + toplam-notional kapısı
+        # izole edilir — operasyonel cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02 düzeltmesi)
+        # (cap testleri: test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         self._warmup(T0)
         now = T0 + 2 * BAR
         self._fresh_marks(now)

@@ -65,6 +65,13 @@ class LoopTests(unittest.TestCase):
 
     def test_mark_stale_boundary_29s_vs_31s(self):
         """30s eşiği (PROVIZYONEL): 29s → hesap yapılır; 31s → fail-closed."""
+        # GÖREV 2026-12-01: mark-staleness eşiği izole edilir — operasyonel
+        # cap testte açıkça 2 verilir (üretim değeri de 2 — 2026-12-02
+        # düzeltmesi) (cap testleri:
+        # tests/test_operational_two_position_cap_20261202.py).
+        self.lc = make_canary(self.tmp.name, self.ex,
+                              operational_max_positions=2)
+        prime(self.lc)
         rec = open_one(self.lc, "ETHUSDT", 1)
         self.ex.algos["C281P1"]["status"] = "CANCELED"
         # 29s: eşik içi → loss hesaplanır (-5.00 → SAFE_EXIT)

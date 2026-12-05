@@ -67,6 +67,7 @@ from h1_adapter import H1SignalEngine
 from canary_brain_adapter import (SIGNAL_SOURCE_H1, SIGNAL_SOURCE_BRAIN,
                                   BrainDecisionSource,
                                   decision_bar_open_ts_for)
+from canary_brain import TAKER_FEE_PCT
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -186,6 +187,28 @@ X_UNKNOWN = "EXIT_UNKNOWN"
 X_PARTIAL = "EXIT_PARTIAL"
 X_UNCONFIRMED = "EXIT_PENDING_UNCONFIRMED"   # kesinti — flat iddia EDİLMEZ
 X_CONFIRMED = "EXIT_CONFIRMED"
+
+# GÖREV 2026-12-01 (atomik pozisyon giriş kilidi) + DÜZELTME 2026-12-02:
+# OPERASYONEL giriş sınırı — RiskManager'ın MAX_OPEN_POSITIONS=2 RİSK
+# sabitinden AYRI ve BAĞIMSIZ bir operasyonel kaptır. Operatörün açık ve
+# bağlayıcı talimatı: MAKSİMUM 2 EŞZAMANLI AÇIK Futures pozisyonu (ilk
+# değer 1'di; 2026-12-02 düzeltmesiyle 2). İki kavram bilinçli olarak
+# ayrı tutulur: (1) rm.MAX_OPEN_POSITIONS=2 → risk katmanının hard limiti
+# (DEĞİŞMEDİ); (2) bu sabit → operasyonel faz sınırı (slot hesabı bekleyen
+# emirleri de sayar — rm'den DAHA SIKI görünebilir). Artırılması AYRI
+# operatör onayı ister — çalışma anında yapılandırma dosyası/env ile
+# yükseltilebilir DEĞİLDİR (yanlışlıkla açılamasın); yalnız kod incelemeli
+# değişiklikle (bu sabit) veya canary_runner'a bilinçli parametreyle
+# değiştirilir. BLOK işlevi için ret etiketi: OPERATIONAL_POSITION_CAP.
+OPERATIONAL_MAX_OPEN_POSITIONS = 2
+
+# operasyonel slot için "kapanışı TAMAMLANMIŞ" sayılan koruma durumları:
+# P_CANCELED (temizlik doğrulandı), P_TRIGGERED (stop tetiklendi — bağlı
+# normal emir doğrulaması _finalize_algo_terminal'de), P_FAILED (koruma
+# hiç yerleşmemiş — borsada temizlenecek şey YOK). Bunların DIŞINDAKİ her
+# değer (P_PENDING/P_VERIFIED/P_CLEANUP/...) CLOSED pozisyonda dahi slotu
+# DOLU tutar (fail-closed — görev §3A).
+_PROTECTION_DONE_STATES = (P_CANCELED, P_TRIGGERED, P_FAILED)
 
 LIVE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS live_orders (
@@ -497,7 +520,8 @@ class LiveCanary:
                  filters=None, liq_model: Optional[LiquidationModel] = None,
                  clock_ms=None, log_dir=None, entry_policy=None,
                  signal_source=SIGNAL_SOURCE_H1,
-                 brain_source: Optional[BrainDecisionSource] = None):
+                 brain_source: Optional[BrainDecisionSource] = None,
+                 operational_max_positions=None):
         self.db_path = str(db_path)
         self.dir = Path(log_dir or os.path.dirname(self.db_path))
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -521,7 +545,7 @@ class LiveCanary:
                                   timeout=30)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(LIVE_SCHEMA)
-        self.db.commit()
+        self.db.commit()   # init: _lock henüz yok (satır ~592) — tek thread
         self.engine = H1SignalEngine(self.symbols)
         # BLOK32: giriş politikası. Üretim varsayılanı QUALITY_BIDIRECTIONAL
         # (operatör kararı 2026-11-25); FLIP_ONLY kanonik araştırma
@@ -545,6 +569,23 @@ class LiveCanary:
             raise ValueError("BRAIN_PRIMARY modu brain_source ister "
                              "(BrainDecisionSource)")
         self.brain_source = brain_source
+        # GÖREV 2026-12-01 + DÜZELTME 2026-12-02: operasyonel giriş sınırı
+        # (operatör talimatı: maksimum 2 eşzamanlı açık pozisyon). None →
+        # modül sabiti OPERATIONAL_MAX_OPEN_POSITIONS (=2). Üretim
+        # (canary_runner) parametre GEÇMEZ → daima sabit değeri. Testler
+        # katmanları izole etmek için bilinçli olarak farklı değer verebilir;
+        # hangi testin neden verdiği her çağrı yerinde yorumlanmıştır.
+        # bool/float/0/negatif RED (fail-closed).
+        if operational_max_positions is None:
+            self.operational_max_positions = OPERATIONAL_MAX_OPEN_POSITIONS
+        else:
+            if (not isinstance(operational_max_positions, int)
+                    or isinstance(operational_max_positions, bool)
+                    or operational_max_positions < 1):
+                raise ValueError(
+                    "operational_max_positions pozitif tam sayı olmalı "
+                    f"(gelendi: {operational_max_positions!r}) — fail-closed")
+            self.operational_max_positions = operational_max_positions
         # kalite modeli: engine durumunu OKUR (closes/var), kendi hacim/
         # sigma penceresini canlı + warmup replay barlarıyla besler
         self.quality = cq.QualityModel(self.engine)
@@ -575,8 +616,8 @@ class LiveCanary:
     # ---- düşük seviye durum ------------------------------------------------
     def _get_state(self, key):
         with self._lock:
-            row = self._db_execute("SELECT value FROM live_state WHERE key=?",
-                                  (key,)).fetchone()
+            row = self._db_fetchone("SELECT value FROM live_state WHERE key=?",
+                                  (key,))
             return row[0] if row else None
 
     def _set_state(self, key, value):
@@ -584,7 +625,7 @@ class LiveCanary:
             self._db_execute("INSERT INTO live_state VALUES (?,?) ON CONFLICT"
                             "(key) DO UPDATE SET value=excluded.value",
                             (key, str(value)))
-            self.db.commit()
+            self._db_commit()
 
     def _now(self):
         return self._clock_ms()
@@ -638,20 +679,20 @@ class LiveCanary:
     def _transition_halt(self, new_state, detail=""):
         """Atomik (BEGIN IMMEDIATE) ve kalıcı HALT geçişi (§3 adım 1)."""
         with self._lock:
-            self.db.commit()
+            self._db_commit()
             self._db_execute("BEGIN IMMEDIATE")
             try:
-                cur = self._db_execute(
+                cur = self._db_fetchone(
                     "SELECT value FROM live_state WHERE key='halt_state'"
-                ).fetchone()
+                )
                 old = cur[0] if cur else HALT_ACTIVE
                 self._db_execute(
                     "INSERT INTO live_state VALUES ('halt_state',?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (new_state,))
-                self.db.commit()
+                self._db_commit()
             except Exception:
-                self.db.rollback()
+                self._db_rollback()
                 raise
         self.rm._event("HALT_TRANSITION", f"{old} -> {new_state} {detail}")
 
@@ -686,14 +727,45 @@ class LiveCanary:
     def _db_execute(self, sql, params=()):
         """Tüm live_orders/live_positions/live_state erişimi bu kilitten
         geçer (risk thread + strategy thread aynı sqlite bağlantısını
-        paylaşır — eşzamanlı kullanım InterfaceError üretir)."""
+        paylaşır — eşzamanlı kullanım InterfaceError üretir).
+
+        GÖREV 9 §11 (2026-12-02) — imleç-sıfırlama yarışı düzeltmesi:
+        execute+fetch AYRI kilitlemede bırakılırsa, başka thread'in
+        commit/rollback'i açık imleci SIFIRLAR → fetchone None/kısa satır
+        döndürür (kanıt: stres 800 iterasyonda TypeError 'NoneType' not
+        subscriptable, SELECT COUNT(*) için!; tam suitte KeyError
+        'protection_status'). Bu yüzden OKUMALAR _db_fetchone/_db_fetchall
+        ile TEK kilik atomda yapılır; commit/rollback de _db_commit/
+        _db_rollback üzerinden AYNI kilitile serileştirilir (RiskManager
+        zaten bu deseni kullanıyor — canary_risk.py:135)."""
         with self._lock:
             return self.db.execute(sql, params)
 
+    def _db_fetchone(self, sql, params=()):
+        """execute + fetchone TEK kilit altında (atomik) — eşzamanlı
+        commit/rollback imleci sıfırlarken fetch None düşemez."""
+        with self._lock:
+            return self.db.execute(sql, params).fetchone()
+
+    def _db_fetchall(self, sql, params=()):
+        """execute + fetchall TEK kilit altında (atomik)."""
+        with self._lock:
+            return self.db.execute(sql, params).fetchall()
+
+    def _db_commit(self):
+        """commit aynı _lock altında — açık imleçleri sıfırlayamaz."""
+        with self._lock:
+            self.db.commit()
+
+    def _db_rollback(self):
+        """rollback aynı _lock altında — açık imleçleri sıfırlayamaz."""
+        with self._lock:
+            self.db.rollback()
+
     def _order_row(self, client_id):
-        row = self._db_execute(
+        row = self._db_fetchone(
             "SELECT * FROM live_orders WHERE client_id=?", (client_id,)
-        ).fetchone()
+        )
         if row is None:
             return None
         keys = ["client_id", "kind", "symbol", "pos_id", "attempt",
@@ -715,12 +787,12 @@ class LiveCanary:
             "updated_ts=excluded.updated_ts",
             (client_id, kind, symbol, pos_id, attempt, exchange_id, status,
              json.dumps(params or {}), json.dumps(result or {}), now, now))
-        self.db.commit()
+        self._db_commit()
 
     def _live_pos_row(self, pos_id):
-        row = self._db_execute(
+        row = self._db_fetchone(
             "SELECT * FROM live_positions WHERE pos_id=?",
-            (pos_id,)).fetchone()
+            (pos_id,))
         if row is None:
             return None
         keys = ["pos_id", "symbol", "protection_client_id",
@@ -753,7 +825,7 @@ class LiveCanary:
                          f"updated_ts=? WHERE pos_id=?",
                          (*fields.values(), self._now(), pos_id))
         if commit:
-            self.db.commit()
+            self._db_commit()
 
     # ---- borsa okuma yardımcıları ----------------------------------------------
     def _position_risk_map(self):
@@ -832,11 +904,11 @@ class LiveCanary:
                      "exchange": amt})
         # 3) bizim INTENT/UNKNOWN emirler → çöz (GÖREV 2026-11-27 kusur 1:
         #    FILLED ama deftere işlenmemiş pos_id'siz emirler DAHİL — ENA)
-        for row in self._db_execute(
+        for row in self._db_fetchall(
                 "SELECT client_id, kind, symbol, status, pos_id FROM "
                 "live_orders WHERE status IN ('INTENT','SUBMITTED',"
                 "'UNKNOWN','PARTIALLY_FILLED') OR (status='FILLED' AND "
-                "(pos_id IS NULL OR pos_id=''))").fetchall():
+                "(pos_id IS NULL OR pos_id=''))"):
             cid, kind, sym, status, pos_id = row
             if kind == "ENTRY" and (
                     status in ("UNKNOWN", "SUBMITTED", "PARTIALLY_FILLED")
@@ -954,17 +1026,17 @@ class LiveCanary:
         if self._finalize_close(pos, exit_px, exit_comm, now_ms,
                                 source=source) is not None:
             return True
-        row = self._db_execute(
+        row = self._db_fetchone(
             "SELECT status FROM positions WHERE pos_id=?",
-            (pos["pos_id"],)).fetchone()
+            (pos["pos_id"],))
         return bool(row and row[0] == "CLOSED")
 
     def _entry_order_row(self, pos_id):
         """pos_id'ye bağlı ENTRY emir kaydı (strict matcher'ın ön koşulu).
         None = ENTRY kaydı yok (legacy pozisyon → koruma-kanıtı yolu)."""
-        return self._db_execute(
+        return self._db_fetchone(
             "SELECT client_id, result FROM live_orders WHERE kind='ENTRY' "
-            "AND pos_id=? ORDER BY rowid LIMIT 1", (pos_id,)).fetchone()
+            "AND pos_id=? ORDER BY rowid LIMIT 1", (pos_id,))
 
     def _select_close_trades(self, pos, trades, window_start,
                              link_order_id=None):
@@ -1447,6 +1519,81 @@ class LiveCanary:
                     self._episode_engaged(symbol, direction) else "ARMED"
         return (symbol, direction, px, bar_ts, None, sig_px)
 
+    def _operational_entry_slots(self):
+        """GÖREV 2026-12-01 — operasyonel giriş slotu hesabı (fail-closed).
+
+        Yalnızca AÇIK pozisyona bakmak YETERLİ DEĞİL (denetim bulgusu:
+        SHIB+AAVE aynı brain grubundan 3.6 sn arayla açıldı — MAX_OPEN_
+        POSITIONS=2 ikincisine izin vermişti). Bir slot şununlarla DOLU:
+
+        A. Pozisyonlar:
+           - status OPEN / SAFE_EXIT (çıkış süren dahil);
+           - bilinmeyen status (fail-closed);
+           - CLOSED ama kapanışı TAM kanıtlanmamış: muhasebe işareti
+             X_CONFIRMED değil VEYA koruma temizliği tamamlanmamış
+             (P_CLEANUP pending / temizlik-sonrası durum yok / satır
+             yok) → slot DOLU ("borsa flat doğrulanmamış" +
+             "protection cleanup tamamlanmamış" kuralları).
+        B. Bekleyen giriş rezervasyonları (live_orders kind=ENTRY):
+           INTENT / SUBMITTED / UNKNOWN / NEW / PARTIALLY_FILLED.
+        C. Dolmuş ama deftere tam bağlanmamış giriş: FILLED + pos_id
+           henüz NULL.
+
+        ÇİFT SAYIM YOK: aynı mantıksal pozisyon (pos_id bağı) hem pozisyon
+        hem ENTRY emri olarak bir KEZ sayılır. Terminal durumu
+        DOĞRULANMIŞ CANCELED/REJECTED/EXPIRED emir slot tutmaz; UNKNOWN
+        ve her türlü belirsizlik sloti SERBEST BIRAKMAZ.
+
+        Dönüş: (dolu_slot_sayısı, detay_listesi). Salt-DB okuma —
+        bellek-durumu YOK (restart sonrası açık rezervasyon yeniden
+        bulunur; görev §4.16)."""
+        detail = []
+        occupying = set()
+        for pos_id, status in self._db_fetchall(
+                "SELECT pos_id, status FROM positions"):
+            if status in ("OPEN", "SAFE_EXIT"):
+                occupying.add(pos_id)
+                detail.append(f"pos{pos_id}:{status}")
+                continue
+            if status == "CLOSED":
+                lp = self._live_pos_row(pos_id)
+                if lp is not None and lp["exit_status"] == X_CONFIRMED:
+                    pcid = lp.get("protection_client_id")
+                    pstat = lp.get("protection_status")
+                    if pcid is None or pstat in _PROTECTION_DONE_STATES:
+                        continue          # tam kanıtlı kapanış — slot serbest
+                occupying.add(pos_id)
+                detail.append(
+                    f"pos{pos_id}:CLOSED-kapanis-tam-kanitli-degil"
+                    f"({lp['exit_status'] if lp else 'satir-yok'}/"
+                    f"{lp['protection_status'] if lp else '-'})")
+                continue
+            # bilinmeyen pozisyon durumu → fail-closed: slot dolu
+            occupying.add(pos_id)
+            detail.append(f"pos{pos_id}:bilinmeyen-durum({status!r})")
+        # B/C: bekleyen / ilişkilendirilmemiş giriş emirleri
+        pending_sts = (O_INTENT, O_SUBMITTED, O_UNKNOWN, "NEW", O_PARTIAL)
+        rows = self._db_fetchall(
+            "SELECT client_id, pos_id, status FROM live_orders "
+            "WHERE kind='ENTRY' AND (status IN ("
+            + ",".join("?" * len(pending_sts)) + ")"
+            + " OR (status=? AND pos_id IS NULL))",
+            pending_sts + (O_FILLED,))
+        n_orders = 0
+        for cid, pos_id, status in rows:
+            if pos_id is not None and pos_id in occupying:
+                continue          # aynı mantıksal pozisyon — çift sayım YOK
+            n_orders += 1
+            detail.append(f"entry:{cid}:{status}")
+        return len(occupying) + n_orders, detail
+
+    def _operational_cap_reason(self, occ, detail):
+        """Operasyonel cap ret etiketi (görev §5: açık gerekçe)."""
+        return ("OPERATIONAL_POSITION_CAP "
+                f"(operasyonel pozisyon sınırı "
+                f"{self.operational_max_positions}, dolu slot {occ} — "
+                + "; ".join(detail)[:180] + ")")
+
     def _entry_blockers(self, symbol, direction, bar_ts, now_ms):
         """Giriş öncesi tüm kapılar — ret nedenleri listesi (boş = geçer)."""
         reasons = []
@@ -1507,16 +1654,27 @@ class LiveCanary:
             reasons.append(reason)
         # ilk pozisyon kuralı (§7): ilk fill+koruma doğrulanmadan ikinci yok
         opens = self.rm.open_positions()
-        pending_entries = self._db_execute(
+        pending_entries = self._db_fetchone(
             "SELECT COUNT(*) FROM live_orders WHERE kind='ENTRY' AND status "
             "IN ('INTENT','SUBMITTED','UNKNOWN','PARTIALLY_FILLED')"
-        ).fetchone()[0]
+        )[0]
         first_verified = str(self._get_state("first_position_verified")
                              or "0") == "1"
         if (opens or pending_entries) and not first_verified:
             reasons.append("ilk pozisyonun fill+koruma doğrulaması bekleniyor")
         if pending_entries:
             reasons.append("bekleyen giriş emri var (tek giriş zinciri)")
+        # GÖREV 2026-12-01 (+2026-12-02 düzeltme: sınır 2): OPERASYONEL
+        # pozisyon kilidi — ERKEN kontrol
+        # (net ret nedeni; NİHAİ zorlayıcı kontrol _final_entry_gate'te
+        # entry-gate flock'u ALTINDA yeniden yapılır — kontrol ile emir
+        # arasındaki yarış penceresi kapalı). Kayıt ölçüsü: mevcut
+        # ENTRY_BLOCKED akışı girişim-başlıdır (brain yolu _brain_retry_due
+        # tazelik penceresiyle, H1 yolu sinyal dedup'ıyla kısıtlı) —
+        # tick-başına kontrolden DB büyümez.
+        occ, slot_detail = self._operational_entry_slots()
+        if occ >= self.operational_max_positions:
+            reasons.append(self._operational_cap_reason(occ, slot_detail))
         # §5: doğrulanmış borsa-koruması olmayan açık pozisyon varken
         # yeni pozisyon AÇILMAZ
         for p in opens:
@@ -1715,9 +1873,9 @@ class LiveCanary:
                         self._log("live_orders.jsonl", rec)
                         return out
                     # intent KAYIT ÖNCESİ (idempotency anchor — §2.3)
-                    seq = self._db_execute(
+                    seq = self._db_fetchone(
                         "SELECT COUNT(*)+1 FROM live_orders "
-                        "WHERE kind='ENTRY'").fetchone()[0]
+                        "WHERE kind='ENTRY'")[0]
                     cid = f"{CLIENT_PREFIX}E{seq}"
                     self._upsert_order(cid, "ENTRY", symbol, O_INTENT,
                                        params={"side": "BUY" if direction > 0
@@ -1792,7 +1950,17 @@ class LiveCanary:
         kontrolünden sonra değişmiş olabilir. HALT da yeniden doğrulanır.
         BLOK32 görev-2: yön canlı giriş izni de burada YENİDEN okunur
         (sinyal değerlendirmesi ile emir arasındaki yarış penceresi kapalı).
-        Boş liste = geçer."""
+
+        GÖREV 2026-12-01 (+2026-12-02 düzeltme: sınır 2): OPERASYONEL pozisyon
+        kilidinin NİHAİ zorlayıcı kontrolü BURADADIR — entry-gate flock'u +
+        _entry_lock altında, INTENT yazımından hemen önce. Böylece (a)
+        eşzamanlı ikinci thread aynı süreçte, (b) ikinci SÜREÇ (flock
+        cross-process) slotu aynı anda boş GÖREMEZ: kontrol → INTENT yazımı →
+        commit → POST sırasının tamamı aynı kritik bölümde; INTENT satırı
+        commit edilir edilmez diğer her girişin slot sorgusu onu görür
+        (SQLite WAL, bağlantı başına yeni okuma transaction'ı). Rezervasyon
+        = commit edilmiş ENTRY INTENT satırı (tek doğruluk kaynağı; ayrı
+        rezervasyon tablosu/satırı YOK — kopamaz). Boş liste = geçer."""
         reasons = []
         if self.entry_paused:
             reasons.append("ENTRY_PAUSED (operatör giriş duraklatması)")
@@ -1804,6 +1972,9 @@ class LiveCanary:
                 f"{_direction_disabled_label(direction)} "
                 f"(yön kilidi: {direction} canlı girişe KAPALI — "
                 "dir_enabled_* anahtarı '1' değil, fail-closed)")
+        occ, slot_detail = self._operational_entry_slots()
+        if occ >= self.operational_max_positions:
+            reasons.append(self._operational_cap_reason(occ, slot_detail))
         return reasons
 
     # ---- fill doğrulama (GÖREV 2026-11-27 kusur 1 — ENA vakası) -----------
@@ -1876,6 +2047,186 @@ class LiveCanary:
             return None
         return resp
 
+    # ---- GÖREV 8 (P0) 2026-12-02: giriş komisyonu muhasebesi ----------------
+
+    def _entry_comm_from_response(self, resp, notional, cid, symbol):
+        """Giriş komisyonu + KAYNAK etiketi. Kök neden (önceki rapor §7):
+        canary_exchange.new_order newOrderRespType=RESULT ile gönderir →
+        Binance POST yanıtı fills[] TAŞIMAZ → eski kod sum([]) = 0.0
+        yazıyordu ve pozisyon zararı gerçek komisyon kadar ALKALANIYORDU.
+
+        Yeni sözleşme (0 YASAK):
+          - fills[] mevcut + tamamı USDT + orderId biliniyor → GERÇEK
+            toplam, CONFIRMED; her fill entry_fills defterine
+            (order_id, trade_id) kimliğiyle idempotent yazılır;
+          - fills[] yok VEYA USDT dışı komisyon varlığı → muhafazakâr
+            taker tahmini (TAKER_FEE_PCT × notional — kalibrasyonla aynı
+            varsayım), UNKNOWN. USDT dışı varlık OTOMATİK çevrilMEZ (kur
+            verisi yok — tahmin kalır, etiket kaynağı gösterir).
+          Doğrulama: _confirm_entry_commission (risk döngüsü, salt-okunur
+          userTrades orderId eşleşmesi).
+        Dönüş: (comm, status)."""
+        fills = [f for f in (resp.get("fills") or []) if isinstance(f, dict)]
+        order_id = resp.get("orderId")
+        if fills and order_id is not None:
+            non_usdt = [f for f in fills
+                        if (f.get("commissionAsset") or "USDT") != "USDT"]
+            if not non_usdt:
+                total = 0.0
+                for i, f in enumerate(fills):
+                    try:
+                        c = float(f.get("commission") or 0)
+                        q = float(f.get("qty") or 0)
+                        p = float(f.get("price") or 0)
+                    except (TypeError, ValueError):
+                        c = q = p = 0.0
+                    total += c
+                    self.rm.note_entry_fill(
+                        order_id, f.get("tradeId") or f.get("id") or i,
+                        symbol=symbol, price=p, qty=q, commission=c,
+                        commission_asset=(f.get("commissionAsset")
+                                          or "USDT"),
+                        ts=f.get("time"))
+                return total, "CONFIRMED"
+            self.rm._event(
+                "ENTRY_COMM_NON_USDT",
+                f"{cid} {symbol}: fill komisyonu USDT dışı varlıkla "
+                f"({', '.join(sorted({str(f.get('commissionAsset')) for f
+                                       in non_usdt}))}) geldi — otomatik "
+                "kur çevrimi YOK; taker tahmini + UNKNOWN yazıldı")
+        # fills yok / orderId bilinmiyor / USDT dışı → tahmin (ASLA 0)
+        est = notional * TAKER_FEE_PCT / 100.0
+        self.rm._event(
+            "ENTRY_COMM_ESTIMATED",
+            f"{cid} {symbol}: POST yanıtı fills[] taşımıyor "
+            "(newOrderRespType=RESULT) → komisyon muhafazakâr taker "
+            f"tahminiyle yazıldı ({est:.6f} = {TAKER_FEE_PCT}%×"
+            f"{notional:.4f}); entry_comm_status=UNKNOWN — 0 YAZILMADI, "
+            "userTrades doğrulaması risk döngüsünde")
+        return est, "UNKNOWN"
+
+    def _confirm_entry_commission(self, pos, now):
+        """UNKNOWN giriş komisyonunu userTrades'ten DOĞRULA (GÖREV 8 P0).
+
+        Kanıt zinciri (uydurma değer YOK; yalnız salt-okunur userTrades GET):
+          1. defterdeki pos_id'li ENTRY emrinin saklanmış yanıtı → orderId
+             + provenance (clientOrderId/symbol/side ↔ defter);
+          2. userTrades penceresi GERÇEK fill zamanından (fills[].time >
+             updateTime > entry_ts) başlar;
+          3. yalnız orderId'si giriş emrine EŞİT + sembolü uyuşan + yönü
+             tutan fill'ler adaydır (orderId tek-emir kanıtı — ilgisiz
+             aynı-sembol işlem karışamaz);
+          4. miktar çapraz doğrulaması: aday fill miktar toplamı ==
+             saklanan executedQty (eksik geçmiş → kanıt YOK, UNKNOWN kalır);
+          5. tamamı USDT → fill'ler entry_fills'e idempotent yazılır +
+             positions.entry_comm KESİN toplamla CONFIRMED yazılır;
+             USDT dışı varlık → ESTIMATED (tahmin kalıcı, çevrim YOK);
+             aday YOK → UNKNOWN (sonraki döngü yeniden dener).
+        CONFIRMED asla ezilmez (set_entry_comm koruması)."""
+        if (pos.get("entry_comm_status") or "UNKNOWN") == "CONFIRMED":
+            return
+        row = self._entry_order_row(pos["pos_id"])
+        if row is None:
+            return
+        cid, result_json = row
+        try:
+            r = json.loads(result_json or "{}")
+        except (TypeError, ValueError):
+            return
+        if not isinstance(r, dict):
+            return
+        # provenance: saklanan yanıt bu defter satırının emri mi
+        if r.get("clientOrderId") != cid or r.get("symbol") != pos["symbol"]:
+            return
+        side = r.get("side")
+        if side not in ("BUY", "SELL"):
+            return
+        if (1 if side == "BUY" else -1) != pos["direction"]:
+            return
+        order_id = r.get("orderId")
+        if order_id is None:
+            return
+        entry_qty = float(r.get("executedQty") or 0)
+        if entry_qty <= 0:
+            return
+        window_start = self._entry_fill_ts(r, pos["entry_ts"])
+        if window_start <= 0:
+            return
+        try:
+            trades = self.exchange.user_trades(pos["symbol"],
+                                               start_ms=window_start)
+        except (ExchangeUnavailable, BinanceApiError):
+            return                      # sonraki döngü yeniden dener
+        matched = []
+        for t in trades:
+            if not isinstance(t, dict):
+                continue
+            if t.get("symbol") != pos["symbol"]:
+                continue
+            if str(t.get("orderId")) != str(order_id):
+                continue
+            buyer = t.get("buyer")
+            if not isinstance(buyer, bool) or \
+                    buyer != (pos["direction"] > 0):
+                continue                # yön tutmaz → bu emrin fill'i değil
+            ps = t.get("positionSide")
+            if ps in ("LONG", "SHORT") and \
+                    ps != ("LONG" if pos["direction"] > 0 else "SHORT"):
+                continue                # hedge karşı taraf — kanıt değil
+            matched.append(t)
+        if not matched:
+            return                      # geçmiş henüz yok → UNKNOWN kalır
+        qty_sum = 0.0
+        non_usdt = False
+        for t in matched:
+            try:
+                qty_sum += float(t.get("qty") or 0)
+            except (TypeError, ValueError):
+                return                  # bozuk kayıt → kanıt YOK
+            if (t.get("commissionAsset") or "USDT") != "USDT":
+                non_usdt = True
+        tol = max(1e-9, 1e-6 * entry_qty)
+        if abs(qty_sum - entry_qty) > tol:
+            # eksik/kısmi geçmiş: toplam miktar tutmuyor → kanıt YOK
+            self.rm._event(
+                "ENTRY_COMM_INCOMPLETE_HISTORY",
+                f"{cid} {pos['symbol']}: userTrades fill miktarı "
+                f"({qty_sum}) saklanan executedQty ({entry_qty}) "
+                "tutmuyor — doğrulama YAPILMADI, UNKNOWN kaldı")
+            return
+        if non_usdt:
+            # gerçek komisyon USDT dışı varlık — otomatik çevrim YOK:
+            # tahmin kalıcı olur ve ETİKETLENİR (ESTIMATED)
+            self.rm.set_entry_comm(pos["pos_id"], pos["entry_comm"],
+                                   "ESTIMATED")
+            self.rm._event(
+                "ENTRY_COMM_NON_USDT",
+                f"{cid} {pos['symbol']}: giriş komisyonu USDT dışı "
+                "varlıkla kesinleşti — kur çevrimi yapılmadı, taker "
+                "tahmini ESTIMATED olarak kalıcı kılındı")
+            return
+        for i, t in enumerate(matched):
+            try:
+                c = float(t.get("commission") or 0)
+                q = float(t.get("qty") or 0)
+                p = float(t.get("price") or 0)
+            except (TypeError, ValueError):
+                return                  # bozuk kayıt → kanıt YOK
+            self.rm.note_entry_fill(
+                order_id, t.get("tradeId") or t.get("id") or i,
+                symbol=pos["symbol"], price=p, qty=q, commission=c,
+                commission_asset=t.get("commissionAsset") or "USDT",
+                ts=t.get("time"))
+        totals = self.rm.entry_fill_totals(order_id)
+        self.rm.set_entry_comm(pos["pos_id"], totals["commission"],
+                               "CONFIRMED")
+        self.rm._event(
+            "ENTRY_COMM_CONFIRMED",
+            f"{cid} {pos['symbol']}: giriş komisyonu userTrades'ten "
+            f"doğrulandı — {totals['fills']} fill, kesin toplam "
+            f"{totals['commission']:.6f} USDT (tahminden "
+            f"{totals['commission'] - pos['entry_comm']:+.6f})")
+
     def _on_entry_filled(self, cid, resp, symbol, direction, now_ms):
         """Gerçek fill → defter + koruma zinciri (§5 adım 2-9).
 
@@ -1906,14 +2257,17 @@ class LiveCanary:
             resp = confirmed
             qty = float(resp["executedQty"] or 0)
             avg = float(resp["avgPrice"] or 0)
-            # sorgu yolu genelde fills[] taşımaz → komisyon 0 kabul edilir;
-            # kayıp bütçesi (5 USDT) sınırı bu belirsizliği emer, iz bırakır:
+            # GÖREV 8 (P0) 2026-12-02: sorgu yolu fills[] taşımaz → komisyon
+            # 0 SAYILMAZ (eski davranış zararı alkalıyordu); muhafazakâr
+            # taker tahmini yazılır ve UNKNOWN etiketiyle sonraki risk
+            # döngüsünde userTrades'ten doğrulanır (_confirm_entry_commission)
             if not resp.get("fills"):
                 self.rm._event(
                     "FILL_CONFIRMED_FROM_QUERY",
                     f"{cid} {symbol}: fill borsa sorgusundan doğrulandı "
-                    f"(qty={qty} avg={avg}); komisyon bilinmiyor → 0 "
-                    "sayıldı (muhafazakâr)")
+                    f"(qty={qty} avg={avg}); komisyon henüz bilinmiyor → "
+                    "muhafazakâr taker tahminiyle yazıldı "
+                    "(entry_comm_status=UNKNOWN, 0 DEĞİL)")
         # AŞAMA 3 (P1) 2026-11-28: giriş fill'i kesinleşti → beyin kararı
         # yaşam döngüsü FILLED (terminal). decision_id emrin params
         # kaydından okunur (yalnız beyin girişlerinde taşınır); DUPLICATE_
@@ -1926,8 +2280,10 @@ class LiveCanary:
             _did = None
         if _did:
             self._brain_sig_write(_did, BD_FILLED)
-        comm = sum(float(f.get("commission", 0) or 0)
-                   for f in resp.get("fills", []))
+        # GÖREV 8 (P0) 2026-12-02 — giriş komisyonu KAYNAK etiketiyle:
+        # fills[] yoksa (üretim: newOrderRespType=RESULT) 0 DEĞİL tahmin
+        comm, comm_status = self._entry_comm_from_response(
+            resp, qty * avg, cid, symbol)
         notional = qty * avg
         # GÖREV 2026-11-27 devam (ENA pos 1): defter entry_ts İŞLEM ANI
         # değil GERÇEK fill zamanıdır (fills[].time > updateTime > now) —
@@ -1940,12 +2296,13 @@ class LiveCanary:
         # çıkış üretir ve "sınır içinde" gibi RAPORLANMAZ.
         if notional > MAX_POSITION_NOTIONAL + 1e-9:
             pos_id = self.rm.open_position(symbol, direction, notional, avg,
-                                           entry_ts, comm)
+                                           entry_ts, comm,
+                                           entry_comm_status=comm_status)
             self._db_execute("INSERT OR REPLACE INTO live_positions "
                             "(pos_id, symbol, protection_status, exit_status,"
                             " updated_ts) VALUES (?,?,?,?,?)",
                             (pos_id, symbol, P_FAILED, X_NONE, now_ms))
-            self.db.commit()
+            self._db_commit()
             # result=resp: fill yanıtı (executedQty/avgPrice/komisyon) sonraki
             # pos_id güncellemesiyle EZİLMEZ — denetim izi kalıcı (BLOK31 §6).
             # AŞAMA 1 (P0): durum kaynağın GERÇEK durumudur (FILLED yazmak
@@ -1962,7 +2319,8 @@ class LiveCanary:
             return {"pos_id": pos_id, "result":
                     "OVER_LIMIT_EXIT: fill notional limiti aştı"}
         pos_id = self.rm.open_position(symbol, direction, notional, avg,
-                                       entry_ts, comm)
+                                       entry_ts, comm,
+                                       entry_comm_status=comm_status)
         # AŞAMA 1 (P0): gerçek durum yazılır (kısmi fill deftere işlense bile
         # emir borsada PARTIALLY_FILLED kalabilir — taramadan düşmez)
         self._upsert_order(cid, "ENTRY", symbol,
@@ -1974,7 +2332,7 @@ class LiveCanary:
                             "(pos_id, symbol, protection_status, exit_status,"
                             " updated_ts) VALUES (?,?,?,?,?)",
                             (pos_id, symbol, P_FAILED, X_NONE, now_ms))
-            self.db.commit()
+            self._db_commit()
             self.rm._event("OVER_LIMIT_TOTAL_NOTIONAL",
                            f"toplam fill notional {total_n:.4f} > "
                            f"{MAX_TOTAL_NOTIONAL} (HARD cap) — reduce-only "
@@ -1986,9 +2344,9 @@ class LiveCanary:
                         "(pos_id, symbol, protection_status, exit_status, "
                         "updated_ts) VALUES (?,?,?,?,?)",
                         (pos_id, symbol, P_PENDING, X_NONE, now_ms))
-        self.db.commit()
+        self._db_commit()
         self.rm._event("ENTRY_FILLED", f"{symbol} pos={pos_id} qty={qty} "
-                       f"avg={avg} comm={comm}")
+                       f"avg={avg} comm={comm} ({comm_status})")
         prot = self._place_protection(pos_id, now_ms)
         return {"pos_id": pos_id, "result": "FILLED", "protection": prot}
 
@@ -2010,9 +2368,9 @@ class LiveCanary:
             return {"status": P_FAILED}
         qty = abs(amt)                        # gerçek miktar (§5 adım 2-3)
         budget = MAX_POSITION_NET_LOSS
-        funding = self._db_execute(  # rm tablosundan (aynı DB dosyası)
+        funding = self._db_fetchone(  # rm tablosundan (aynı DB dosyası)
             "SELECT COALESCE(SUM(amount),0) FROM funding WHERE pos_id=?",
-            (pos_id,)).fetchone()[0]
+            (pos_id,))[0]
         fee_rate = (pos["entry_comm"] / (qty * entry)) if entry else 0
         est_exit_comm = fee_rate * qty * entry
         usable = budget - pos["entry_comm"] - est_exit_comm + funding
@@ -2158,7 +2516,7 @@ class LiveCanary:
                             "(pos_id, symbol, protection_status, exit_status,"
                             " updated_ts) VALUES (?,?,?,?,?)",
                             (pos_id, pos["symbol"], P_PENDING, X_NONE, now))
-            self.db.commit()
+            self._db_commit()
             lp = self._live_pos_row(pos_id)
         if lp["exit_status"] in (X_PENDING, X_UNKNOWN, X_PARTIAL, X_UNCONFIRMED,
                                  X_CONFIRMED):
@@ -2203,9 +2561,9 @@ class LiveCanary:
             qty_str = f"{qty:.{prec}f}"
         else:
             qty_str = f"{qty:.8f}"
-        attempt = (self._db_execute(
+        attempt = (self._db_fetchone(
             "SELECT COALESCE(MAX(attempt),0)+1 FROM live_orders WHERE "
-            "kind='EXIT' AND pos_id=?", (pos_id,)).fetchone()[0])
+            "kind='EXIT' AND pos_id=?", (pos_id,))[0])
         cid = f"{CLIENT_PREFIX}X{pos_id}n{attempt}"
         self._upsert_order(cid, "EXIT", symbol, O_INTENT, pos_id=pos_id,
                            attempt=attempt,
@@ -2369,7 +2727,7 @@ class LiveCanary:
                     # test_concurrent_finalize_single_winner — kazanan
                     # rm._event'te kilit hatası alıyordu). rollback işlem
                     # yapmaz (0 satır), yalnız transaction'ı kapatır.
-                    self.db.rollback()
+                    self._db_rollback()
                     return None      # zaten CLOSED — hiçbir yan etki YOK
                 # cleanup_cid + P_CLEANUP işareti aynı korumalı
                 # transaction'dan okunur/yazılır (işaret muhasebeden
@@ -2381,9 +2739,9 @@ class LiveCanary:
                     # koruma emri temizlenene kadar iş PENDING
                     fields["protection_status"] = P_CLEANUP
                 self._update_live_pos(pos["pos_id"], commit=False, **fields)
-                self.db.commit()
+                self._db_commit()
             except Exception:
-                self.db.rollback()   # muhasebe + işaretler hep birlikte geri
+                self._db_rollback()   # muhasebe + işaretler hep birlikte geri
                 raise
         # ---- commit SONRASI (farklı bağlantı / dış API) -------------------
         self.rm.enforce(now_ms)  # risk azaltan kapanış (kural 9) — tek kez
@@ -2503,9 +2861,9 @@ class LiveCanary:
             return False
         # pozisyon yönü — side/positionSide doğrulaması için (satır yoksa
         # fail-closed: pending)
-        prow = self._db_execute(
+        prow = self._db_fetchone(
             "SELECT direction FROM positions WHERE pos_id=?",
-            (pos_id,)).fetchone()
+            (pos_id,))
         if not prow:
             return False
         o = self._verify_linked_order(symbol, actual_oid_n,
@@ -2543,9 +2901,9 @@ class LiveCanary:
         sonuç bilinmiyor) — P_CLEANUP KORUNUR, sonraki döngü ya da
         restart sonrası recovery yeniden dener."""
         # kural 10: pozisyon CLOSED değilse temizlik YOK
-        row = self._db_execute(
+        row = self._db_fetchone(
             "SELECT status FROM positions WHERE pos_id=?",
-            (pos_id,)).fetchone()
+            (pos_id,))
         if not row or row[0] != "CLOSED":
             return False
         # kural 4: yalnız bu pos_id/symbol/cid — defter kimliği yeniden oku
@@ -2647,12 +3005,12 @@ class LiveCanary:
         YENİDEN yazılır (varlık kontrolüyle — çift kayıt YOK)."""
         now = now_ms if now_ms is not None else self._now()
         with self._cleanup_lock:
-            rows = self._db_execute(
+            rows = self._db_fetchall(
                 "SELECT lp.pos_id, lp.symbol, lp.protection_client_id "
                 "FROM live_positions lp JOIN positions p "
                 "ON p.pos_id = lp.pos_id "
                 "WHERE lp.protection_status=? AND p.status='CLOSED'",
-                (P_CLEANUP,)).fetchall()
+                (P_CLEANUP,))
             done = []
             for pos_id, symbol, cid in rows:
                 # önce denetim izi: POSITION_CLOSED kaybolduysa yeniden yaz
@@ -2669,14 +3027,14 @@ class LiveCanary:
         """PENDING temizliği olan CLOSED pozisyonun POSITION_CLOSED denetim
         kaydı yoksa (commit→event arası kesinti) muhasebe satırından
         YENİDEN yaz. Varlık kontrolü idempotent — çift kayıt YOK."""
-        n = self._db_execute(
+        n = self._db_fetchone(
             "SELECT COUNT(*) FROM risk_events WHERE kind='POSITION_CLOSED' "
-            "AND detail LIKE ?", (f"%pos {pos_id} {symbol}%",)).fetchone()
+            "AND detail LIKE ?", (f"%pos {pos_id} {symbol}%",))
         if n and n[0] > 0:
             return
-        row = self._db_execute(
+        row = self._db_fetchone(
             "SELECT realized, exit_px FROM positions WHERE pos_id=? AND "
-            "status='CLOSED'", (pos_id,)).fetchone()
+            "status='CLOSED'", (pos_id,))
         if not row:
             return
         self.rm._event(
@@ -2888,15 +3246,24 @@ class LiveCanary:
         if delta <= 1e-12:
             return                      # yeni fill yok (idempotent)
         # komisyon tahmini (muhafazakâr): mevcut giriş oranını delta'ya uygula
+        # GÖREV 8 (P0) 2026-12-02: eski kayıtlarda entry_comm=0 (RESULT
+        # respType kusuru) ORANI DA 0 yapıyordu → ek fill komisyonsuz
+        # büyüyordu. Oran 0/bilinmiyorsa taker tahmin oranı kullanılır.
         fee_rate = (pos["entry_comm"] / (cur_units * pos["entry_px"])) \
-            if pos["entry_px"] and cur_units else 0
+            if pos["entry_px"] and cur_units and pos["entry_comm"] > 0 \
+            else TAKER_FEE_PCT / 100.0
         add_comm = fee_rate * delta * avg
+        # ek fill'lerin komisyonu TAHMİN → kaynağı UNKNOWN'a düşür
+        # (karışım: eski kesin + yeni tahmin; set_entry_comm force'lu —
+        # sonraki _confirm_entry_commission turu TÜM fill'leri yeniden
+        # toplar ve kesin değeri yazar)
         with self._lock:
             cur = self._db_execute(
-                "UPDATE positions SET units=?, entry_px=?, entry_comm=? "
+                "UPDATE positions SET units=?, entry_px=?, entry_comm=?, "
+                "entry_comm_status='UNKNOWN' "
                 "WHERE pos_id=? AND status IN ('OPEN','SAFE_EXIT')",
                 (exec_qty, avg, pos["entry_comm"] + add_comm, pos_id))
-            self.db.commit()
+            self._db_commit()
             if cur.rowcount != 1:
                 return                  # eşzamanlı kapanış kazandı → dokunma
         self.rm._event(
@@ -2938,7 +3305,7 @@ class LiveCanary:
                 "updated_ts) VALUES (?,?,?,?,?,?)",
                 (pos_id, pos["symbol"], want, P_PENDING, X_NONE,
                  self._now()))
-            self.db.commit()
+            self._db_commit()
             self.rm._event(
                 "LIVE_POS_ROW_REPAIRED",
                 f"pos={pos_id}: live_positions satırı eksikti (crash "
@@ -2953,7 +3320,7 @@ class LiveCanary:
                 "protection_status, exit_status, updated_ts) "
                 "VALUES (?,?,?,?,?)",
                 (pos_id, pos["symbol"], P_FAILED, X_NONE, self._now()))
-            self.db.commit()
+            self._db_commit()
             self.rm._event(
                 "LIVE_POS_ROW_MISSING_UNPROTECTED",
                 f"pos={pos_id}: live_positions satırı YOK ve koruma emri "
@@ -3067,11 +3434,11 @@ class LiveCanary:
         if state == HALT_INTENT:
             # yalnız CANARY'YE AİT bekleyen giriş emirlerini iptal et (§3 adım
             # 4-5); sahiplik kanıtı: C281 öneki
-            for row in self._db_execute(
+            for row in self._db_fetchall(
                     "SELECT client_id, symbol, status, pos_id FROM "
                     "live_orders WHERE kind='ENTRY' AND status IN "
                     "('INTENT','SUBMITTED','UNKNOWN','PARTIALLY_FILLED')"
-                    ).fetchall():
+                    ):
                 cid, sym, st, pos_id = row
                 if st in (O_UNKNOWN, O_SUBMITTED):
                     try:
@@ -3144,11 +3511,11 @@ class LiveCanary:
                     if any(p["symbol"] == sym
                            for p in self.rm.open_positions()):
                         continue
-                    unledgered = self._db_execute(
+                    unledgered = self._db_fetchone(
                         "SELECT client_id FROM live_orders WHERE kind="
                         "'ENTRY' AND symbol=? AND status IN ('FILLED',"
                         "'PARTIALLY_FILLED') AND pos_id IS NULL",
-                        (sym,)).fetchone()
+                        (sym,))
                     if unledgered:
                         self._transition_halt(HALT_EXITING_ALL,
                                               f"recon: {sym} late-fill "
@@ -3163,9 +3530,9 @@ class LiveCanary:
                 # flat pozisyonların koruma artıkları → güvenli temizle
                 for o in ours_open:
                     cid = o["clientAlgoId"]
-                    prow = self._db_execute(
+                    prow = self._db_fetchone(
                         "SELECT pos_id FROM live_orders WHERE client_id=?",
-                        (cid,)).fetchone()
+                        (cid,))
                     if prow:
                         pos_id = prow[0]
                         if not self.rm.open_positions() or not any(
@@ -3178,9 +3545,9 @@ class LiveCanary:
                             except (BinanceApiError, UnknownResult,
                                     ExchangeUnavailable):
                                 pass
-                unknown_orders = self._db_execute(
+                unknown_orders = self._db_fetchone(
                     "SELECT COUNT(*) FROM live_orders WHERE status IN "
-                    "('UNKNOWN','INTENT','SUBMITTED')").fetchone()[0]
+                    "('UNKNOWN','INTENT','SUBMITTED')")[0]
                 if unknown_orders:
                     return                  # UNKNOWN var → HALT devam eder
                 self._transition_halt(HALT_FLAT_VERIFIED,
@@ -3253,6 +3620,20 @@ class LiveCanary:
         # 3) funding mutabakatı (gerçek income kayıtları — ~60s'de bir)
         if now - int(self._get_state("last_funding_sync") or 0) > 60_000:
             self._sync_funding(now)
+        # 3.1) GÖREV 8 (P0) 2026-12-02: UNKNOWN giriş komisyonlarını
+        # salt-okunur userTrades'ten doğrula (~60s'de bir; orderId kanıtı).
+        # enforce'tan ÖNCE çalışır → kesinleşen komisyon AYNI tick'in risk
+        # kararına girer (zarar alkalanmaz). CONFIRMED asla ezilmez.
+        if now - int(self._get_state("last_entry_comm_probe") or 0) \
+                > 60_000:
+            self._set_state("last_entry_comm_probe", now)
+            for pos in self.rm.open_positions():
+                try:
+                    self._confirm_entry_commission(pos, now)
+                except Exception as e:
+                    self.rm._event("ENTRY_COMM_PROBE_ERROR",
+                                   f"{pos['symbol']}: {type(e).__name__}: "
+                                   f"{e}")
         # 3.6) yabancı açık emir gözetimi (görev 2026-11-27 §3.6):
         # CLIENT_PREFIX taşımayan açık emir (regular/algo) → giriş kilidi.
         # ~60 saniyede bir yeniden okunur; okunamayan bileşen varsa latch
@@ -3264,11 +3645,11 @@ class LiveCanary:
         # çözülmeden yeni giriş zinciri ilerleyemez). GÖREV 2026-11-27 kusur
         # 1: FILLED ama deftere işlenmemiş (pos_id'siz) emirler DAHİL — ENA
         # vakasında bu emir hiç yeniden ele alınmıyordu.
-        for row in self._db_execute(
+        for row in self._db_fetchall(
                 "SELECT client_id, symbol FROM live_orders WHERE kind="
                 "'ENTRY' AND (status IN ('UNKNOWN','SUBMITTED',"
                 "'PARTIALLY_FILLED') OR (status='FILLED' AND (pos_id IS "
-                "NULL OR pos_id='')))").fetchall():
+                "NULL OR pos_id='')))"):
             self._resolve_entry_order(row[0], row[1])
         # 4) limit değerlendirme (SAFE_EXIT / HALT tetikleri)
         try:
@@ -3551,6 +3932,32 @@ class LiveCanary:
         with self._lock:
             self._set_state(f"brainsig:{decision_id}", v)
 
+    # GÖREV 2026-12-02 §2 (P0): aday işleniş sırası artık ALFABETİK DEĞİL.
+    # Eski davranış: sorted(key=decision_id) — sembol adı alfabetik öncelik
+    # kazandırıyordu (1000SHIBUSDT/AAVEUSDT slotları bu yüzden aldı; bkz.
+    # ~/canary-brain-root-cause-audit-20261202.md P0-1). Yeni sıra:
+    # (1) eksik/güvenilmez metrik → SONA düşürülür + BRAIN_ORDER_DEMOTE
+    # kaydı (sessiz terfi YOK); (2) expected_net_return_pct azalan;
+    # (3) signal_score azalan; (4) decision_id artan (deterministik
+    # tie-break). NOT: bu sıralama bir TAHMİN GÜCÜ iddiası DEĞİLDİR —
+    # §3 analizi skor↔ileri getiri IC'lerinin tüm CI'larının sıfırı
+    # kapsadığını gösterdi; amaç yalnızca keyfi alfabetik önceliği
+    # kaldırıp işleniş sırasını sistemin KENDİ kabul ölçütleriyle
+    # (net beklenen getiri + kalite skoru) hizalamaktır. Karar
+    # kimliği/idempotency anahtarı (decision_id, brainsig:) DEĞİŞMEDİ —
+    # sıralama anahtarı kimlikle KARIŞTIRILMADI (sıralama yalnızca
+    # işleniş önceliğidir; tüketim/kalıcılık mekanizması aynı).
+    @staticmethod
+    def _brain_candidate_order_key(dec):
+        exp = dec.expected_net_return_pct
+        score = ((dec.record or {}).get("signal_score")
+                 if isinstance(dec.record, dict) else None)
+        missing = (exp is None) or (score is None)
+        return (1 if missing else 0,
+                -(exp if isinstance(exp, (int, float)) else 0.0),
+                -(score if isinstance(score, (int, float)) else 0.0),
+                dec.decision_id)
+
     def _brain_tick(self, now_ms):
         """Bir strateji döngüsünde beyin adaylarını değerlendirir."""
         fresh = self.brain_source.fresh_candidates(now_ms)
@@ -3570,10 +3977,22 @@ class LiveCanary:
             # beyin kararındadır; burada sinyal İCAT EDİLMEZ)
             self._log("live_orders.jsonl", tick)
             return out
-        # deterministik sıra: decision_id (sembol+yön) — sabit Top-N YOK,
-        # bütün adaylar değerlendirilir; sınırı risk kapısı koyar
-        for dec in sorted(fresh["candidates"],
-                          key=lambda d: d.decision_id):
+        # deterministik sıra: kalite ölçütleri (eksik metrik → sonda) —
+        # sabit Top-N YOK, bütün adaylar değerlendirilir; sınırı risk
+        # kapısı koyar (bkz. _brain_candidate_order_key). Eksik metrikli
+        # aday sessizce öne ÇIKARILMAZ: demote kaydı + son sıra.
+        ordered = sorted(fresh["candidates"],
+                         key=self._brain_candidate_order_key)
+        demoted = [d.decision_id for d in ordered
+                   if self._brain_candidate_order_key(d)[0] == 1]
+        if demoted:
+            self._log("live_orders.jsonl", {
+                "t": now_ms, "kind": "BRAIN_ORDER_DEMOTE",
+                "reason": "missing_expected_net_or_signal_score",
+                "demoted_decision_ids": demoted,
+                "note": "eksik metrikli adaylar sıranın SONUNA alındı "
+                        "(değerlendirildi, öncelik verilmedi)"})
+        for dec in ordered:
             recs = self._apply_brain_decision(dec, now_ms)
             out.extend(recs)
             tick["evaluated"].append({

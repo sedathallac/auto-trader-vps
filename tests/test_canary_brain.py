@@ -146,10 +146,12 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(r.model_version, MODEL_VERSION)
 
     def test_costs_exceed_edge_blocks_short(self):
-        # SHORT brüt 0.989; yüksek funding (%0.02/8h) maliyeti ~1.78'e
-        # çıkarır → net ≤ 0 → RED (maliyet hesaba katılmadan pozitif sinyal
-        # ilan EDİLMEZ)
-        g = _gate(premium=dict(PREMIUM_OK, lastFundingRate="0.0002"))
+        # GÖREV 9 §4 sonrası tek-çıkarım sözleşmesi: kalibrasyon exp'i
+        # gömülü taban maliyeti (0.971) ZATEN düşmüştür; yalnızca AŞAN
+        # kısım düşülür. SHORT 0.989; funding %0.04/8h → tabanın 0.811
+        # üzerinden ekstra ~2.43 aşar → net ≤ 0 → RED (maliyet hesaba
+        # katılmadan pozitif sinyal ilan EDİLMEZ — koruma KORUNDU)
+        g = _gate(premium=dict(PREMIUM_OK, lastFundingRate="0.0004"))
         q = _quality(80.0, 66.0, True, direction=-1)
         r = self._scan(direction=-1, quality=q, momentum=-0.05, gate=g)
         self.assertEqual(r.decision, DECISION_REJECTED)
