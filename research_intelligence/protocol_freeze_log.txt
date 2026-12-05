@@ -1,0 +1,1 @@
+2026-12-03T13:16:50Z	CANARY_TASK12_PROTOCOL_v1	7b7c156e1e9cd51c4379e77a7276645e6e1ba9c507c0b376acf2c244e933389b	research_intelligence/research_protocol_20261203.json	FROZEN (append-only)
