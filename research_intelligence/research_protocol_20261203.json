@@ -1,0 +1,329 @@
+{
+  "alpha_and_corrections": {
+    "family_alpha": 0.05,
+    "p_value_policy": "p-degeri tek basina edge kaniti DEGILDIR; LCB kurali baglayicidir",
+    "primary_family_correction": "Romano-Wolf stepdown (bootstrap tabanli, aile = 4 varyant hipotezi)",
+    "secondary_correction": "Benjamini-Hochberg FDR (q=0.05); bagimlilik sorgusu varsa Benjamini-Yekutieli",
+    "shrinkage_top_k_rule": "secilen ust-k icin Romano-Wolf eszamanli siniri; k onceden 3 olarak sabitlenir"
+  },
+  "amendments": [],
+  "baselines": [
+    {
+      "id": "B0_CASH",
+      "spec": "sifir getiri (nakit)"
+    },
+    {
+      "id": "B1_RANDOM_SAME_TIMING",
+      "spec": "ayni kapasite ve zamanlamada rastgele sembol/yon secimi (permutasyon, tohum sabit)"
+    },
+    {
+      "id": "B2_EQW_TSMOM",
+      "spec": "esit agirlikli evren TSMom(180x4h)"
+    },
+    {
+      "id": "B3_BTC_BETA",
+      "spec": "BTC beta pozisyonu (beta, rolling nedensel pencereyle tahmin edilir)"
+    }
+  ],
+  "bootstrap": {
+    "block_length_selection": "Politis & White (2004) + Patton, Politis & White (2009) duzeltmesi; duyarlilik: sabit blok {5, 10, 20} bar",
+    "hac_cross_check": "Newey-West (1987), lag = otomatik (Newey-West kurali: floor(4*(T/100)^(2/9)))",
+    "iid_trade_bootstrap": "YASAK (etiketle negatif kontrol olarak test 8.5'te KASITLI yanlis kullanim gosterilir)",
+    "method": "stationary bootstrap (Politis & Romano 1994)",
+    "replicates": 2000,
+    "seed": 20261203
+  },
+  "cost_model": {
+    "commission_pct_per_side": 0.05,
+    "funding_pct_per_bar": 0.005,
+    "gross_to_net": "tek yonlu (brutten maliyetler bir kez dusulur; iki kez dusulMEZ)",
+    "labels": {
+      "commission": "CALIBRATED (canary_brain.TAKER_FEE_PCT; borsa dosyasindan olcumlu DEGIL)",
+      "funding": "ASSUMED (FUNDING_FLOOR_PER_BAR; sembole ozel fundingTime arsivi YOK)",
+      "slippage": "CALIBRATED (SLIPPAGE_FLOOR_PCT)"
+    },
+    "sensitivity": [
+      "x1.0",
+      "x1.5",
+      "x2.0",
+      "break-even maliyet"
+    ],
+    "slippage_pct_per_side": 0.03
+  },
+  "decision_loop": {
+    "artifact_ttl": "365 gun (protokol hash'i degismedikce gecerli; yeni uretim = yeni deneme ailesi)",
+    "drift_limits": {
+      "artifact_max_age_days": 365,
+      "data_max_staleness_bars": 2,
+      "ks_p_min": 0.01,
+      "psi_max": 0.25
+    },
+    "fail_closed": true,
+    "hysteresis": {
+      "entry_threshold": "LCB > 0 (artifact)",
+      "min_wait_bars_between_entries": 1,
+      "source": "on-kayitli; sonucara bakilarak degistirilemez",
+      "stay_threshold": "LCB > 0 (artifact)"
+    },
+    "output_enum": [
+      "NO_TRADE",
+      "SHADOW_CANDIDATE"
+    ],
+    "peeking_policy": "ileri OOS bakislari yalniz onceden sabit analiz tarihlerinde (her 90 gun) VEYA group-sequential alpha-spending (Pocock benzeri, toplam alpha 0.05) ile; ara bakislar KARAR VERMEZ",
+    "top_near_miss_reported": 5,
+    "trade_candidate_enum": "YASAK — kod yolu YOK"
+  },
+  "eligibility_gates": {
+    "binary_gates": [
+      {
+        "gate": "liquidity_quote_volume_24h_min",
+        "justification": "uretim kalite kapisiyla hizali (canary_brain_runner kapilari; DEVELOPMENT kalibrasyon)",
+        "unit": "USDT",
+        "value": 5000000
+      },
+      {
+        "gate": "spread_pct_max",
+        "justification": "uretim kapisi; beklenen kenara orani: 0.10% spread = tam gidis-donus maliyetinin ~%62'si",
+        "unit": "%",
+        "value": 0.1
+      },
+      {
+        "gate": "min_history_bars",
+        "justification": "KLINES_LIMIT warm-up (TSMom 180 + sigma)",
+        "unit": "bar",
+        "value": 410
+      },
+      {
+        "gate": "data_quality",
+        "justification": "5.2 veri kalite kurallari",
+        "value": "PASS zorunlu (eksik/duplicate/tutarsiz bar yok)"
+      },
+      {
+        "gate": "contract_filter",
+        "justification": "7.2b evren filtresi",
+        "value": "PERPETUAL + quoteAsset=USDT + status=TRADING"
+      }
+    ],
+    "composite_score": "YASAK — keyfi agirlikli bileşik kalite/momentum/guven puan uretilMEZ",
+    "ranking": "yalniz OOS tahmin gucu kanitlanmis olcutle; kanit yoksa varsayilan siralama artefakt LCB'sidir",
+    "unmeasurable_criteria": "SKORLAMA YOK — olculemeyen kriter INSUFFICIENT yazilir; vekil olcut (ani sicrama sikligi, hacim/fiyat uyumsuzlugu) yalniz acikca tanimlanmis VEKIL olarak raporlanir, manipulasyon tespiti DEGILDIR"
+  },
+  "estimand": {
+    "exploratory": "yukaridakiler disindaki her analizi kapsar",
+    "gatekeeping": "ikincil sonuclar yalniz birincil sonuc once on-kayitli kriterleri gectiginde konfirmatuvar sayilir",
+    "primary_endpoint": "Kapasite-2 uretim secim kuralinin (LiveCanary._brain_candidate_order_key + RiskManager kapilari) sececegi pozisyonlarin ISLEM BASINA net getiri serisi (% , senaryo maliyetleri sonrasi), giris bar zamaniyla indekslenmis tek zaman serisi. Portfoy duzeyi: secim kapasite kisitiyla (MAX_OPEN_POSITIONS=2) birlikte tanimlanir; ayni anda acik pozisyonlarin getirileri ayri satirlardadir (kumelenme etkin N ile ele alinir).",
+    "r_definition": "R = pozisyon basina stop mesafesi (SizingBrain 2-sigma); R-kati raporlama yardimci metrigidir, birincil birim DEGILDIR",
+    "secondary_endpoints": [
+      "LONG ve SHORT ayri islem bazli net getiri",
+      "rejim bazli (rejim etiketi yalniz SHADOW; kanitlanmamis rejim aday ELEMEZ)",
+      "coin duzeyi (yalniz konfirmatuvar; birincil GECMEZSE hipotez testi YAPILMAZ)"
+    ],
+    "unit": "yuzde (%), giris notional'ina gore net getiri; USDT donusumu notional=100 baz notional ile carparak yapilir (MAX_POSITION_NOTIONAL=100, MAX_TOTAL_NOTIONAL=100 — her ikisi de canary_risk.py kodundan dogrulandi [T])"
+  },
+  "frozen_at_utc": "2026-12-03T13:16:50Z",
+  "frozen_by": "Task 12 autonomous quant research session",
+  "hypotheses": [
+    {
+      "alpha": 0.05,
+      "description": "Uretim TSMom(180x4h) secim proseduru, senaryo maliyetleri sonrasi sifirdan buyuk net beklenti uretir.",
+      "h0": "E[net_return_per_trade] <= 0",
+      "h1": "E[net_return_per_trade] > 0",
+      "id": "H1_PRIMARY",
+      "test": "stationary bootstrap tek tarafli alt sinir (LCB); ailesel duzeltme Romano-Wolf/BH"
+    },
+    {
+      "alpha": 0.05,
+      "description": "TSMom(90x4h) varyanti net beklenti > 0.",
+      "h0": "E[net] <= 0",
+      "h1": "E[net] > 0",
+      "id": "H2_VARIANT_L90",
+      "test": "H1 ile ayni; aile = 4 varyant (Romano-Wolf stepdown)"
+    },
+    {
+      "alpha": 0.05,
+      "description": "TSMom(270x4h) varyanti net beklenti > 0.",
+      "h0": "E[net] <= 0",
+      "h1": "E[net] > 0",
+      "id": "H3_VARIANT_L270",
+      "test": "H1 ile ayni"
+    },
+    {
+      "alpha": 0.05,
+      "description": "Uretim L180 + stop 2.5-sigma varyanti net beklenti > 0.",
+      "h0": "E[net] <= 0",
+      "h1": "E[net] > 0",
+      "id": "H4_VARIANT_STOPI25",
+      "test": "H1 ile ayni"
+    },
+    {
+      "alpha": 0.05,
+      "description": "Uretim secim proseduru, (i) sifir/nakit, (ii) ayni kapasite+ zamanlamada rastgele secim (permutasyon), (iii) esit agirlikli evren TSMom, (iv) BTC beta pozisyonu baseline'larindan istatistiksel olarak ustundur.",
+      "h0": "uretim proseduru en iyi baseline'dan ustun degil",
+      "h1": "en az bir baseline'a karsi ustun",
+      "id": "H5_BASELINE_SPA",
+      "test": "Hansen SPA (stationary bootstrap ile); White Reality Check capraz kontrol"
+    }
+  ],
+  "lcb_rule": {
+    "cross_check": "Newey-West HAC tabanli asimptotik alt sinir capraz kontrol olarak raporlanir (karar icin baglayici DEGIL)",
+    "decision_rule": "SHADOW_CANDIDATE uygunlugu icin (on-kayitli, ikisi de zorunlu): (1) bootstrap LCB(net_islem_beklentisi) > 0 VE (2) brut LCB > maliyet ust siniri (senaryo maliyeti x1.5)",
+    "level": 0.95,
+    "mixing_note": "posterior bound ve frequentist bootstrap bound KARISTIRILMAZ; karar kurali frequentist bootstrap sinirini kullanir, hiyerarsik shrinkage posterioru yalniz siralama/raporlama icindir",
+    "type": "tek tarafli alt sinir; stationary bootstrap (Politis-Romano 1994) persentil siniri, B=2000, tohum=20261203"
+  },
+  "limitations_acknowledged": {
+    "historical_market_data": "YOK (silindi) — gercek veri analizleri INSUFFICIENT",
+    "independent_timestamp": "YOK — dondurma zamani oz-beyanli",
+    "numpy_scipy": "YOK — tum istatistikler saf-Python implementasyonu (testlerle dogrulanir)",
+    "ohlc": "YOK — close-only; MFE/MAE ve SL yalniz kapanis bazli",
+    "spread_funding_history": "YOK — senaryo sabitleri (CALIBRATED/ASSUMED etiketli)"
+  },
+  "multiple_testing_methods": {
+    "DSR": {
+      "effective_trials_from": "trial_registry etkin deneme sayisi",
+      "sensitivity": "N_eff x {0.5, 1, 2}"
+    },
+    "FDR": {
+      "dependency_check": "BY capraz kontrol",
+      "method": "BH"
+    },
+    "PBO_CSCV": {
+      "matrix": "portfoy duzeyi konfigurasyon matrisi (varyant x yon)",
+      "pure_noise_expectation": 0.5,
+      "splits": 8,
+      "tolerance": 0.1
+    },
+    "SPA": {
+      "baselines": "B0-B3",
+      "bootstrap": "stationary, B=2000, tohum 20261203"
+    }
+  },
+  "open_at_end": {
+    "metric_handling": "gerceklesen analizlerde yalniz kapali islemler; sansurluler MFE/MAE ve maliyetsiz mark-to-market brut ile ayri raporlanir",
+    "policy": "acik pozisyonlar yapay kapanMAZ; net PnL uretilMEZ; ayri sayilir; sag-sansur olarak isaretlenir (Gorev 11.1 duzeltmesi B ile uyumlu)"
+  },
+  "power_and_sample_size": {
+    "alpha_one_sided": 0.05,
+    "clustering_assumption": "etkin/ham oran 0.3-0.6 (LONG/SHORT ayna + zaman kumelenmesi + BTC faktoru)",
+    "minimum_economically_significant_effect_MES": {
+      "justification": "senaryo gidis-donus maliyeti = 2 x (komisyon 0.05% + slippage 0.03%) = 0.16% + funding (hold x 0.005%/bar); x1.5 maliyet ust siniri ~0.24%/gidis-donus; net MES 0.10% brut ~0.26-0.34% gerektirir — maliyet belirsizligi bandinin uzerinde; sonucara BAKILMADAN belirlendi",
+      "value_pct_per_trade": 0.1
+    },
+    "required_effective_n": "(z_0.95 + z_0.80)^2 * sd^2 / MES^2 = (1.645+0.8416)^2 * (2.5/0.10)^2 ~= 3863 etkin islem",
+    "target_power": 0.8,
+    "time_to_evidence_note": "Gorev 11 demo hizinda (~0.22 giris/karar-bar) ~6400-12900 ham islem ~= 29000-59000 bar ~= 13-27 yil takvim zamani; GERCEK ileri OOS ile karsilanamaz kisa vadede — bu nedenle STRATEGY_NO_GO kalir ve beklenen sonuctur",
+    "variance_assumption": {
+      "range": [
+        1.5,
+        4.0
+      ],
+      "sd_pct_per_trade": 2.5,
+      "source": "DEVELOPMENT (Gorev 11 demo ciktisi: 4h sinyal net beklenti -0.165%, agir kuyruklu 4h altcoin getirileri; sd dogrudan olculmedi — belirsizlik tasinir)"
+    }
+  },
+  "protocol_id": "CANARY_TASK12_PROTOCOL_v1",
+  "regime_policy": {
+    "activation": "hicbir rejim etiketi aday ELEMEZ; aktivasyon yalniz ileri OOS + coklu test duzeltmesi gecerse ONERILIR",
+    "labels": [
+      "STRONG_BULL",
+      "STRONG_BEAR",
+      "SIDEWAYS",
+      "HIGH_VOL",
+      "LOW_VOL",
+      "RISK_OFF",
+      "RISK_ON",
+      "MARKET_SHOCK",
+      "BTC_LED_ALT_MOVE",
+      "CORRELATION_SPIKE",
+      "LIQUIDITY_STRESS"
+    ],
+    "method": "BTC/ETH referansli, NEDENSEL (yalniz kapanmis barlarla filtreleme; smoothing/Viterbi/ileri bilgi YASAK)",
+    "shadow_only": true
+  },
+  "researcher_knowledge_declaration": {
+    "data_classes_available": {
+      "DEVELOPMENT": "tum gecmis incelemeler",
+      "PROSPECTIVE_OOS": "yok (protokol donduruldu; ileride birikir)",
+      "PSEUDO_HOLDOUT": "YOK (silinen verinin 'hic incelenmedigini' kanitlamak mumkun degil)"
+    },
+    "implication": "tum gecmis analizler 'keşifsel, on-kayit oncasi bilgi sizmis' etiketi tasir; gercek veri uzerinde artefakt uretileMEZ (INSUFFICIENT); demo yalniz SENTETIK fixture ile DEMO_ONLY etiketiyle",
+    "known_prior_results": [
+      "Gorev 11 demo (DEVELOPMENT): net beklenti 4h -0.165%, 24h -0.19%, 7d -0.37%, 30d -1.06%; rankIC negatif",
+      "Gorev 8/10/11: edge KANITSIZ veya negatif; STRATEGY_NO_GO",
+      "TSMom(180x4h) secimi ve 166 gun / 10010 kayit / 519 sembol analizleri biliniyor (DEVELOPMENT)",
+      "klines_long.json (517 sembol x 1000 bar) silindi — bu gorevde gerçek tarihsel veri YOK"
+    ]
+  },
+  "scope": {
+    "engine_type": "deterministic statistical decision engine (NO ML/LLM)",
+    "exchange": "Binance USDS-M Futures (USDT-margined perpetuals only)",
+    "live_system_touched": false,
+    "ml_llm_used": false,
+    "orders_allowed": false,
+    "timeframe": "4h (BAR_MS = 14400000 ms; canary_brain_runner.BAR_MS)"
+  },
+  "shrinkage": {
+    "adoption_test": "shrinkage'li OOS tahmin kaybinin shrinkage'siz OOS kaybindan kucuk olmasi (MSE, ayni walk-forward katlarinda); degilse siralamada KULLANILMAZ",
+    "hyperparameter_method": "amirikal ampirik Bayes (moment tahmini, on-kayitli; veriye gore sonradan degistirilemez)",
+    "likelihood": "Normal yaklasimi + agir kuyruk duyarlulik analizi (Student-t df 3-5 ile tekrar, raporlanir)",
+    "model": "hiyerarsik ampirik Bayes: coin ⊂ (vol/likidite kovasi) ⊂ global",
+    "posterior_predictive_check": "posterior tahmin dagilimindan orneklemiss getiri serisinin gozlemlenen IQR/kuyruk olcutleriyle karsilastirmasi",
+    "report_fields": [
+      "prior_mean",
+      "prior_sd",
+      "posterior_mean",
+      "posterior_sd",
+      "shrinkage_katsayisi",
+      "etkin_orneklem"
+    ]
+  },
+  "title": "Canary Task 12 — Istatistiksel Karar Motoru Arastirma Protokolu (onkayit)",
+  "trial_registry": {
+    "directions": [
+      "LONG",
+      "SHORT"
+    ],
+    "effective_trials_estimation": "ham deneme sayisi = kayitli (varyant, yon, rejim-kovasi) hucreleri; etkin deneme sayisi = hucrelerarasi korelasyondan (ortalama mutlak pairwise korelasyon c) bağımlulik duzeltmesiyle: N_eff = N_raw * (1 + (N_raw-1)*c_bar)^-1 * N_raw ... [duzeltme: N_eff = N_raw / (1 + (N_raw - 1) * rho_bar), rho_bar = ortalama pairwise Pearson korelasyonu; yontem: Bailey & Lopez de Prado (2014) DSR baglami]",
+    "feature_sets": [
+      "uretim H1_TSMom_4H_L180 (degistirilmez)"
+    ],
+    "late_addition": "YASAK — protokol degisiklik kaydi (protocol_amendments) disinda yeni strateji/varyant eklenemez",
+    "max_variants": 4,
+    "path": "research_intelligence/trial_registry.csv",
+    "regime_buckets": [
+      "high_vol",
+      "low_vol"
+    ],
+    "strategy_set": [
+      {
+        "spec": "uretim: TSMom 180x4h, stop 2.0-sigma, quality gate, kapasite 2",
+        "variant_id": "V0_PROD_L180"
+      },
+      {
+        "spec": "TSMom lookback 90 (diger her sey uretimla ayni)",
+        "variant_id": "V1_L90"
+      },
+      {
+        "spec": "TSMom lookback 270 (diger her sey uretimla ayni)",
+        "variant_id": "V2_L270"
+      },
+      {
+        "spec": "TSMom 180, stop 2.5-sigma (diger her sey uretimla ayni)",
+        "variant_id": "V3_STOPI25"
+      }
+    ],
+    "windows": [
+      "DEVELOPMENT tam pencere; PSEUDO_HOLDOUT yok (veri silindi, kanitlanamaz)"
+    ]
+  },
+  "walk_forward": {
+    "embargo_bars": 180,
+    "embargo_justification": "purge ile esit (otokorelasyon turetimi: purge ile ayni tutuldu; veri yokken otokorelasyon kestirimi YOK)",
+    "k_fold_shuffled": "YASAK",
+    "outer_folds": "genisleyen egitim penceresi, test bloklari 50 bar, min egitim 200 bar (veri izin verirse)",
+    "purge_bars": 180,
+    "purge_justification": "en uzun etiket ufku (30g = 180 bar) — ileri getiri etiketlerinin test donemine tasmasini engeller",
+    "type": "nested (dis dongu gercek zaman sirali; ic dongu yalniz egitim verisiyle parametre/secim yapar)",
+    "warmup_bars": 410
+  }
+}
