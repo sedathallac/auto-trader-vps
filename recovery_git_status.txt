@@ -1,0 +1,28 @@
+ M canary_brain.py
+ M canary_brain_runner.py
+ M canary_live.py
+ M canary_risk.py
+ M conftest.py
+ M tests/blok28_1_fake.py
+ M tests/test_blok28_1_first_position.py
+ M tests/test_blok28_1_loops.py
+ M tests/test_blok28_1_notional.py
+ M tests/test_blok28_1_outage.py
+ M tests/test_blok28_1_risk_exit.py
+ M tests/test_blok31_entry_pipeline.py
+ M tests/test_blok32_quality_entry.py
+ M tests/test_canary_brain.py
+ M tests/test_stage_e_s4_calibration_return_basis_20261129.py
+?? brain_replay.py
+?? brain_shadow.py
+?? recovery_manifest_sha256.txt
+?? tests/test_brain_candidate_ordering_20261202.py
+?? tests/test_brain_replay_shadow_20261202.py
+?? tests/test_db_cursor_race_20261202.py
+?? tests/test_entry_commission_accounting_20261202.py
+?? tests/test_multiprocess_two_slot_atomicity_20261202.py
+?? tests/test_operational_two_position_cap_20261202.py
+?? tests/test_position_loss_threshold_exact_20261202.py
+?? tests/test_s4_cost_single_deduction_20261202.py
+?? tests/test_scanner_observability_20261202.py
+?? tests/test_total_loss_threshold_minus10_20261202.py

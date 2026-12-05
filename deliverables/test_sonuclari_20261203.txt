@@ -1,0 +1,30 @@
+=== GÖREV: CANARY TAM KURTARMA — TEST KANITI (2026-12-03) ===
+Çalışma dizini: /home/reisfurkan/canary-finalize-20261203 (entegrasyon alanı)
+Python: Python 3.12.3  pytest: pytest 9.2.0
+
+=== KOŞUM 1: Task 11 hedef testleri (test_brain_replay_shadow_20261202.py, 27 test) ===
+...........................                                              [100%]
+27 passed in 16.05s
+
+=== KOŞUM 2 (tekrar-koşum determinizmi): aynı dosya ===
+...........................                                              [100%]
+27 passed in 15.91s
+
+=== KOŞUM 3: iki-slot/risk eşik testleri ===
+.........................                                        [100%]
+25 passed, 8 subtests passed in 5.06s
+
+=== KOŞUM 4: muhasebe/imleç/sıralama/gözlemlenebilirlik ===
+........................................................                 [100%]
+56 passed in 7.66s
+
+=== RUFF (bot-tooling venv 0.17.4) ===
+tests/test_brain_replay_shadow_20261202.py:814:11: RUF059 Unpacked variable `p` is never used
+Found 19 errors.
+[*] 7 fixable with `--fix` (7 unsafe fixes available with `--fix --unsafe-fixes`).
+
+=== python compile ===
+COMPILE OK
+
+=== git diff --check ===
+WHITESPACE TEMİZ
