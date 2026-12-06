@@ -45,7 +45,7 @@ def _series(n, drift, seed, vol=0.02, qv=2e7, p0=1.0, start=0):
     return out
 
 
-def _crash_series(n, turn, seed, drift=0.004, crash=-0.02, qv=2e7):
+def _crash_series(n, turn, seed, drift=0.0012, crash=-0.02, qv=2e7):
     out = {}
     for i in range(n):
         if i < turn:
@@ -80,20 +80,29 @@ def _flip_series(n=700, turn=450, p0=100.0):
     return out
 
 
+# DRIFT DEĞERLERİ (K1, 2026-12-05): |mom_t| ≤ 2.0642 (TRAIN P95) gerektiğinden
+# drift'ler analitik olarak yeniden hesaplandı (üretim H1SignalEngine +
+# QualityModel ile, /tmp ön hesabı — koşu-sonrası ayar DEĞİL): UP/LATE/RV1
+# +0.0012 → mom_t ≈ +1.88, skor ≈ 67.5 (LONG eşiği 66.5 üstünde); DN
+# −0.0014 → mom_t ≈ −1.66, skor 66.5+ (SHORT eşiği 66.0 üstünde; EWMA faz
+# farkı nedeniyle DOWN tarafı |drift| büyüktür). GAPY +0.0012: deliği
+# (300..320) momentum penceresini gerdirir → mom_t 2.43'e dek çıkar →
+# K1 bazı barlarda RED eder (SIGNAL_QUALITY_REJECTED kapsamı — hiçbir test
+# GAPY işlemi gerektirmez).
 STD_DATA = {
-    "UP1USDT": _series(700, 0.005, 1),
-    "UP2USDT": _series(700, 0.004, 3),
-    "DN1USDT": _series(700, -0.004, 2),
-    "DN2USDT": _series(700, -0.005, 4),
+    "UP1USDT": _series(700, 0.0012, 1),
+    "UP2USDT": _series(700, 0.0012, 3),
+    "DN1USDT": _series(700, -0.0014, 2),
+    "DN2USDT": _series(700, -0.0014, 4),
     # LATE: bar 420'de listelenir (point-in-time evren testi)
-    "LATEUSDT": _series(700, 0.004, 5, start=420),
+    "LATEUSDT": _series(700, 0.0012, 5, start=420),
     # GAPY: kendi serisinde 300..320 barları eksik (veri uydurma testi)
-    "GAPYUSDT": _gappy_series(700, 0.004, 6),
+    "GAPYUSDT": _gappy_series(700, 0.0012, 6),
 }
 
 CRASH_DATA = {
     "RV1USDT": _crash_series(700, 470, 7),
-    "DN1USDT": _series(700, -0.004, 2),
+    "DN1USDT": _series(700, -0.0014, 2),
 }
 
 

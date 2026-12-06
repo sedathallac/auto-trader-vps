@@ -42,7 +42,11 @@ from contract_discovery import (DiscoveryResult, LIVE_ELIGIBLE,
                                 VENUE_FAPI)
 
 # ---- model kimliği -----------------------------------------------------------
-MODEL_VERSION = "CANARY_BRAIN_v1:H1_TSMOM_4H_L180+BLOK32_QUALITY+CostGate"
+# v1.1 (2026-12-05, K1+K2): momentum-tükenmesi ve volatilite-tavan sert
+# kapıları eklendi (aşağıda). Davranış değişikliği yalnızca RED tarafında:
+# yeni kapılar aday ÜRETEMEZ, yalnızca eler.
+MODEL_VERSION = ("CANARY_BRAIN_v1.1:H1_TSMOM_4H_L180+BLOK32_QUALITY"
+                 "+CostGate+EXH_VOLCAP")
 
 # ---- karar etiketleri ---------------------------------------------------------
 DECISION_CANDIDATE = "CANDIDATE"     # bütün kapılar + net edge pozitif
@@ -60,6 +64,26 @@ BR_NEUTRAL_MOMENTUM = "BR_NEUTRAL_MOMENTUM"
 BR_QUALITY_BELOW_THRESHOLD = "BR_QUALITY_BELOW_THRESHOLD"
 BR_COSTS_EXCEED_EXPECTED_EDGE = "BR_COSTS_EXCEED_EXPECTED_EDGE"
 BR_INTERNAL_ERROR = "BR_INTERNAL_ERROR"
+
+# ---- K1: momentum tükenmesi sert kapısı (2026-12-05) --------------------------
+# KÖKEN: canary_quality_refs.json 'mom_t' tablosu [950]. quantile = TRAIN
+# (≤2023, 8 sembol, 1001 nokta) P95 = 2.0642096729535884 → 4 onaya
+# yuvarlandı. |mom_t| bu eşiği AŞAN sinyal tükenmiş momentum kabul edilir
+# ve RED edilir (katı >; eşik değeri KENDİSİ geçer). Eşik koşudan ÖNCE
+# donduruldu (geliştirme penceresine bakılmadan). mom_t None → ret YOK
+# (fail-closed: değer hesaplanamayan metrik uydurulmaz; kalite-None yolu
+# zaten eler).
+BR_MOMENTUM_EXHAUSTED = "BR_MOMENTUM_EXHAUSTED"
+MOMENTUM_EXHAUSTION_MAX_MOM_T = 2.0642
+
+# ---- K2: volatilite tavanı sert kapısı (2026-12-05) ---------------------------
+# KÖKEN: canary_quality_refs.json 'vol_reg' tablosu [950]. quantile = TRAIN
+# (≤2023) P95 = 1.8014319843610167 → 4 onaya yuvarlandı. vol_reg (sigma_bar
+# / 500-bar medyan) bu eşiği AŞAN rejim RED edilir (katı >). vol_reg None →
+# ret YOK (fail-closed). NOT: σ_bar mutlak tavanı (0.025 önerisi) AYRI bir
+# kapıdır ve OPERATÖR ONAYI BEKLER — burada UYGULANMADI.
+BR_VOL_TOO_HIGH = "BR_VOL_TOO_HIGH"
+VOLATILITY_CEILING_MAX_VOL_REG = 1.8014
 
 # ---- maliyet parametreleri (KAYNAK: BLOK32 kalibrasyonu — operatör onaylı) ----
 # BİRİM: bütün *_pct değerleri YÜZDE-NOKTADIR (0.05 = %0.05 = notional'in
@@ -554,6 +578,24 @@ class BrainScanner:
             else:
                 reasons.append(f"{BR_QUALITY_BELOW_THRESHOLD}:"
                                f"score={score:.1f}<{theta:.1f}")
+        # K1 (2026-12-05): momentum tükenmesi — kalite GEÇSE BİLE |mom_t|
+        # TRAIN P95'i aşan sinyal RED (tükenmiş trend girişi zarar kökü).
+        # mom_t None → ret YOK (fail-closed: eksik metrik uydurulmaz).
+        # Eşik None → kapı kapalı (yalnız V4_INTRABAR_ONLY araştırma
+        # varyantı; VariantOverride süreci belleğinde).
+        if mom_t is not None and MOMENTUM_EXHAUSTION_MAX_MOM_T is not None \
+                and abs(mom_t) > MOMENTUM_EXHAUSTION_MAX_MOM_T:
+            reasons.append(f"{BR_MOMENTUM_EXHAUSTED}:"
+                           f"mom_t={mom_t:+.3f}>"
+                           f"{MOMENTUM_EXHAUSTION_MAX_MOM_T}")
+        # K2 (2026-12-05): volatilite rejim tavanı — vol_reg TRAIN P95'i
+        # aşan rejim RED. vol_reg None → ret YOK (fail-closed). Eşik None
+        # → kapı kapalı (V4 varyantı).
+        if vol_ctx is not None and VOLATILITY_CEILING_MAX_VOL_REG is not None \
+                and vol_ctx > VOLATILITY_CEILING_MAX_VOL_REG:
+            reasons.append(f"{BR_VOL_TOO_HIGH}:"
+                           f"vol_reg={vol_ctx:.3f}>"
+                           f"{VOLATILITY_CEILING_MAX_VOL_REG}")
         if costs is None:
             reasons.append(f"{BR_COSTS_EXCEED_EXPECTED_EDGE}:costs_uncomputable")
         # AŞAMA 5.1 (2026-12-04): `net <= 0` NaN'de False dönerdi (fail-open

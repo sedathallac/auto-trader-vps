@@ -83,7 +83,7 @@ def _gate(**kw):
     return gate_market_data(**d)
 
 
-def _quality(direction=1, score=80.0, theta=66.5, qpass=True, mom_t=2.5):
+def _quality(direction=1, score=80.0, theta=66.5, qpass=True, mom_t=1.8):
     return {"symbol": "AAAUSDT", "direction": direction,
             "quality_score": score, "quality_threshold": theta,
             "quality_pass": qpass, "momentum_strength": mom_t,

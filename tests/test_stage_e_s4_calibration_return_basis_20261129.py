@@ -58,7 +58,7 @@ def _evaluate(gate, direction=1):
     return sc.evaluate(
         "AAAUSDT", direction, cycle_id=1, now_ms=NOW, gate=gate,
         quality={"quality_score": 90.0, "quality_threshold": 50.0,
-                 "quality_pass": True, "momentum_strength": 2.5,
+                 "quality_pass": True, "momentum_strength": 1.8,
                  "trend_confirmation": 1.0, "volatility_context": 0.8,
                  "volume_confirmation": 1.5},
         sigma_bar=1.2, momentum=0.5, warm=True, sizing=None)
