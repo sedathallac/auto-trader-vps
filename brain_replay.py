@@ -116,6 +116,24 @@ STRATEGY_CODE_FILES = ("canary_brain.py", "canary_quality.py",
 # süreci belleğinde VariantOverride ile değiştirilir — dosya sabiti.
 INTRABAR_SL_ENABLED = True
 
+# DONDURULMUŞ point-in-time likidite kuralı (operatör talimatı
+# 2026-12-06 §4 — sonuçlar görüldükten SONRA DEĞİŞTİRİLMEZ):
+#   ölçüm  = son ≤30 tamamlanmış UTC gününün günlük quote-volume MEDYANI
+#   gün    = o UTC gününün 6 TAMAMLANMIŞ 4h barının qv toplamı
+#            (eksik / tamamlanmamış gün SAYILMAZ)
+#   gözlem = ≥7 geçerli gün gerekir; yoksa fail-closed (kapı RED,
+#            sembol evrende KALIR — aday-hazır DEĞİL)
+#   eşik   = 5.000.000 USDT (kapı: canary_brain.gate_market_data,
+#            üretim min_quote_volume_24h varsayılanıyla aynı değer)
+# Uygulama noktası: YALNIZCA replay KARAR ANINDA (sembol başına, karar
+# zaman damgası başına). Koleksiyon katmanındaki güncel-anlık-görüntü
+# qv24h elemesi 2026-12-06 §3 ile KALDIRILDI — koleksiyon evreni ile
+# aday-hazır evren AYRI kavramlardır (warm-up ayrı kaydedilir).
+DAY_MS = 24 * 3600 * 1000
+BARS_PER_DAY = DAY_MS // BAR_MS          # 6
+LIQ_WINDOW_DAYS = 30
+LIQ_MIN_DAILY_OBS = 7
+
 
 def strategy_code_hash(repo_dir: str = ".") -> str:
     """Üretim strateji zinciri kodlarının sha256 özeti (gölge kayıtların
@@ -237,6 +255,11 @@ class HistoricalMarketData:
             "funding_source": "taban %0,005/bar (tarihsel funding YOK)",
             "ohlc": has_ohlc,
             "mark_price": bool(self._mark),
+            "liquidity_rule": (
+                "FROZEN 2026-12-06 §4: 30 tamamlanmış UTC gün penceresi, "
+                "≥7 geçerli gün, medyan günlük qv ≥ 5M USDT — karar anında "
+                "uygulanır (ticker.quoteVolume = bu ölçüm; koleksiyon "
+                "katmanı elemesi KALDIRILDI)"),
             "note": "bugünkü fetch listesinde olmayan (delist olmuş) "
                     "semboller veride HİÇ yok — point-in-time evren "
                     "listeleme tarafı için tam, delist tarafı için EKSİK",
@@ -318,18 +341,67 @@ class HistoricalMarketData:
                 "not_yet_listed": len(self.symbols) - listed,
                 "delist_undetectable": True}
 
+    # ---- point-in-time likidite (DONDURULMUŞ kural, talimat 2026-12-06 §4) --
+    def liquidity_point_in_time(self, symbol: str, now_ms: int):
+        """Karar anında bilinen KAPALI veriden likidite ölçümü.
+
+        Son ≤LIQ_WINDOW_DAYS tamamlanmış UTC günü; bir gün yalnız o günün
+        6 TAMAMLANMIŞ 4h barı mevcutsa geçerlidir (qv toplamı); eksik /
+        henüz kapanmamış gün SAYILMAZ. Dönüş: {"median_daily_qv",
+        "n_obs", "window_end_ts", "window_days"} — veri yoksa None.
+        n_obs < LIQ_MIN_DAILY_OBS durumunda çağıran fail-closed davranır
+        (medyan YALANMAZ, sıfır VARSAYILMAZ — kapıya 0.0 gider).
+        Gelecek-koruma: yalnız close_time <= now_ms barları okunur
+        (bars akışında kırılır — gelecek hacim medyanı ÇALIŞTIRAMAZ).
+        """
+        m = self._data.get(symbol)
+        if not m:
+            return None
+        days = {}
+        for ts in sorted(m):
+            if ts + BAR_MS - 1 > now_ms:
+                break
+            days.setdefault(ts // DAY_MS, []).append(m[ts][1])
+        daily = []
+        last_full_day = None
+        for d in sorted(days)[-LIQ_WINDOW_DAYS:]:
+            qvs = days[d]
+            if len(qvs) == BARS_PER_DAY:     # tam gün: 6 kapanmış bar
+                daily.append(sum(qvs))
+                last_full_day = d
+        if not daily:
+            return {"median_daily_qv": None, "n_obs": 0,
+                    "window_end_ts": None, "window_days": LIQ_WINDOW_DAYS}
+        daily.sort()
+        n = len(daily)
+        med = (daily[n // 2] if n % 2
+               else (daily[n // 2 - 1] + daily[n // 2]) / 2.0)
+        return {"median_daily_qv": med, "n_obs": n,
+                "window_end_ts": (last_full_day + 1) * DAY_MS - 1,
+                "window_days": LIQ_WINDOW_DAYS}
+
     # ---- anlık görüntü sentezi (senaryolar açıkça etiketli) -----------------
     def snapshot(self, symbol: str, now_ms: int):
         """Üretim kapısının beklediği (ticker, book, premium) üçlüsü —
-        tarihsel barlardan sentez. spread/funding SENARYO (veri yok)."""
+        tarihsel barlardan sentez. spread/funding SENARYO (veri yok).
+
+        quoteVolume alanı DONDURULMUŞ point-in-time kuralının ölçümüdür
+        (2026-12-06 §4): trailing-24h güncel anlık görüntü DEĞİL — son
+        ≤30 tamamlanmış UTC günün medyan günlük qv'si. <7 geçerli gözlem
+        → 0.0 (fail-closed: likidite kapısı RED; sembol evrende kalır,
+        aday-hazır olmaz). Eşik karşılaştırması üretim kapısındadır
+        (gate_market_data, min_quote_volume_24h=5M — değişmedi)."""
         bars = self.bars_closed(symbol, now_ms, 6)
         if not bars:
             return None, None, None
         last = bars[-1][1]
-        qv24 = sum(b[2] for b in bars)      # son 6 bar = 24h trailing
+        liq = self.liquidity_point_in_time(symbol, now_ms)
+        qv_liq = (liq["median_daily_qv"]
+                  if liq is not None and liq["n_obs"] >= LIQ_MIN_DAILY_OBS
+                  else 0.0)
         s = self.spread_pct / 100.0
         ticker = {"symbol": symbol, "lastPrice": f"{last:.10g}",
-                  "quoteVolume": f"{qv24:.10g}"}
+                  "quoteVolume": f"{qv_liq:.10g}"}
         book = {"symbol": symbol, "bidPrice": f"{last*(1-s/2):.10g}",
                 "askPrice": f"{last*(1+s/2):.10g}"}
         premium = {"symbol": symbol, "markPrice": f"{last:.10g}",
@@ -465,6 +537,15 @@ class ReplayResultStore:
         sl_trigger TEXT, mark_trigger_price REAL, contract_open REAL,
         fill_ref REAL, mark_contract_gap_pct REAL, k3_partial INTEGER,
         PRIMARY KEY(run_id, decision_id));
+    CREATE TABLE IF NOT EXISTS replay_decision_ts (
+        run_id INTEGER NOT NULL, decision_id TEXT NOT NULL,
+        symbol TEXT NOT NULL, cycle_id INTEGER,
+        bar_ts INTEGER NOT NULL, decision_now_ms INTEGER NOT NULL,
+        entry_bar_ts INTEGER, entry_now_ms INTEGER,
+        feature_latest_closed_bar_ts INTEGER NOT NULL,
+        liquidity_window_end_ts INTEGER, liquidity_n_obs INTEGER,
+        liquidity_median_daily_qv REAL,
+        PRIMARY KEY(run_id, decision_id));
     """
 
     def __init__(self, db_path: str):
@@ -500,6 +581,26 @@ class ReplayResultStore:
             "(?,?,?,?,?,?,?,?,?,?)",
             (run_id, dec_id, cycle_id, bar_ts, symbol, direction, rank,
              result, reject_reason, notional))
+        self.db.commit()
+
+    def log_decision_ts(self, run_id, dec_id, symbol, cycle_id, bar_ts,
+                        decision_now_ms, *, entry_bar_ts=None,
+                        entry_now_ms=None, liquidity=None):
+        """Look-ahead denetim kaydı (talimat 2026-12-06 §5) — karar başına
+        beş zaman damgası: decision_now_ms (karar anı), entry_* (yalnız
+        FILLED), feature_latest_closed_bar_ts (kararı besleyen son KAPALI
+        bar — öznitelik anı), liquidity_window_end_ts + n_obs + medyan
+        (likidite ölçümünün kapanış ucu). Tümü yalnız karar anında bilinen
+        KAPALI veriden gelir; gelecek mum/hacim/funding bu kayıtta OLAMAZ
+        (liquidity_point_in_time gelecek-guard'lıdır)."""
+        liq = liquidity or {}
+        self.db.execute(
+            "INSERT OR REPLACE INTO replay_decision_ts VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (run_id, dec_id, symbol, cycle_id, bar_ts, decision_now_ms,
+             entry_bar_ts, entry_now_ms, bar_ts,
+             liq.get("window_end_ts"), liq.get("n_obs"),
+             liq.get("median_daily_qv")))
         self.db.commit()
 
     def open_trade(self, run_id, dec_id, symbol, direction, cycle_id,
@@ -826,6 +927,13 @@ class SimulationExecution:
                 continue
             self.consumed.add(dec.decision_id)
             rec = dec.record or {}
+            # look-ahead denetim kaydı (2026-12-06 §5): karar anındaki
+            # point-in-time likidite ölçümü + zaman damgaları. Giriş
+            # gerçekleşirse entry alanları aşağıda GÜNCELLENİR.
+            liq = self.data.liquidity_point_in_time(dec.symbol, now_ms)
+            self.store.log_decision_ts(
+                self.run_id, dec.decision_id, dec.symbol, dec.cycle_id,
+                bar_ts, now_ms, liquidity=liq)
             ref = rec.get("price")
             if ref is None or self.data.close_asof(dec.symbol, bar_ts,
                                                    now_ms) is None:
@@ -869,6 +977,11 @@ class SimulationExecution:
                                    dec.cycle_id, bar_ts, dec.symbol,
                                    dec.direction, rank, "FILLED",
                                    None, notional)
+            # §5: giriş gerçekleşti — entry zaman damgalarıyla güncelle
+            self.store.log_decision_ts(
+                self.run_id, dec.decision_id, dec.symbol, dec.cycle_id,
+                bar_ts, now_ms, entry_bar_ts=bar_ts, entry_now_ms=now_ms,
+                liquidity=liq)
             self.store.open_trade(
                 self.run_id, dec.decision_id, dec.symbol, dec.direction,
                 dec.cycle_id, bar_ts, now_ms, ref, fill, notional,

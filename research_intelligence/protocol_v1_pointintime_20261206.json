@@ -1,0 +1,71 @@
+{
+ "protocol_id": "CANARY_PROTOCOL_V1_POINT_IN_TIME_20261206",
+ "status": "DRAFT_FREEZE_HELD",
+ "freeze_held_reason": "MME ve mu_alt benimsenmedi (operator karari); guc analizi uyusmazligi Madde 6",
+ "date": "2026-12-06",
+ "base_branch": "fix/point-in-time-universe-20261206",
+ "base_commit": "7f436bb",
+ "upstream_protocol": "research_intelligence/research_protocol_20261203.json (A1 amended, FROZEN 2026-12-03)",
+ "point_in_time_rules_frozen": {
+  "collection_layer": {
+   "volume_filter_removed": true,
+   "min_history_bars_removed": true,
+   "structural_exclusions_only": ["ts_grid_misaligned", "duplicate_ts", "gap_in_segment", "invalid_ohlc"],
+   "warmup_bars_catalog_flag": 410,
+   "versioned_out_dirs": ["klines_4h_ohlc_v2", "klines_4h_mark_v2"],
+   "per_file_sha256_catalog": true
+  },
+  "liquidity_rule": {
+   "window_days": 30,
+   "min_daily_obs": 7,
+   "measurement": "median_daily_quote_volume",
+   "day_definition": "sum of 6 completed 4h bars quote volume per UTC day; incomplete days not counted",
+   "threshold_usdt": 5000000,
+   "application_point": "replay decision time, per symbol per decision timestamp",
+   "fail_closed_below_min_obs": true,
+   "code": "brain_replay.liquidity_point_in_time"
+  },
+  "lookahead_records": {
+   "table": "replay_decision_ts",
+   "fields": ["decision_now_ms", "entry_bar_ts", "entry_now_ms", "feature_latest_closed_bar_ts", "liquidity_window_end_ts", "liquidity_n_obs", "liquidity_median_daily_qv"]
+  },
+  "delist_research": {
+   "source": "data.binance.vision futures/um/monthly",
+   "archive_usdt_symbols": 935,
+   "current_trading": 522,
+   "delisted_candidates": 413,
+   "delisted_overlapping_validation_window": 389,
+   "last_archive_month_2026_11": 388,
+   "validation_window": ["2025-05-19", "2026-09-09"],
+   "delisted_data_downloaded": false,
+   "survivorship_label": "SURVIVORSHIP_BIAS_POSSIBLE_OPTIMISTIC",
+   "artifacts": ["~/canary-realdata-20261205/archive_usdt_symbols.json", "~/canary-realdata-20261205/archive_delist_usdt.json"]
+  }
+ },
+ "numeric_inputs_sourced": {
+  "family_alpha": 0.05,
+  "lcb": {"level": 0.95, "sided": "one", "method": "stationary_bootstrap", "replicates": 2000},
+  "block_length_rule": "Politis-White 2009 automatic (SPB)",
+  "block_length_pilot": 1.346,
+  "pilot": {"source": "Gorev C 2026-12-05 trial_V0_PROD_L180 replay_trades", "n_realized": 12, "mean_net_pct_per_trade": -12.398, "sigma_net_pct_per_trade": 16.737, "mean_gross_pct_per_trade": -11.968, "cost_mean_pct_per_trade": 0.430, "cost_median_pct_per_trade": 0.323, "precision": "LOW (n=12)"},
+  "benchmark_mu0_random_entry_pct_per_trade": -0.32,
+  "benchmark_mu0_basis": "mechanical: net = -costs (Gorev 11.1 direction-pair mirror) + Gorev C measured median cost",
+  "MME_proposed_pct_per_trade": 0.323,
+  "MME_status": "PROPOSED_NOT_ADOPTED",
+  "mu_alt_candidates_pct_per_trade": [0.5, 1.0],
+  "mu_alt_status": "UNRESOLVED_NOT_ADOPTED",
+  "sigma_safety_margin": "z=1.645 embedded in 95% one-sided LCB",
+  "required_n": {"mu_alt_0.5": 6927, "mu_alt_1.0": 1732},
+  "available_n_per_variant_in_window": "10-16",
+  "power_conflict": "no powered (mu_alt, N) pair achievable in current window; resolution requires operator decision"
+ },
+ "pass_conditions_unchanged": ["LCB_net>0 AND LCB_gross>cost_upper", "DSR>=0.95", "PBO<0.10 CSCV", "Romano-Wolf stepdown", "effN>=30"],
+ "pass_conditions_added": ["random-entry benchmark must use liquidity+volatility regime matched controls (Madde 4)"],
+ "discovery_run": {
+  "started": false,
+  "engine_capable_without_code_change": false,
+  "technical_proposal": "matched random candidate source replacing BrainDecisionSource.fresh_candidates; NOT implemented",
+  "blocking": ["MME not adopted", "mu_alt not adopted"]
+ },
+ "result_labels": "DEVELOPMENT/EXPLORATORY; no PASS/GO or independent OOS success claim"
+}
