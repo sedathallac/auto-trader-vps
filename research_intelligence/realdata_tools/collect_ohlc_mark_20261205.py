@@ -370,9 +370,11 @@ def cross_check(ohlc_dir=None, mark_dir=None, report_name=None):
         log("cross-check: OHLC veya mark dizini yok — önce toplayın")
         sys.exit(2)
     ohlc_syms = {f[:-5] for f in os.listdir(ohlc_dir)
-                 if f.endswith(".json") and not f.endswith(".EXCLUDED.json")}
+                 if f.endswith(".json") and not f.endswith(".EXCLUDED.json")
+                 and not f.startswith("_")}
     mark_syms = {f[:-5] for f in os.listdir(mark_dir)
-                 if f.endswith(".json") and not f.endswith(".EXCLUDED.json")}
+                 if f.endswith(".json") and not f.endswith(".EXCLUDED.json")
+                 and not f.startswith("_")}
     common = sorted(ohlc_syms & mark_syms)
     report = {"ohlc_dir": ohlc_dir, "mark_dir": mark_dir,
               "n_ohlc": len(ohlc_syms), "n_mark": len(mark_syms),
