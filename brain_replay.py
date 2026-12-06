@@ -45,9 +45,16 @@ YÜRÜTME SİMÜLASYONU (SimulationExecution) — üretim SEMANTİĞİ, icat YOK
         saptanır ve SONRAKİ bar açılışında tüketilir — simülasyonda da
         saptama bar B, icra bar B+1 (close-only veri: açılış fiyatı yok —
         kapanış vekili, raporda etiketli).
-      SL_EXIT — üretim stop mesafesi (2σ, SizingBrain çıktısı); close-only
-        veri: yalnız bar KAPANIŞINDA kontrol (intrabar SL tespit
-        edilemez — veri yetersizliği raporda).
+      SL_EXIT — üretim stop mesafesi (2σ, SizingBrain çıktısı). K3
+        (2026-12-05) intrabar SL: TETİKLEYİCİ mark fiyatı (markPriceKlines
+        ekstremi), DOLGU TAHMİNİ kontrat fiyatı (ayrı veri, ayrı alan —
+        üretim workingType=MARK_PRICE sözleşmesiyle hizalı). Mark verisi
+        yoksa bar kapanışı vekili (k3_partial=1, sl_trigger='CLOSE' —
+        dürüst etiket). Intrabar kontrol bar akışının ADIM 0'ında,
+        bekleyen flip çıkışından ÖNCE çalışır (öne kayıtlı konservatif
+        sıralama: stop, bar-içi tetiklendiğinde flip'ten önce icra
+        edilir; SL çıkış barında funding tahakkuk ETMEZ — flip çıkışı
+        semantiğiyle tutarlı).
       SAFE_EXIT — pozisyon net zararı −5 (RiskManager.enforce, GERÇEK).
       HALT — toplam −10 (RiskManager, GERÇEK; yeni giriş yok).
       REPLAY SONU (OPEN_AT_END) — ÇIKIŞ DEĞİL, SANSÜR: run bittiğinde
@@ -58,12 +65,15 @@ YÜRÜTME SİMÜLASYONU (SimulationExecution) — üretim SEMANTİĞİ, icat YOK
     dolgu fiyatları senaryo slippage ile referanstan türetilir.
 
 VERİ KISITLARI (dürüst etiket):
-  - Tarihsel spread/slippage/funding VERİLMEMİŞTİR (klines_long.json
-    yalnız close+volume). Senaryo sabitleri kullanılır (üretim kalibrasyon
+  - Tarihsel spread/slippage/funding VERİLMEMİŞTİR (veri yalnız
+    OHLC+volume). Senaryo sabitleri kullanılır (üretim kalibrasyon
     tabanlarıyla hizalı): spread %0,06 taban senaryo (+duyarlılık
     senaryoları), slippage %0,03/yön, funding tabanı %0,005/bar.
     Sıfır-slippage TEMEL senaryo DEĞİLDİR.
-  - OHLC yok → MFE/MAE ve SL yalnız kapanış bazlı.
+  - Kontrat OHLC'si varsa MFE/MAE bar ekstremleriyle, yoksa kapanış
+    bazlı. Mark OHLC'si YALNIZ SL tetikleyicisi olarak kullanılır
+    (tetikleyici ile dolgu tahmini AYRI veri kaynakları — K3).
+  - Mark verisi eksik barlarda SL kapanış vekiline döner (k3_partial=1).
   - Borsa emir filtreleri (lot/tick) modellenmez — notional bazlı dolgu.
 
 EMRİ YOKTUR; canlı DB'ye yazmaz; canlı servise bağlanmaz.
@@ -98,7 +108,13 @@ _EXINFO_TEMPLATE = {"status": "TRADING", "contractType": "PERPETUAL",
 STRATEGY_CODE_FILES = ("canary_brain.py", "canary_quality.py",
                        "h1_adapter.py", "canary_brain_sizing.py",
                        "canary_brain_runner.py", "canary_brain_adapter.py",
-                       "canary_risk.py")
+                       "canary_risk.py", "brain_replay.py")
+
+# K3 (2026-12-05) — intrabar SL anahtarı. True: mark-fiyat tetikleyicili
+# intrabar SL (adım 0). False: eski close-only bar-kapanışı SL'si (adım 3;
+# V5_FILTERS_ONLY varyantı bu semantiği izole eder). Yalnızca araştırma
+# süreci belleğinde VariantOverride ile değiştirilir — dosya sabiti.
+INTRABAR_SL_ENABLED = True
 
 
 def strategy_code_hash(repo_dir: str = ".") -> str:
@@ -137,18 +153,31 @@ def decision_now_ms(bar_open_ts: int) -> int:
 class HistoricalMarketData:
     """Tarihsel veri deposu + point-in-time erişim.
 
-    Biçim: {symbol: {open_ts_ms: [close, base_volume, quote_volume]}}
-    (klines_long.json ile uyumlu). Timestamp'ler ortak 4h ızgarasına
-    hizalı OLMALIDIR (değilse ValueError — hizasız/eksik veri uydurulmaz).
+    Kontrat verisi biçimi (K3, 2026-12-05): {symbol: {open_ts_ms:
+    [close, base_volume, quote_volume, high, low, open]}} — son üç alan
+    OPSİYONEL: 3'lü demet (eski klines_long.json biçimi) kabul edilir,
+    OHLC None kalır. 6'lı demette high/low/open doğrulanır (fail-closed:
+    hizasız/geçersiz OHLC ValueError — uydurulmaz, sessiz geçilmez).
+
+    Mark verisi (K3 tetikleyici): {symbol: {open_ts_ms: [m_high, m_low,
+    m_open]}} — markPriceKlines'tan; SL tetikleyicisi OLARAK kullanılır,
+    dolgu tahmini için ASLA (dolgu = kontrat fiyatı). Mark/kontrat
+    hizasızlığı hariç tutMAZ: eksik mark barı → o barda close vekili
+    (k3_partial=1 — dürüst etiket, veri hariç tutması değil).
+
+    Timestamp'ler ortak 4h ızgarasına hizalı OLMALIDIR (değilse
+    ValueError — hizasız/eksik veri uydurulmaz).
     """
 
-    def __init__(self, data: dict, *, spread_scenario: str = "base"):
+    def __init__(self, data: dict, *, spread_scenario: str = "base",
+                 mark_data: dict | None = None):
         if spread_scenario not in SPREAD_SCENARIOS_PCT:
             raise ValueError(f"bilinmeyen spread senaryosu: "
                              f"{spread_scenario!r}")
         self.spread_scenario = spread_scenario
         self.spread_pct = SPREAD_SCENARIOS_PCT[spread_scenario]
         self._data = {}
+        has_ohlc = False
         for sym, m in data.items():
             bars = {}
             for ts, v in m.items():
@@ -160,8 +189,39 @@ class HistoricalMarketData:
                 qv = float(v[2]) if len(v) > 2 else 0.0
                 if not (close > 0) or not math.isfinite(close):
                     raise ValueError(f"{sym}@{ts}: geçersiz close {close}")
-                bars[ts] = (close, qv)
+                high = low = open_ = None
+                if len(v) >= 6:
+                    high, low, open_ = float(v[3]), float(v[4]), float(v[5])
+                    # fail-closed OHLC doğrulaması — bozuk bar uydurulmaz
+                    if not all(math.isfinite(x) and x > 0
+                               for x in (high, low, open_)):
+                        raise ValueError(f"{sym}@{ts}: geçersiz OHLC "
+                                         f"{high}/{low}/{open_}")
+                    if not (low <= close <= high and low <= open_ <= high):
+                        raise ValueError(f"{sym}@{ts}: OHLC tutarsız "
+                                         f"({low} <= close {close} / open "
+                                         f"{open_} <= {high} değil)")
+                    has_ohlc = True
+                bars[ts] = (close, qv, high, low, open_)
             self._data[str(sym)] = bars
+        # mark serisi (SL tetikleyicisi) — ayrı ayrıştırma, ayrı doğrulama
+        self._mark = {}
+        for sym, m in (mark_data or {}).items():
+            bars = {}
+            for ts, v in m.items():
+                ts = int(ts)
+                if ts % BAR_MS != 0:
+                    raise ValueError(f"mark {sym}: ts {ts} 4h ızgarasına "
+                                     "hizalı değil — veri UYDURULMAZ")
+                m_hi, m_lo, m_op = float(v[0]), float(v[1]), float(v[2])
+                if not all(math.isfinite(x) and x > 0
+                           for x in (m_hi, m_lo, m_op)):
+                    raise ValueError(f"mark {sym}@{ts}: geçersiz değerler")
+                if not (m_lo <= m_op <= m_hi):
+                    raise ValueError(f"mark {sym}@{ts}: OHLC tutarsız "
+                                     f"({m_lo} <= {m_op} <= {m_hi} değil)")
+                bars[ts] = (m_hi, m_lo, m_op)
+            self._mark[str(sym)] = bars
         self.symbols = sorted(self._data)
         grid = sorted({ts for m in self._data.values() for ts in m})
         if grid and any(b - a != BAR_MS for a, b in zip(grid, grid[1:])):
@@ -175,7 +235,8 @@ class HistoricalMarketData:
             "spread_source": f"senaryo {spread_scenario}="
                              f"{self.spread_pct}%-nokta (tarihsel spread YOK)",
             "funding_source": "taban %0,005/bar (tarihsel funding YOK)",
-            "ohlc": False,
+            "ohlc": has_ohlc,
+            "mark_price": bool(self._mark),
             "note": "bugünkü fetch listesinde olmayan (delist olmuş) "
                     "semboller veride HİÇ yok — point-in-time evren "
                     "listeleme tarafı için tam, delist tarafı için EKSİK",
@@ -207,6 +268,42 @@ class HistoricalMarketData:
         if now_ms is not None and bar_open_ts + BAR_MS - 1 > now_ms:
             return None          # gelecek veri OKUNAMAZ
         return m[bar_open_ts][0]
+
+    # ---- K3 erişimcileri (OHLC + mark; gelecek-koruyucu, eksik → None) -----
+    def _contract_asof(self, symbol, bar_open_ts, now_ms, idx):
+        m = self._data.get(symbol)
+        if not m or bar_open_ts not in m:
+            return None
+        if now_ms is not None and bar_open_ts + BAR_MS - 1 > now_ms:
+            return None          # gelecek veri OKUNAMAZ
+        return m[bar_open_ts][idx]
+
+    def high_asof(self, symbol, bar_open_ts, now_ms):
+        """Kontrat bar yüksekliği (3'lü demet veride None — uydurulmaz)."""
+        return self._contract_asof(symbol, bar_open_ts, now_ms, 2)
+
+    def low_asof(self, symbol, bar_open_ts, now_ms):
+        return self._contract_asof(symbol, bar_open_ts, now_ms, 3)
+
+    def open_asof(self, symbol, bar_open_ts, now_ms):
+        return self._contract_asof(symbol, bar_open_ts, now_ms, 4)
+
+    def _mark_asof(self, symbol, bar_open_ts, now_ms, idx):
+        m = self._mark.get(symbol)
+        if not m or bar_open_ts not in m:
+            return None
+        if now_ms is not None and bar_open_ts + BAR_MS - 1 > now_ms:
+            return None          # gelecek veri OKUNAMAZ
+        return m[bar_open_ts][idx]
+
+    def mark_high_asof(self, symbol, bar_open_ts, now_ms):
+        return self._mark_asof(symbol, bar_open_ts, now_ms, 0)
+
+    def mark_low_asof(self, symbol, bar_open_ts, now_ms):
+        return self._mark_asof(symbol, bar_open_ts, now_ms, 1)
+
+    def mark_open_asof(self, symbol, bar_open_ts, now_ms):
+        return self._mark_asof(symbol, bar_open_ts, now_ms, 2)
 
     def universe_symbols(self, now_ms: int):
         """Point-in-time evren: ilk barı KAPANMIŞ semboller (listeleme
@@ -365,6 +462,8 @@ class ReplayResultStore:
         gross_pnl_ref REAL, slippage_cost REAL, commission_cost REAL,
         funding_cost REAL, net_pnl REAL, ledger_realized REAL,
         mfe_pct REAL, mae_pct REAL, unrealized_pnl_mark REAL,
+        sl_trigger TEXT, mark_trigger_price REAL, contract_open REAL,
+        fill_ref REAL, mark_contract_gap_pct REAL, k3_partial INTEGER,
         PRIMARY KEY(run_id, decision_id));
     """
 
@@ -420,17 +519,26 @@ class ReplayResultStore:
                     exit_ref_px, exit_fill_px, exit_reason, hold_bars,
                     gross_pnl_ref, slippage_cost, commission_cost,
                     funding_cost, net_pnl, ledger_realized, mfe_pct,
-                    mae_pct):
+                    mae_pct, sl_trigger=None, mark_trigger_price=None,
+                    contract_open=None, fill_ref=None,
+                    mark_contract_gap_pct=None, k3_partial=None):
+        """K3 denetim alanları (sl_trigger/mark_trigger_price/contract_open/
+        fill_ref/mark_contract_gap_pct/k3_partial) yalnız SL_EXIT işlemlerinde
+        doludur; diğer çıkışlarda ve sansürlü kayıtlarda NULL."""
         self.db.execute(
             "UPDATE replay_trades SET exit_bar_ts=?, exit_now_ms=?,"
             " exit_ref_px=?, exit_fill_px=?, exit_reason=?, hold_bars=?,"
             " gross_pnl_ref=?, slippage_cost=?, commission_cost=?,"
             " funding_cost=?, net_pnl=?, ledger_realized=?, mfe_pct=?,"
-            " mae_pct=? WHERE run_id=? AND decision_id=?",
+            " mae_pct=?, sl_trigger=?, mark_trigger_price=?,"
+            " contract_open=?, fill_ref=?, mark_contract_gap_pct=?,"
+            " k3_partial=? WHERE run_id=? AND decision_id=?",
             (exit_bar_ts, exit_now_ms, exit_ref_px, exit_fill_px,
              exit_reason, hold_bars, gross_pnl_ref, slippage_cost,
              commission_cost, funding_cost, net_pnl, ledger_realized,
-             mfe_pct, mae_pct, run_id, dec_id))
+             mfe_pct, mae_pct, sl_trigger, mark_trigger_price,
+             contract_open, fill_ref, mark_contract_gap_pct, k3_partial,
+             run_id, dec_id))
         self.db.commit()
 
     def mark_trade_open_at_end(self, run_id, dec_id, *, last_bar_ts,
@@ -506,7 +614,12 @@ class SimulationExecution:
     # ---- bar işleme -----------------------------------------------------------
     def on_bar(self, bar_ts: int, now_ms: int):
         """Bir karar barında simülasyon adımları (üretim sırası: risk/çıkış
-        önce, giriş sonra). Dönen dict denetim özetidir."""
+        önce, giriş sonra). Dönen dict denetim özetidir.
+
+        K3 (2026-12-05): INTRABAR_SL_ENABLED iken adım 0 mark-fiyat
+        tetikleyicili intrabar SL çalışır (öne kayıtlı konservatif
+        sıralama: flip'ten ve funding'den ÖNCE). Kapalıyken eski
+        close-only SL adım 3'te kalır (V5 varyantı)."""
         self._exited_this_bar = set()
         events = {"exits": [], "entries": [], "blocked": []}
         # mark güncelle (açık pozisyonlar — risk hesabı taze mark ister)
@@ -514,6 +627,71 @@ class SimulationExecution:
             c = self.data.close_asof(pos["symbol"], bar_ts, now_ms)
             if c is not None:
                 self.rm.update_mark(pos["symbol"], c, now_ms)
+        # 0) intrabar SL (K3): TETİKLEYİCİ mark fiyatı, DOLGU kontrat
+        #    fiyatı — üretim workingType=MARK_PRICE sözleşmesi. Mark bu
+        #    barda yoksa close vekili (k3_partial=1, sl_trigger='CLOSE').
+        if INTRABAR_SL_ENABLED:
+            for pos in self.rm.open_positions():
+                sym = pos["symbol"]
+                meta = self._open_meta.get(pos["pos_id"]) or {}
+                stop_pct = meta.get("stop_distance_pct")
+                if stop_pct is None:
+                    continue
+                d = pos["direction"]
+                entry_px = pos["entry_px"]
+                stop_level = entry_px * (1.0 - d * stop_pct / 100.0)
+                m_lo = self.data.mark_low_asof(sym, bar_ts, now_ms)
+                m_hi = self.data.mark_high_asof(sym, bar_ts, now_ms)
+                c_open = self.data.open_asof(sym, bar_ts, now_ms)
+                if (d > 0 and m_lo is not None) or \
+                        (d < 0 and m_hi is not None):
+                    touched = (m_lo <= stop_level if d > 0
+                               else m_hi >= stop_level)
+                    if touched:
+                        # dolgu tahmini: kontrat açılışı stop'u AŞTIYSA
+                        # (gap-through) açılış, değilse stop düzeyi.
+                        # Kontrat açılışı yoksa (close-only veri) dolgu
+                        # stop düzeyine düşer → INTRABAR_CONTRACT_FALLBACK.
+                        gapped = (c_open is not None
+                                  and (c_open < stop_level if d > 0
+                                       else c_open > stop_level))
+                        fill_ref = c_open if gapped else stop_level
+                        sl_info = {
+                            "sl_trigger": ("INTRABAR_MARK" if c_open
+                                           is not None
+                                           else "INTRABAR_CONTRACT_FALLBACK"),
+                            "mark_trigger_price": stop_level,
+                            "contract_open": c_open,
+                            "fill_ref": fill_ref,
+                            "mark_contract_gap_pct": (
+                                round((c_open / stop_level - 1.0) * 100.0,
+                                      6)
+                                if gapped else 0.0),
+                            "k3_partial": 0 if c_open is not None else 1,
+                        }
+                        self._exit(pos, bar_ts, now_ms, "SL_EXIT",
+                                   exit_ref_px=fill_ref, sl_info=sl_info)
+                        events["exits"].append({"symbol": sym,
+                                                "reason": "SL_EXIT"})
+                else:
+                    # mark yok → kapanış vekili (veri yetersizliği etiketli)
+                    close = self.data.close_asof(sym, bar_ts, now_ms)
+                    if close is None:
+                        continue
+                    adverse = (-d * (close / entry_px - 1.0) * 100.0)
+                    if adverse >= stop_pct:
+                        sl_info = {
+                            "sl_trigger": "CLOSE",
+                            "mark_trigger_price": None,
+                            "contract_open": c_open,
+                            "fill_ref": close,
+                            "mark_contract_gap_pct": None,
+                            "k3_partial": 1,
+                        }
+                        self._exit(pos, bar_ts, now_ms, "SL_EXIT",
+                                   exit_ref_px=close, sl_info=sl_info)
+                        events["exits"].append({"symbol": sym,
+                                                "reason": "SL_EXIT"})
         # 1) bekleyen flip çıkışları (bar B−1 kapanışında saptandı; üretimde
         #    B açılışında tüketilir — close-only vekil: B kapanışı)
         for sym, pos_id in list(self._pending_flip.items()):
@@ -524,13 +702,15 @@ class SimulationExecution:
                 events["exits"].append({"symbol": sym,
                                         "reason": "QUALITY_TARGET_FLIP_EXIT"})
         # 2) funding yerleşimi (açık pozisyon, bar başına taban maliyet —
-        #    konservatif her-zaman-maliyet, üretim maliyet modeli semantiği)
+        #    konservatif her-zaman-maliyet, üretim maliyet modeli semantiği;
+        #    adım 0/1'de çıkan pozisyona bu barda funding tahakkuk ETMEZ)
         for pos in self.rm.open_positions():
             c = self.data.close_asof(pos["symbol"], bar_ts, now_ms) \
                 or pos["entry_px"]
             cost = pos["units"] * c * FUNDING_FLOOR_PER_BAR / 100.0
             self.rm.note_funding(pos["pos_id"], now_ms, -cost)
-        # 3) SL (close-only) + SAFE_EXIT (enforce GERÇEK) + flip saptama
+        # 3) SL (close-only; yalnız INTRABAR_SL_ENABLED=False — V5) +
+        #    SAFE_EXIT (enforce GERÇEK) + flip saptama
         self.rm.enforce(now_ms)
         self._update_target_dirs(now_ms)
         for pos in self.rm.open_positions():
@@ -543,8 +723,16 @@ class SimulationExecution:
             stop_pct = meta.get("stop_distance_pct")
             adverse = (-pos["direction"] * (close / pos["entry_px"] - 1.0)
                        * 100.0)
-            if stop_pct is not None and adverse >= stop_pct:
-                self._exit(pos, bar_ts, now_ms, "SL_EXIT")
+            if not INTRABAR_SL_ENABLED and stop_pct is not None \
+                    and adverse >= stop_pct:
+                self._exit(pos, bar_ts, now_ms, "SL_EXIT",
+                           sl_info={"sl_trigger": "CLOSE",
+                                    "mark_trigger_price": None,
+                                    "contract_open": self.data.open_asof(
+                                        sym, bar_ts, now_ms),
+                                    "fill_ref": close,
+                                    "mark_contract_gap_pct": None,
+                                    "k3_partial": 1})
                 events["exits"].append({"symbol": sym, "reason": "SL_EXIT"})
                 continue
             if pos["status"] == "SAFE_EXIT":
@@ -567,12 +755,20 @@ class SimulationExecution:
         except (TypeError, sqlite3.Error):
             return None
 
-    def _exit(self, pos, bar_ts, now_ms, reason):
+    def _exit(self, pos, bar_ts, now_ms, reason, *, exit_ref_px=None,
+              sl_info=None):
+        """Çıkış icrası. exit_ref_px (K3 intrabar SL): çıkış referans düzeyi
+        — stop düzeyi veya kontrat açılışı (gap-through). Verilmezse bar
+        kapanışı (close-only vekil). sl_info: K3 denetim alanları
+        (sl_trigger / mark_trigger_price / contract_open / fill_ref /
+        mark_contract_gap_pct / k3_partial) — SL dışı çıkışlarda NULL."""
         close = self.data.close_asof(pos["symbol"], bar_ts, now_ms)
-        if close is None:
-            return
+        if exit_ref_px is None:
+            if close is None:
+                return
+            exit_ref_px = close
         slip = SLIPPAGE_SIDE_PCT / 100.0
-        fill = close * (1.0 - pos["direction"] * slip)
+        fill = exit_ref_px * (1.0 - pos["direction"] * slip)
         pos_id = pos["pos_id"]
         meta = self._open_meta.pop(pos_id, {})
         realized = self.rm.close_position(pos_id, fill, now_ms,
@@ -588,24 +784,32 @@ class SimulationExecution:
         exit_comm = TAKER_FEE_PCT / 100.0 * units * fill
         entry_comm = TAKER_FEE_PCT / 100.0 * notional
         fund = self._funding_paid(pos_id)
-        gross = pos["direction"] * units * (close - entry_ref)
+        gross = pos["direction"] * units * (exit_ref_px - entry_ref)
         slip_cost = slip * (notional + units * fill)
         net = gross - slip_cost - entry_comm - exit_comm - fund
-        # MFE/MAE: giriş barı SONRASI .. çıkış barı (close-only)
+        # MFE/MAE: giriş barı SONRASI .. çıkış barı — kontrat OHLC'si varsa
+        # bar ekstremleriyle, yoksa kapanışlarla (uydurma YOK)
         mfe = mae = None
-        path = self._close_path(pos["symbol"], e_bar, bar_ts)
+        path = self._ohlc_path(pos["symbol"], e_bar, bar_ts)
         if path:
             rets = [pos["direction"] * (c / entry_ref - 1.0) * 100.0
                     for c in path]
             mfe, mae = round(max(rets), 6), round(min(rets), 6)
+        si = sl_info or {}
         self.store.close_trade(
             self.run_id, dec_id, exit_bar_ts=bar_ts, exit_now_ms=now_ms,
-            exit_ref_px=close, exit_fill_px=fill, exit_reason=reason,
+            exit_ref_px=exit_ref_px, exit_fill_px=fill, exit_reason=reason,
             hold_bars=hold_bars, gross_pnl_ref=round(gross, 10),
             slippage_cost=round(slip_cost, 10),
             commission_cost=round(entry_comm + exit_comm, 10),
             funding_cost=round(fund, 10), net_pnl=round(net, 10),
-            ledger_realized=round(realized, 10), mfe_pct=mfe, mae_pct=mae)
+            ledger_realized=round(realized, 10), mfe_pct=mfe, mae_pct=mae,
+            sl_trigger=si.get("sl_trigger"),
+            mark_trigger_price=si.get("mark_trigger_price"),
+            contract_open=si.get("contract_open"),
+            fill_ref=si.get("fill_ref"),
+            mark_contract_gap_pct=si.get("mark_contract_gap_pct"),
+            k3_partial=si.get("k3_partial"))
         self._exited_this_bar.add(pos["symbol"])
 
     def _entries(self, bar_ts, now_ms):
@@ -697,6 +901,23 @@ class SimulationExecution:
             ts += BAR_MS
         return out
 
+    def _ohlc_path(self, symbol, e_bar, x_bar):
+        """MFE/MAE fiyat yolu — giriş barı SONRASI .. çıkış barı. Kontrat
+        OHLC'si varsa barın high/low/close'unu birden (ekstremler ölçülür);
+        3'lü demet veride yalnız kapanışlar (ölçüm — karar girdisi DEĞİL)."""
+        out = []
+        ts = e_bar + BAR_MS
+        while ts <= x_bar:
+            hi = self.data.high_asof(symbol, ts, None)
+            lo = self.data.low_asof(symbol, ts, None)
+            c = self.data.close_asof(symbol, ts, None)
+            if hi is not None and lo is not None and c is not None:
+                out.extend((hi, lo, c))
+            elif c is not None:
+                out.append(c)
+            ts += BAR_MS
+        return out
+
     def mark_open_at_end(self, bar_ts, now_ms):
         """Replay sonu: hâlâ AÇIK pozisyonları yapay biçimde KAPATMAZ —
         sansürlü (censored / OPEN_AT_END) olarak işaretler (Görev 11.1
@@ -729,7 +950,7 @@ class SimulationExecution:
             hold_bars = max(0, (bar_ts - e_bar) // BAR_MS)
             unrealized = pos["direction"] * units * (mark_px - entry_ref)
             mfe = mae = None
-            path = self._close_path(pos["symbol"], e_bar, bar_ts)
+            path = self._ohlc_path(pos["symbol"], e_bar, bar_ts)
             if path:
                 rets = [pos["direction"] * (c / entry_ref - 1.0) * 100.0
                         for c in path]
@@ -851,6 +1072,22 @@ def trade_accounting(store: ReplayResultStore, run_id=None) -> dict:
         q2 += " AND run_id=?"
         args2 = (run_id,)
     n_open, unref = db.execute(q2, args2).fetchone()
+    # K3 dökümü: SL tetikleyici mekanizması + mark-eksik (close vekili) oranı
+    # (GROUP BY 1 — kernelsiz aggregate tüm satırları TEK gruba basardı;
+    # yakalayan test: tests/test_intrabar_stop_20261205.py
+    # SchemaAdditivityTests.test_accounting_sl_trigger_breakdown)
+    where3 = " WHERE exit_reason='SL_EXIT'"
+    where4 = " WHERE exit_reason='SL_EXIT' AND k3_partial=1"
+    args3 = args4 = ()
+    if run_id is not None:
+        where3 += " AND run_id=?"
+        where4 += " AND run_id=?"
+        args3 = args4 = (run_id,)
+    q3 = ("SELECT COALESCE(sl_trigger,'NONE'), COUNT(*) FROM replay_trades"
+          + where3 + " GROUP BY 1")
+    q4 = "SELECT COUNT(*) FROM replay_trades" + where4
+    sl_trig = {t: n for t, n in db.execute(q3, args3).fetchall()}
+    k3_partial_n = db.execute(q4, args4).fetchone()[0]
     return {
         "realized_exits": real,
         "realized_total_net_pnl": round(
@@ -859,6 +1096,8 @@ def trade_accounting(store: ReplayResultStore, run_id=None) -> dict:
             "n": n_open,
             "unrealized_pnl_mark_gross_no_costs": unref,
             "note": "gerçekleşmiş PnL DEĞİL — çıkış koşulu henüz gerçekleşmedi"},
+        "sl_trigger_counts": sl_trig,
+        "k3_partial_n": k3_partial_n,
         "cost_basis": "SENARYO (slippage %0,03/yön + komisyon %0,05/yön + "
                       "funding tabanı %0,005/bar) — ölçülmüş DEĞİL",
         "measured_costs": None,
