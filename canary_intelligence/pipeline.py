@@ -67,6 +67,12 @@ class VariantOverride:
     """Çalışma-zamanı varyant sabiti (yalnız araştırma süreci belleği).
 
     Kural: dosya DEĞİŞMEZ; override try/finally ile geri yüklenir.
+
+    Varyantlar (K1+K2+K3 zarar kök-nedeni düzeltmesi, 2026-12-05):
+      V0_PROD_L180  — üretim (K1+K2+K3 dahil her şey AÇIK)
+      V1_L90 / V2_L270 / V3_STOPI25 — önceki kayıtlı varyantlar
+      V4_INTRABAR_ONLY — yalnız K3 (intrabar SL); K1/K2 kapalı (None)
+      V5_FILTERS_ONLY  — yalnız K1+K2; intrabar SL kapalı (close-only)
     """
 
     def __init__(self, repo_dir: str, variant_id: str):
@@ -78,8 +84,13 @@ class VariantOverride:
         import importlib
         h1 = importlib.import_module("h1_adapter")
         siz = importlib.import_module("canary_brain_sizing")
+        br = importlib.import_module("canary_brain")
+        rp = importlib.import_module("brain_replay")
         self._saved = (h1.LOOKBACK, siz.DEFAULT_STOP_SIGMA_MULT,
-                       h1.STRATEGY_ID)
+                       h1.STRATEGY_ID,
+                       br.MOMENTUM_EXHAUSTION_MAX_MOM_T,
+                       br.VOLATILITY_CEILING_MAX_VOL_REG,
+                       rp.INTRABAR_SL_ENABLED)
         if self.variant_id == "V0_PROD_L180":
             pass                          # üretim — değişiklik YOK
         elif self.variant_id == "V1_L90":
@@ -90,6 +101,13 @@ class VariantOverride:
             h1.STRATEGY_ID = "H1_TSMOM_4H_L270"
         elif self.variant_id == "V3_STOPI25":
             siz.DEFAULT_STOP_SIGMA_MULT = 2.5
+        elif self.variant_id == "V4_INTRABAR_ONLY":
+            # yalnız K3: K1/K2 kapalı (eşik None → kapı devre dışı)
+            br.MOMENTUM_EXHAUSTION_MAX_MOM_T = None
+            br.VOLATILITY_CEILING_MAX_VOL_REG = None
+        elif self.variant_id == "V5_FILTERS_ONLY":
+            # yalnız K1+K2: intrabar SL kapalı → close-only (eski semantik)
+            rp.INTRABAR_SL_ENABLED = False
         else:
             raise ValueError(f"bilinmeyen varyant: {self.variant_id}")
         return self
@@ -97,15 +115,36 @@ class VariantOverride:
     def __exit__(self, *exc):
         h1 = __import__("h1_adapter")
         siz = __import__("canary_brain_sizing")
-        h1.LOOKBACK, siz.DEFAULT_STOP_SIGMA_MULT, h1.STRATEGY_ID = \
-            self._saved
+        br = __import__("canary_brain")
+        rp = __import__("brain_replay")
+        (h1.LOOKBACK, siz.DEFAULT_STOP_SIGMA_MULT, h1.STRATEGY_ID,
+         br.MOMENTUM_EXHAUSTION_MAX_MOM_T,
+         br.VOLATILITY_CEILING_MAX_VOL_REG,
+         rp.INTRABAR_SL_ENABLED) = self._saved
         return False
+
+
+def _n_trials_eff(protocol: dict, fallback: int) -> int:
+    """Çoklu-test aile büyüklüğü — KAYITLI deneme ailesinden (plan §3,
+    2026-12-05): protokol amendment'ının n_trials_eff alanı (registry
+    T001–T014 = LONG/SHORT ayrı hipotezler; ALT SINIR). Alan yoksa
+    koşudaki geçerli hipotez sayısına düşer (eski davranış — hiçbir
+    durumda koşudan KÜÇÜK sayı seçilerek kayıp serbestlik gizlenemez)."""
+    for amd in (protocol.get("amendments") or []):
+        v = amd.get("n_trials_eff")
+        if isinstance(v, int) and v > 0:
+            return v
+    return max(1, fallback)
 
 
 def run_trial(data, work_dir: str, *, repo_dir: str, variant_id: str,
               start_bar: int, end_bar: int,
-              spread_scenario: str = "base") -> dict:
+              spread_scenario: str = "base",
+              mark_data: dict | None = None) -> dict:
     """Tek deneme: ReplayEngine ile üretim zinciri replay'i.
+
+    mark_data (K3): {symbol: {ts: [m_high, m_low, m_open]}} — intrabar SL
+    tetikleyicisi (dolgu tahmini kontrat verisinden). None → close vekili.
 
     Dönüş: {variant_id, trades: [...], accounting, cycle_summaries,
     strategy_hash}. trades: replay_trades tablosundan kapalı işlemler
@@ -115,7 +154,8 @@ def run_trial(data, work_dir: str, *, repo_dir: str, variant_id: str,
     if repo_dir not in sys.path:
         sys.path.insert(0, repo_dir)
     from brain_replay import HistoricalMarketData, ReplayEngine, trade_accounting
-    hmd = HistoricalMarketData(data, spread_scenario=spread_scenario)
+    hmd = HistoricalMarketData(data, spread_scenario=spread_scenario,
+                               mark_data=mark_data)
     with VariantOverride(repo_dir, variant_id):
         eng = ReplayEngine(hmd, work_dir=work_dir)
         eng.run(start_bar, end_bar)
@@ -140,11 +180,13 @@ def _fetch_trades(store, run_id) -> list:
         "SELECT symbol, direction, entry_bar_ts, exit_bar_ts, notional,"
         " gross_pnl_ref, commission_cost, slippage_cost, funding_cost,"
         " net_pnl, exit_reason, hold_bars, mfe_pct, mae_pct,"
-        " unrealized_pnl_mark FROM replay_trades"
+        " unrealized_pnl_mark, sl_trigger, mark_contract_gap_pct,"
+        " k3_partial FROM replay_trades"
         " WHERE run_id=? ORDER BY entry_bar_ts", (run_id,)).fetchall()
     out = []
     for (sym, direction, entry_bar, exit_bar, notional, gross, comm,
-         slip, fund, net, reason, hold_bars, mfe, mae, unreal) in rows:
+         slip, fund, net, reason, hold_bars, mfe, mae, unreal,
+         sl_trigger, gap_pct, k3_partial) in rows:
         if reason in (None, "OPEN_AT_END"):
             continue                      # sansür — net analize GİRMEZ
         notional = float(notional or 100.0)
@@ -162,6 +204,9 @@ def _fetch_trades(store, run_id) -> list:
             "exit_reason": reason,
             "hold_bars": hold_bars,
             "mfe_pct": mfe, "mae_pct": mae,
+            "sl_trigger": sl_trigger,
+            "mark_contract_gap_pct": gap_pct,
+            "k3_partial": k3_partial,
         })
     return out
 
@@ -218,6 +263,7 @@ def run_offline_pipeline(data: dict | None, *, repo_dir: str,
                          variants=("V0_PROD_L180", "V1_L90", "V2_L270",
                                    "V3_STOPI25"),
                          trial_window=(410, None),
+                         mark_data: dict | None = None,
                          demo_label: str = "DEVELOPMENT_SET/EXPLORATORY"
                          ) -> dict:
     """Çevrimdışı döngü — artefakt üretimi.
@@ -257,7 +303,7 @@ def run_offline_pipeline(data: dict | None, *, repo_dir: str,
         trial_dir = os.path.join(work_dir, f"trial_{vid}")
         trial = run_trial(data, trial_dir, repo_dir=repo_dir,
                           variant_id=vid, start_bar=start_bar,
-                          end_bar=end_bar)
+                          end_bar=end_bar, mark_data=mark_data)
         analysis = analyze_trial(trial["trades"], rng=rng)
         results[vid] = {"trial": trial, "analysis": analysis}
         trials_meta.append({
@@ -290,9 +336,10 @@ def run_offline_pipeline(data: dict | None, *, repo_dir: str,
         if grid_len >= 16:
             mat = [n[-grid_len:] for _, n in valid]
             pbo = mt.pbo_cscv(mat, n_splits=8)
-    # DSR (birincil varyant)
+    # DSR (birincil varyant) — aile büyüklüğü KAYITLI deneme ailesinden
+    # (amendment n_trials_eff; plan §3: in-run len(valid) ARTIK kullanılmaz)
     dsr = None
-    n_eff_trials = len(valid)
+    n_eff_trials = _n_trials_eff(protocol, len(valid))
     if series_by_variant.get("V0_PROD_L180") and \
             len(series_by_variant["V0_PROD_L180"]) >= 10:
         from .stats_core import excess_kurtosis, skewness
@@ -333,6 +380,12 @@ def run_offline_pipeline(data: dict | None, *, repo_dir: str,
             cost_uncertainty_mult=COST_UPPER_MULT)
 
     # ---- artefakt girdileri ((symbol, direction, variant))
+    # K3 mark verisi manifesti (yoksa None — close vekili dürüstçe etiketli)
+    if mark_data:
+        mm = data_manifest(mark_data)
+        mark_note = {"sha256": mm["sha256"], "n_symbols": mm["n_symbols"]}
+    else:
+        mark_note = None
     entries = {}
     for vid, res in results.items():
         by_key = {}
@@ -386,8 +439,10 @@ def run_offline_pipeline(data: dict | None, *, repo_dir: str,
         notes={"trials": trials_meta, "romano_wolf": rw and {
             "reject": rw["reject"]},
             "pbo": pbo, "dsr": dsr, "ruin": ruin_res,
+            "n_trials_eff": n_eff_trials,
             "shrinkage_adopted": (shrink or {}).get("adopted"),
             "data_label": demo_label,
+            "mark_data": mark_note,
             "purge_embargo_bars": protocol["walk_forward"]["purge_bars"],
             "warmup_bars": protocol["walk_forward"]["warmup_bars"]})
     path = os.path.join(work_dir, "artifact.json")
