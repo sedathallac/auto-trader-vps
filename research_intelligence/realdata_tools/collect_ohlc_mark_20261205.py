@@ -9,16 +9,26 @@ K1+K2+K3 zarar kök-nedenleri düzeltmesi (2026-12-05), plan §1:
       satır [m_high, m_low, m_open] = [r[2], r[3], r[1]]
       (mark mumlarından hacim OKUNMAZ — yalnız OHLC; K3 tetikleyicisi)
 
-Kalite kuralları (ihlal → sembol ELENİR, .EXCLUDED.json; uydurma yok):
+Kalite kuralları (2026-12-06 §3 REVİZYONU — evren elemesi KALDIRILDI):
   - ts 4h ızgarasına hizalı, duplicate yok, kendi segmentinde delik yok
   - OHLC tutarlılığı: high ≥ max(open, close), low ≤ min(open, close),
     tüm değerler pozitif-sonlu (NaN/inf fail-closed)
+  - YAPISAL ihlal → sembol ELENİR (.EXCLUDED.json; uydurma yok)
+  - KALDIRILDI (point-in-time düzeltmesi): güncel-anlık-görüntü qv24h
+    elemesi ve MIN_HISTORY_BARS=410 evren şartı. Hacim/likidite filtresi
+    YALNIZCA replay KARAR ANINDA uygulanır (brain_replay.
+    liquidity_point_in_time — dondurulmuş kural). Yetersiz geçmişli
+    semboller KATALOĞDA KALIR (barlar korunur; warm-up durumu ayrı
+    kaydedilir; yeterli geçmiş oluşunca karar motoruna girer).
   - ÇAPRAZ HİZALAMA (ayrı rapor; eleme DEĞİL): mark ts kümesi ≡ sözleşme
     ts kümesi (sembol başına). Fark varsa sembol K3 için PARTIAL işlenir
     (brain_replay k3_partial=1) — veri hariç tutulmaz, uydurulmaz.
 
 Mevcut data/klines_4h/ (close-only) DOKUNULMAZ — önceki koşuların
-yeniden-üretilebilirliği korunur.
+yeniden-üretilebilirliği korunur. Eski (qv/410 filtreli) çıktı dizinleri
+de DOKUNULMAZ; yeni toplama --out-dir ile SÜRÜMLÜ dizine yazılır
+(öntanımlı: klines_4h_ohlc_v2 / klines_4h_mark_v2). Her sembol için
+katalog kaydı: bar sayısı, ilk/son ts, sha256, warm-up durumu.
 
 Public endpoint'ler (API key GEREKMEZ). Rate-limit: X-MBX-USED-WEIGHT-1M
 izlenir; 2000'i geçince soğuma. Yeniden başlatılabilir (dosya varsa
@@ -27,11 +37,14 @@ atlanır; --force ile ezilir).
 Kullanım:
   python3 collect_ohlc_mark_20261205.py --target both
   python3 collect_ohlc_mark_20261205.py --target mark --symbol BTCUSDT
+  python3 collect_ohlc_mark_20261205.py --target ohlc \\
+      --out-dir /yol/data/klines_4h_ohlc_v2
   python3 collect_ohlc_mark_20261205.py --cross-check   # hizalama raporu
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -47,9 +60,15 @@ OHLC_DIR = os.path.join(ROOT, "data", "klines_4h_ohlc")
 MARK_DIR = os.path.join(ROOT, "data", "klines_4h_mark")
 LOG = os.path.join(ROOT, "logs", "collect_ohlc_mark.log")
 
-# protokol eligibility sabitleri (collect_klines.py ile birebir)
-MIN_HISTORY_BARS = 410
-MIN_QV24H_USDT = 5_000_000
+# Sürüm 2 (2026-12-06 §3+§7): evren elemesi KALDIRILDI — tüm geçmiş
+# toplanır, kalite/katalog AYRI raporlanır; eski dizinler DOKUNULMAZ.
+OHLC_DIR_V2 = os.path.join(ROOT, "data", "klines_4h_ohlc_v2")
+MARK_DIR_V2 = os.path.join(ROOT, "data", "klines_4h_mark_v2")
+
+# warm-up EŞİĞİ (eleme DEĞİL — katalog bayrağı): üretim KLINES_LIMIT.
+# Bir sembol bu kadar KAPALI bar bağlamdan sonra karar motoruna girer
+# (brain_replay ReplayEngine.run guard'ı ile aynı kavram).
+WARMUP_BARS = 410
 WEIGHT_COOL_MS = 60_000
 WEIGHT_CEILING = 2000
 SLEEP_MS = 150
@@ -218,44 +237,83 @@ def quality_check(symbol, bars, n_fields):
         if h < max(o, c if c is not None else o) or \
                 l > min(o, c if c is not None else o):
             return False, f"ohlc_tutarsiz_{ts}", len(ts_list), []
-    if len(ts_list) < MIN_HISTORY_BARS:
-        return False, f"bar_sayisi_{len(ts_list)}", len(ts_list), []
-    if n_fields == 6:
-        # likidite kuralı (yalnız sözleşme — mark'ta hacim YOK):
-        # son 6 kapanmış barın quote-volume toplamı (collect_klines ile
-        # birebir; uydurma yok)
-        qv24 = sum(bars[ts][2] for ts in ts_list[-6:])
-        if qv24 < MIN_QV24H_USDT:
-            return False, f"qv24h_alt_{qv24:.0f}", len(ts_list), []
+    # 2026-12-06 §3: MIN_HISTORY_BARS=410 evren şartı KALDIRILDI —
+    # yetersiz geçmiş ELEME DEĞİLDİR; katalogda warm-up bayrağı olarak
+    # taşınır (koleksiyon evreni ≠ aday-hazır evren). qv24h elemesi de
+    # KALDIRILDI (likidite = replay karar-anı kuralı, brain_replay).
     return True, "OK", len(ts_list), []
 
 
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _catalog_entry(path, n_bars, ts_list, *, excluded_reason=None):
+    """Katalog kaydı: bar sayısı, ilk/son ts, sha256, warm-up durumu.
+    warmup_ready=False sembol ELENMEZ — yalnız 'henüz karar motoruna
+    giremez' demektir (koleksiyon evreni ≠ aday-hazır evren)."""
+    e = {"n_bars": n_bars,
+         "first_ts": ts_list[0] if ts_list else None,
+         "last_ts": ts_list[-1] if ts_list else None,
+         "warmup_ready": n_bars >= WARMUP_BARS,
+         "sha256": _sha256_file(path) if os.path.exists(path) else None}
+    if excluded_reason:
+        e["excluded_reason"] = excluded_reason
+    return e
+
+
 def collect(target, args, rest):
-    """Bir hedefi (ohlc/mark) topla. Kalite GEÇENLER yazılır."""
-    out_dir = OHLC_DIR if target == "ohlc" else MARK_DIR
+    """Bir hedefi (ohlc/mark) topla. YAPISAL kalite geçenLER yazılır;
+    hacim/geçmiş-süresi elemesi YOKTUR (2026-12-06 §3)."""
+    default_dir = OHLC_DIR_V2 if target == "ohlc" else MARK_DIR_V2
+    out_dir = args.out_dir or default_dir
     n_fields = 6 if target == "ohlc" else 3
     fetcher = fetch_contract_ohlc if target == "ohlc" else fetch_mark_ohlc
     os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
     universe = eligible_universe(rest)
     if args.symbol:
         want = set(args.symbol)
         universe = [u for u in universe if u["symbol"] in want]
     if args.limit:
         universe = universe[:args.limit]
-    log(f"[{target}] evren: {len(universe)} sembol")
-    stats = {"ok": 0, "excluded": [], "fetch_error": []}
+    log(f"[{target}] evren: {len(universe)} sembol (qv/410 ELEMESİ YOK; "
+        f"çıktı: {out_dir})")
+    stats = {"ok": 0, "excluded": [], "fetch_error": [],
+             "out_dir": out_dir, "catalog": {}}
     for i, u in enumerate(universe):
         sym = u["symbol"]
         path = os.path.join(out_dir, f"{sym}.json")
         if os.path.exists(path) and not args.force:
+            # var-dosya atlama ARTIK DOĞRULAMALI (Görev C ok=482 hatası:
+            # yarıda kesilen koşuda var dosyalar kontrolsüz 'ok' sayılıyordu)
+            with open(path) as f:
+                raw = json.load(f)
+            bars = {int(ts): v for ts, v in raw.items()}
+            ok, reason, n, gaps = quality_check(sym, bars, n_fields)
+            if not ok:
+                stats["excluded"].append({"symbol": sym, "reason": reason,
+                                          "n_bars": n})
+                log(f"[{target}] {sym}: var dosya YAPISAL ihlal "
+                    f"{reason} — ELENDİ")
+                continue
             stats["ok"] += 1
+            stats["catalog"][sym] = _catalog_entry(
+                path, len(bars), sorted(bars))
             continue
         bars = fetcher(rest, sym)
         if bars is None:
             stats["fetch_error"].append(sym)
             continue
         ok, reason, n, gaps = quality_check(sym, bars, n_fields)
+        ts_list = sorted(bars)
         if not ok:
+            # yalnız YAPISAL ihlal eler (hizasız/delikli/geçersiz OHLC);
+            # qv24h / bar_sayisi artık eleme DEĞİLDİR
             stats["excluded"].append({"symbol": sym, "reason": reason,
                                       "n_bars": n})
             log(f"[{target}][{i+1}/{len(universe)}] {sym}: ELENDİ "
@@ -268,6 +326,10 @@ def collect(target, args, rest):
         with open(path, "w") as f:
             json.dump({str(ts): v for ts, v in sorted(bars.items())}, f)
         stats["ok"] += 1
+        stats["catalog"][sym] = _catalog_entry(path, len(ts_list), ts_list)
+        if not stats["catalog"][sym]["warmup_ready"]:
+            log(f"[{target}] {sym}: warm-up DIŞI (n={len(ts_list)}<"
+                f"{WARMUP_BARS}) — katalogda KALIR (eleme değil)")
         if (i + 1) % 25 == 0:
             log(f"[{target}][{i+1}/{len(universe)}] ilerledi — "
                 f"ok={stats['ok']} excluded={len(stats['excluded'])} "
@@ -277,36 +339,51 @@ def collect(target, args, rest):
     with open(os.path.join(ROOT, "logs",
                            f"collect_{target}_stats.json"), "w") as f:
         json.dump(stats, f, indent=1)
+    # katalog: koleksiyon evreninin kalite/warm-up dökümü (§3 — veri
+    # kalitesi AYRI raporlanır; aday-hazırlık replay karar-anında ölçülür)
+    with open(os.path.join(out_dir, "_catalog.json"), "w") as f:
+        json.dump({"target": target, "warmup_bars": WARMUP_BARS,
+                   "n_ok": stats["ok"],
+                   "n_excluded": len(stats["excluded"]),
+                   "n_fetch_error": len(stats["fetch_error"]),
+                   "symbols": stats["catalog"]}, f, indent=1, sort_keys=True)
+    n_warm = sum(1 for c in stats["catalog"].values()
+                 if not c["warmup_ready"])
     log(f"[{target}] BİTTİ: ok={stats['ok']} "
         f"excluded={len(stats['excluded'])} "
-        f"fetch_error={len(stats['fetch_error'])}")
+        f"fetch_error={len(stats['fetch_error'])} "
+        f"warmup_disi={n_warm}")
     return stats
 
 
-def cross_check():
+def cross_check(ohlc_dir=None, mark_dir=None, report_name=None):
     """Çapraz hizalama: mark ts ≡ sözleşme ts (sembol başına).
 
     Farklılık → sembol K3 PARTIAL (eleme değil); rapor
     logs/cross_alignment.json'e yazılır. Kapsama oranı = mark/sözleşme
     bar oranı — %100 altı K3 PARTIAL hükmünün temelidir (plan §1.4).
+    Öntanımlı dizinler v2 (sürümlü); eski dizinler açıkça geçirilebilir.
     """
-    if not os.path.isdir(OHLC_DIR) or not os.path.isdir(MARK_DIR):
+    ohlc_dir = ohlc_dir or OHLC_DIR_V2
+    mark_dir = mark_dir or MARK_DIR_V2
+    if not os.path.isdir(ohlc_dir) or not os.path.isdir(mark_dir):
         log("cross-check: OHLC veya mark dizini yok — önce toplayın")
         sys.exit(2)
-    ohlc_syms = {f[:-5] for f in os.listdir(OHLC_DIR)
+    ohlc_syms = {f[:-5] for f in os.listdir(ohlc_dir)
                  if f.endswith(".json") and not f.endswith(".EXCLUDED.json")}
-    mark_syms = {f[:-5] for f in os.listdir(MARK_DIR)
+    mark_syms = {f[:-5] for f in os.listdir(mark_dir)
                  if f.endswith(".json") and not f.endswith(".EXCLUDED.json")}
     common = sorted(ohlc_syms & mark_syms)
-    report = {"n_ohlc": len(ohlc_syms), "n_mark": len(mark_syms),
+    report = {"ohlc_dir": ohlc_dir, "mark_dir": mark_dir,
+              "n_ohlc": len(ohlc_syms), "n_mark": len(mark_syms),
               "n_common": len(common),
               "mark_only": sorted(mark_syms - ohlc_syms),
               "ohlc_only": sorted(ohlc_syms - mark_syms),
               "partial": [], "full": 0}
     for sym in common:
-        with open(os.path.join(OHLC_DIR, f"{sym}.json")) as f:
+        with open(os.path.join(ohlc_dir, f"{sym}.json")) as f:
             c_ts = set(json.load(f))
-        with open(os.path.join(MARK_DIR, f"{sym}.json")) as f:
+        with open(os.path.join(mark_dir, f"{sym}.json")) as f:
             m_ts = set(json.load(f))
         missing_mark = sorted(c_ts - m_ts)
         missing_contract = sorted(m_ts - c_ts)
@@ -329,13 +406,12 @@ def cross_check():
         "mark_coverage_mean": (
             round(sum(p["coverage_ratio"] for p in report["partial"])
                   / n_partial, 6) if n_partial else None)}
-    with open(os.path.join(ROOT, "logs", "cross_alignment.json"),
-              "w") as f:
+    rpt = report_name or "cross_alignment.json"
+    with open(os.path.join(ROOT, "logs", rpt), "w") as f:
         json.dump(report, f, indent=1)
     log(f"cross-check: tam={report['full']} partial={n_partial} "
         f"mark_only={len(report['mark_only'])} "
-        f"ohlc_only={len(report['ohlc_only'])} — "
-        f"logs/cross_alignment.json")
+        f"ohlc_only={len(report['ohlc_only'])} — logs/{rpt}")
 
 
 def main():
@@ -345,13 +421,25 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--symbol", action="append", default=[])
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--out-dir", default=None,
+                    help="sürümlü çıktı dizini (öntanımlı: "
+                         "klines_4h_ohlc_v2 / klines_4h_mark_v2 — eski "
+                         "dizinler DOKUNULMAZ)")
+    ap.add_argument("--ohlc-dir", default=None,
+                    help="cross-check sözleşme dizini")
+    ap.add_argument("--mark-dir", default=None,
+                    help="cross-check mark dizini")
     ap.add_argument("--cross-check", action="store_true",
                     help="yalnızca çapraz hizalama raporu (toplama yok)")
     args = ap.parse_args()
 
     if args.cross_check:
-        cross_check()
+        cross_check(ohlc_dir=args.ohlc_dir, mark_dir=args.mark_dir)
         return
+    if args.target == "both" and args.out_dir:
+        # --out-dir tek hedefe özgüdür; 'both' ayrı dizin ister (ohlc/mark
+        # karışmasın) — sessiz yanlış dizin YOK
+        ap.error("--out-dir yalnız --target ohlc|mark ile kullanılır")
     rest = Rest()
     if args.target in ("ohlc", "both"):
         collect("ohlc", args, rest)
