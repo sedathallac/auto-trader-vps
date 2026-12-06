@@ -6,7 +6,97 @@
     "secondary_correction": "Benjamini-Hochberg FDR (q=0.05); bagimlilik sorgusu varsa Benjamini-Yekutieli",
     "shrinkage_top_k_rule": "secilen ust-k icin Romano-Wolf eszamanli siniri; k onceden 3 olarak sabitlenir"
   },
-  "amendments": [],
+  "amendments": [
+    {
+      "amendment_id": "A1_LOSS_ROOT_CAUSE_FIX_20261205",
+      "frozen_parameters": {
+        "k1_max_abs_mom_t": 2.0642,
+        "k2_max_vol_reg": 1.8014,
+        "k3_intrabar_sl_enabled": true,
+        "note": "Dogrulama penceresindeki kayiplara bakilarak DEGISITIRILMEZ",
+        "spread_scenario": "base",
+        "stop_sigma_mult": 2.0,
+        "variants_fixed_run": [
+          "V0_PROD_L180",
+          "V4_INTRABAR_ONLY",
+          "V5_FILTERS_ONLY"
+        ],
+        "window_bars": [
+          12000,
+          14868
+        ]
+      },
+      "gates": [
+        "LCB>0 (stationary bootstrap 95 tek taraf)",
+        "DSR>=0.95",
+        "PBO<0.10 (CSCV)",
+        "Romano-Wolf stepdown",
+        "etkin N>=30"
+      ],
+      "gates_unchanged": true,
+      "k1_threshold": {
+        "code": "BR_MOMENTUM_EXHAUSTED",
+        "provenance": "canary_quality_refs.json mom_t[950] = 2.0642096729535884 (1001 nokta quantile; TRAIN <=2023, 8 sembol, kronolojik split; val 2024 / OOS 2025-2026 esik seciminde KULLANILMADI). Katı >; esik degeri KENDISI gecer; koşudan once donduruldu. Kalibrasyon orneklem buyuklugu repoda KAYITLI DEGIL (bilinmeyen; uydurulmaz). 8 sembolluk egitim referansi 482 sembolluk degerlendirme evrenini SINIRLAMAZ (refs yalnizca skor olceklemesini tanimlar). abs(mom_t) simetrisi: kalite modeli |mom_t| yuzdeligini iki yon icin AYNI tablo ile olceker; yon-basli ayri esik icin gerekce yok. LONG ve SHORT ayri raporlanir.",
+        "value": 2.0642
+      },
+      "k2_threshold": {
+        "code": "BR_VOL_TOO_HIGH",
+        "provenance": "canary_quality_refs.json vol_reg[950] = 1.8014319843610167 (1001 nokta quantile; TRAIN <=2023 P95). Katı >; metrik None ise ret YOK (fail-closed). Eski 5/100 USDT sabitleri GUNCEL politika olarak yorumlanMAZ (canary_risk politika alanlari ayri; bu kapı yalniz vol_reg rejim olcutu).",
+        "value": 1.8014
+      },
+      "k3_conservative_intrabar_ordering": "4h OHLC bar-ici olay SIRASINI gostermez. Onceden kayitli muhafazakar varsayim: ayni barda stop teması + flip/SAFE/olumlu kapanis birlikte varsa INTRABAR STOP ONCE isler (borsa stop'u sunucu tarafli ve geri alinamaz); SL cikis barinda funding tahakkuk ETMEZ (flip cikis semantigiyle tutarli). Tetikleyici MARK fiyatı (markPriceKlines), dolgu tahmini SOZLESME fiyati (open/stop); mark yoksa close vekili + k3_partial=1. Mark kapsami < %100 ise K3 hukmu PARTIAL/INSUFFICIENT — K1/K2 sonuclariyla tam strateji basarisi iddiasi kurulamaz.",
+      "machine_changes": {
+        "brain_replay_intrabar_sl": "INTRABAR_SL_ENABLED (V5 override noktasi)",
+        "canary_brain_model_version": "CANARY_BRAIN_v1.1:...+EXH_VOLCAP",
+        "canary_live_changed": false,
+        "pipeline_n_trials_eff_from": "amendments[].n_trials_eff (fallback: in-run)",
+        "risk_limits_changed": false
+      },
+      "n_trials_eff": 14,
+      "n_trials_eff_statement": "Aile = registry T001-T014 = 14 KAYITLI hipotez (LONG/SHORT ayri hipotezler; bagimlilik kanitlanamadi -> konservatif 6 serbestlik). Hic koşulmamis T001-T008 dahil. Registry-oncesi arastirma (BLOK32 esik kalibrasyonu, stop-carpan varyantlari, Gorev 8-13 kesifleri) NITELIKSEL listelenir; 14 bir ALT SINIRDIR ve oyle raporlanir. Motor (pipeline._n_trials_eff) bu alandan okur; alan yoksa in-run gecerli hipotez sayisina duser (kayip serbestlik gizlenemez).",
+      "new_hypotheses": [
+        {
+          "alpha": 0.05,
+          "description": "Momentum-tukenmesi kapisı (K1) kayiplarin onegatif kismini eler; kalis net beklentisi pozitife doner.",
+          "h0": "E[net] <= 0 (K1 sonrasi)",
+          "h1": "E[net] > 0 (K1 sonrasi)",
+          "id": "H6_K1_EXHAUSTION",
+          "test": "H1 ile ayni; aile = n_trials_eff"
+        },
+        {
+          "alpha": 0.05,
+          "description": "Volatilite rejim tavani (K2) yuksek-vol rejim kayiplarini eler; net beklenti pozitif.",
+          "h0": "E[net] <= 0 (K2 sonrasi)",
+          "h1": "E[net] > 0 (K2 sonrasi)",
+          "id": "H7_K2_VOLCAP",
+          "test": "H1 ile ayni"
+        },
+        {
+          "alpha": 0.05,
+          "description": "Intrabar mark-tetiklemeli SL (K3) close-only SL'ye gore kayiplari azaltir (tetik/dolgu ayrimi; ayni pencere karsilastirmasi).",
+          "h0": "E[net_K3] <= E[net_close-only]",
+          "h1": "E[net_K3] > E[net_close-only]",
+          "id": "H8_K3_INTRABAR",
+          "test": "V0 (K1+K2+K3) vs V5 (K1+K2) esit pencere; aile = n_trials_eff"
+        }
+      ],
+      "reason": "Zarar kok-nedenleri duzeltmesi: K1 momentum-tukenmesi kapisı, K2 volatilite rejim tavani, K3 intrabar SL (mark tetikleyici / sozlesme dolgu ayrimi). Kapilar DEGISMEZ; yalnizca RED tarafi genisler (aday uretilemez, sadece eler).",
+      "registered_at_utc": "2026-12-05T23:02:59Z",
+      "registered_by": "fix/loss-root-causes-20261205 (operator onayli duzeltilmis plan v2)",
+      "seen_window_forbidden": [
+        14868,
+        15868
+      ],
+      "sigma_bar_ceiling": "PROPOSED: sigma_bar <= 0.025 mutlak tavan — OPERATOR-PENDING; bu duzeltmede UYGULANMADI (hicbir kod yolunda etkin degil). Eski 50/100/200 sabit limitleri geri YUKLENMEZ.",
+      "validation_calendar_utc": "grid 12000 = ts 1740758400000 = 2025-02-28 16:00 UTC; grid 14868 = ts 1782057600000 = 2026-06-21 16:00 UTC",
+      "validation_label": "VALIDATION_PARTIAL",
+      "validation_overlap_disclosure": "482-sembole replay duzeyinde bakir; ANCAK takvim, BLOK32 kalibrasyon OOS degerlendirmesiyle (8 sembol, 2025-2026 dilimi; LONG 44 / SHORT 50 islem sonucu gorulmus) cakisir. Esik secimi yalniz train+val'den; secim bu pencereden YAPILMAMIS, sonuclar 8/482 sembol icin gorulmus. Niteliksiz VALIDATION_UNSEEN kULLANILMAZ.",
+      "validation_window_bars": [
+        12000,
+        14868
+      ]
+    }
+  ],
   "baselines": [
     {
       "id": "B0_CASH",

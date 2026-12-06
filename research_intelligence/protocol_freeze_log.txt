@@ -1,1 +1,2 @@
 2026-12-03T13:16:50Z	CANARY_TASK12_PROTOCOL_v1	7b7c156e1e9cd51c4379e77a7276645e6e1ba9c507c0b376acf2c244e933389b	research_intelligence/research_protocol_20261203.json	FROZEN (append-only)
+2026-12-05T23:02:59Z	A1_LOSS_ROOT_CAUSE_FIX_20261205	c1a8a7264a8ada2ce12b53a160476d3386daeaa74221fa564e30aab156384642	research_intelligence/research_protocol_20261203.json	AMENDED (append-only; n_trials_eff=14, VALIDATION_PARTIAL, K1/K2/K3)
