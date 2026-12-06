@@ -1,5 +1,6 @@
 {
  "protocol_id": "CANARY_PROTOCOL_V1_POINT_IN_TIME_20261206",
+ "revision": "r2 (Talimat B addendum: 3-bilesenli MME turetimi; dondurma TUTULDU)",
  "status": "DRAFT_FREEZE_HELD",
  "freeze_held_reason": "MME ve mu_alt benimsenmedi (operator karari); guc analizi uyusmazligi Madde 6",
  "date": "2026-12-06",
@@ -67,5 +68,63 @@
   "technical_proposal": "matched random candidate source replacing BrainDecisionSource.fresh_candidates; NOT implemented",
   "blocking": ["MME not adopted", "mu_alt not adopted"]
  },
- "result_labels": "DEVELOPMENT/EXPLORATORY; no PASS/GO or independent OOS success claim"
+ "result_labels": "DEVELOPMENT/EXPLORATORY; no PASS/GO or independent OOS success claim",
+ "addendum_r2_talimat_b_20261206": {
+  "authority": "operator instruction DELIST+RANDOM-ENTRY-HARNESS 2026-12-06 par.8",
+  "status": "PROPOSED_NOT_ADOPTED_FREEZE_STILL_HELD",
+  "pilot_variance": {
+   "n_symbols": 930,
+   "sources": ["klines_4h_ohlc_v2 (517)", "delist_archive_v1/ohlc_4h (413)"],
+   "window_end": "2026-12-05",
+   "sigma_4h_pct_median": 2.4628,
+   "sigma_daily_pct_median": 5.3672,
+   "variance_ratio_6_median": 0.8125,
+   "autocorr_daily_vif": 0.8687,
+   "no_performance_outputs": true,
+   "artifact": "~/canary-realdata-20261205/pipeline_full/pilot_variance_20261206.json"
+  },
+  "MME_three_component_pct_per_trade": {
+   "C1_benchmark": 0.3023,
+   "C2_cost_uncertainty_reserve": 0.4887,
+   "C3_regime_live_margin_PROPOSED": 0.7910,
+   "MME_total": 1.5821,
+   "mu_alt_equals_MME": true,
+   "not_shrunk_to_reduce_N": true,
+   "alternative_50pct_scenario": 0.1512,
+   "daily_frac_per_equity": 9.7836e-06
+  },
+  "power_analysis": {
+   "sigma_trade_pct": 13.4894,
+   "sigma_daily_eq_pct": 0.027645,
+   "required_n_trades": 449.5,
+   "required_n_days": 4288.6,
+   "available_trades_per_variant": 16,
+   "available_window_days": 166.5,
+   "verdict": "INSUFFICIENT_SAMPLE_SIZE"
+  },
+  "calibration_one_shot": {
+   "test_A_null": {"per_hypothesis_FPR": 0.0813, "family_FWER_romano_wolf": 0.0650,
+                    "tolerance": [0.020, 0.085], "note": "FPR near upper bound - small-n bootstrap LCB slightly anti-conservative"},
+   "test_B_power": {"power": 0.880, "target": 0.80},
+   "deterministic_nirengi": "13/13 (3 altyapi testi ilk kosuda test-yardanicisi SQL hatasiyla dustu; duzeltildi, yalniz o uc yeniden kosuldu; Test A/B yeniden kosulMADI)",
+   "logs": "~/canary-realdata-20261205/logs/test_random_entry_calibration_20261206{,_rerun_harness}.log"
+  },
+  "random_entry_capability": {
+   "ready": true,
+   "module": "canary_research.random_entry (commit 56058f3)",
+   "production_chain_unchanged": true,
+   "n_simulations_preset": 5000,
+   "base_seed": 20261206,
+   "discovery_run_started": false,
+   "blocking": ["MME not adopted", "mu_alt not adopted"]
+  },
+  "delist_data": {
+   "downloaded": true,
+   "symbols_ok": 413,
+   "files_checksum_verified": 20221,
+   "types": ["4h klines", "4h markPriceKlines", "fundingRate"],
+   "mark_retry": "2/5 recovered; BNTUSDT/OGUSDT/RIFUSDT genuine segment gaps (PARTIAL)",
+   "internal_gaps_recorded": {"klines_4h_symbols": 18, "mark_4h_symbols": 271}
+  }
+ }
 }

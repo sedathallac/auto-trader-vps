@@ -177,3 +177,79 @@ Benimseme sonrası bu belve append-only dondurulur (Task 12
 protokolündeki gibi hash manifesto + sha256 + imza varsa). Eşikler
 (30/7/5M, 410 warm-up, maliyetler) sonuçlar GÖRÜLDÜKTEN SONRA
 DEĞİŞTİRİLEMEZ; değişiklik yalnız yeni amendment kimliğiyle.
+
+---
+
+# EK r2 — Talimat B §8: üç bileşenli MME türetimi (2026-12-06)
+
+Yetki: operatör talimatı "DELİST VERİLERİ + RANDOM-ENTRY HARNESS +
+MULTI-REGIME ARAŞTIRMA HAZIRLIĞI" §8. Bu ek, §5-§7'deki eski
+tek-sayı önerilerini (0,323 / 0,5 / 1,0) **geçersiz kılmaz** —
+onların yerine üç bileşenli türetimi kaynaklı olarak sunar.
+Durum: **PROPOSED_NOT_ADOPTED — dondurma TUTULDU**.
+
+## r2.1 Girdiler (tümü kanıt dosyalı)
+
+| Girdi | Değer | Kaynak |
+|---|---|---|
+| Pilot σ_4h (sembol havuzu medyanı) | **2,463 %/bar** | pilot_variance (930 sembol: v2 517 + delist 413; pencere sonu 2026-12-05) |
+| Pilot σ_daily (medyan) | 5,367 %/gün | aynı pilot |
+| Varyans oranı VR6 (medyan) | 0,813 | aynı pilot (gün-içi negatif kümelenme) |
+| C1 — benchmark maliyeti | **0,3023 %/işlem** | Görev C V0 ölçülmüş senaryo maliyet medyanı (yapısal alanlar; getiri OKUNMADI) |
+| hold_bars (medyan) | 30 bar | Görev C V0 (yapısal) |
+| trades/day | 0,0721 | Görev C V0 (yapısal; pencere 166,5 gün) |
+| Funding |rate| P90 | 0,0346 %/8h | delist funding arşivi (653.184 gözlem) |
+| σ_trade (türetilmiş) | 13,489 %/işlem | σ_4h × √30 |
+| σ_daily,eq (türetilmiş) | 0,0276 %/gün | Little: √(eşzamanlı)×(notional/E0)×σ_daily |
+| Otokorelasyon VIF (günlük) | 0,869 | pilot ρ₁..ρ₅ (hepsi küçük/negatif) |
+
+## r2.2 Üç bileşenli MME (ÖNERİ — benimsenmedi)
+
+- **C1** benchmark: 0,3023 %/işlem (rastgele-giriş bekleyişi = −maliyet;
+  Görev 11.1 yön-çifti aynası mekanik sonucu)
+- **C2** maliyet belirsizlik rezervi: 0,4887 %/işlem
+  (slippage üst ek +0,12 = 2×(0,18/2−0,03); funding üst 0,5187 =
+  (P90/2)×30 bar − taban 0,15)
+- **C3** rejim/canlı bozulma güvenlik marjı: 0,7910 %/işlem (= C1+C2;
+  ÖNERİ olarak %100 katkı — operatör onayı gerekir)
+- **MME = μ_alt = 1,5821 %/işlem** (N'yi azaltmak için
+  KÜÇÜLTÜLMEDİ — ekonomik anlam: piyasalanabilir en küçük avantaj)
+- ALTERNATİF +%50 maliyet senaryosu: 0,1512 %/işlem (yalnız
+  karşılaştırma için; nihai DEĞİL)
+- Normalizasyon: risk birimi = işlem başına notional yüzdesi; günlük
+  equity getirisi = 9,78×10⁻⁶ /gün (E0 = 3490 USDT)
+
+## r2.3 Güç analizi (güncellenmiş uyuşmazlık)
+
+α=0,05 tek taraf, güç 0,80: gerekli **N ≈ 449,5 işlem** (varyant
+başına; σ_trade 13,489) / **≈ 4288,6 gün** (σ_daily,eq 0,0276, VIF
+0,869). Mevcut pencere: varyant başına 10-16 işlem, 166,5 gün.
+**Verdict: INSUFFICIENT_SAMPLE_SIZE** (§6'daki ~2 büyüklük mertebesi
+uyuşmazlığı SÜRÜYOR; çözüm yolları değişmedi — operatör kararı).
+
+## r2.4 Kalibrasyon kanıtı (Talimat B §7; tek-atış)
+
+Test A (null FPR): hipotez-düzeyi FPR **0,0813** (hedef 0,05; tolerans
+üst 0,085 — SINIRA YAKIN: küçük-n bootstrap LCB hafif
+anti-konservatif; PASS koşulları yorumlanırken dikkate alınmalı),
+aile FWER (Romano-Wolf) **0,0650**. Test B (güç): **0,880** ≥ 0,80.
+Denklik/eşleştirme/determinizm nirengileri: 13/13 (ilk tek-atış
+koşusunda 3 altyapı testi test-yardımcısı SQL hatasıyla düştü; hata
+düzenirken YALNIZ o üçü yeniden koşuldu; Test A/B yeniden
+koşulmadı). Loglar: `~/canary-realdata-20261205/logs/`.
+
+## r2.5 Keşif koşusu yeteneği (güncelleme)
+
+Rastgele-giriş koşumu ARTIK KOD HAZIR: `canary_research.random_entry`
+(matched_pool/schedule/harness; ÜRETİM SimulationExecution zinciri
+DEĞİŞMEDİ — yalnız aday kaynağı değiştirilir; commit 56058f3).
+Monte Carlo koşum sayısı tohumla SABİT (5.000; RandomEntryConfig).
+**Koşu YİNE BAŞLATILMADI** (§11/§12: MME/μ_alt benimsenmeden
+performans keşfi YOK — kalibrasyon muafiyeti dışında).
+
+## r2.6 Delist verisi (güncelleme)
+
+`delisted_data_downloaded`: **true** — 413/413 sembol, 20.221 dosya
+SHA256 VERIFIED (4h klines + 4h mark + funding; borsa-tarafı delikler
+kayıtlı, UYDURMA YOK). SURVIVORSHIP etiketi değişmez; mark yeniden
+denemesi: 2/5 kurtarıldı, 3 gerçek segment deliği (PARTIAL).
