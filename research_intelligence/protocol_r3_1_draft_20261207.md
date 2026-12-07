@@ -85,6 +85,34 @@ HER deneme (keşif geçişi, doğrulama, kalibrasyon/placebo koşumu)
   adjustment_rule_20261207.md`); düzeltme sonrası da yetersizse
   ÜÇÜNCÜ split değişikliği YAPILMAZ.
 
+## r3.1.f PİVOT KURALI (Talimat D §2 A3 — operatör kararı)
+
+KANARY hipotez ailesi (H1 TSMom 180×4h, bu protokol zinciri) için:
+
+1. **İlk keşif geçişi INSUFFICIENT veya FAIL ise KANARY hipotezi
+   KAPATILIR** (r3.4 terk kuralı + aşağıdaki maddeler).
+2. **Kapatılan hipotez; isim, etiket, sembol listesi veya parametre
+   ADI değiştirilerek tekrar AÇILAMAZ.** r3.1.b parmakizi koruması
+   uygulanır: fingerprint eşleşmesi (yalnız isim değişikliği fingerprint
+   DEĞİŞTİRMEZ) trial registry çapraz kontrolünde OTOMATİK RED ile
+   sonuçlanır. Fingerprint farklı olsa bile r3.3 (yaklaşım değişikliği
+   = YENİ hipotez) koşulları geçerlidir: yeni kayıt + yeni protokol
+   sürümü + sayaç sıfırdan + BELGELİ yeni bilgi.
+3. **İkinci keşif geçişi YALNIZCA ilk geçiş PASS ise ve önceden
+   kaydedilmiş AYRI kapsamla başlatılabilir** (r3'teki maks 2 geçiş;
+   ikinci geçişin kapsamı ilk geçişten ÖNCE ya da en geç ikinci
+   geçişin başında yazılı olarak kaydedilir — fingerprint + scope). 
+4. **İlk geçiş FAIL veya INSUFFICIENT ise ikinci geçiş OTOMATİK
+   başlatılamaz** — ikinci geçiş için ayrıca operatör yazılı kararı
+   gerekir ve 3. madde koşulu (ilk PASS) ancak o zaman doğar.
+5. **PASS canlı işlem yetkisi VERMEZ** (r3.1.d ile aynı derecede
+   bağlayıcı): yalnız sonraki araştırma aşaması önerisi.
+
+Yeni hipotez aileleri için KAYIT ŞABLONLARI: 
+`hypothesis_templates_20261207.md` (yavaş trend takibi + carry —
+YALNIZ şablon; uygulama/backtest YOKTUR; doldurma = yeni protokol
+sürümü + operatör onayı).
+
 ## r3.1.e Dondurma durumu
 
 **DONDURULMADI.** Bu düzeltmeler dahi operatör onayıyla donar.
