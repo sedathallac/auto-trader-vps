@@ -57,6 +57,7 @@ from canary_brain import (
     TAKER_FEE_PCT,
     BrainScanner,
     calibration_confidence,
+    calibration_embedded_cost_pct,
     gate_market_data,
     roundtrip_cost_pct,
     slippage_estimate_pct,
@@ -190,10 +191,16 @@ class NonfiniteSizingTests(unittest.TestCase):
 class CostGateDecisionTests(unittest.TestCase):
 
     def test_r1_r2_return_below_costs_red(self):
-        # R1+R2: SHORT beklenti 0.989; funding %0.02/8h → maliyet ~1.78
-        # → net < 0 → RED, neden görünür (maliyet hesaba katılmadan pozitif
-        # sinyal İLAN EDİLMEZ).
-        g = _gate(premium=dict(PREMIUM_OK, lastFundingRate="0.0002"))
+        # R1+R2 (Görev 9 tek-düşürme sözleşmesine güncellendi — C1 teşhis
+        # #5): kalibrasyon beklentisi NET tabanlıdır (embedded = 0.971
+        # zaten düşülmüş); yalnız sembol maliyetinin AŞAN kısmı düşer.
+        # SHORT beklenti 0.989; funding %0.03/8h → costs = 0.16 +
+        # 162.2×0.015 = 2.593 → excess = 2.593 − 0.971 = 1.622 →
+        # net = 0.989 − 1.622 = −0.633 → RED, neden görünür (maliyet
+        # hesaba katılmadan pozitif sinyal İLAN EDİLMEZ).
+        # NOT: eski fixture rate=0.0002 bu sözleşmede bilinçli CANDIDATE
+        # üretir (excess=0.811 → net=+0.178) — o yol r3/r4 kapsamında.
+        g = _gate(premium=dict(PREMIUM_OK, lastFundingRate="0.0003"))
         r = BrainScanner().evaluate(
             "AAAUSDT", -1, cycle_id=1, now_ms=NOW, gate=g,
             quality=_quality(-1), warm=True, sigma_bar=0.02, momentum=-0.05)
@@ -201,6 +208,7 @@ class CostGateDecisionTests(unittest.TestCase):
         self.assertTrue(any(x.startswith(BR_COSTS_EXCEED_EXPECTED_EDGE)
                             for x in r.rejection_reasons))
         self.assertLessEqual(r.expected_net_return_pct, 0)
+        self.assertAlmostEqual(r.expected_net_return_pct, -0.633, places=3)
 
     def test_r3_statistically_weak_positive_is_candidate_current_policy(self):
         # R3: net pozitif AMA istatistiksel kanıt yetersiz (CI sıfırı
@@ -226,7 +234,9 @@ class CostGateDecisionTests(unittest.TestCase):
         self.assertIn(COST_BASIS_NOTE, r.notes)
 
     def test_notes_absent_on_rejected(self):
-        g = _gate(premium=dict(PREMIUM_OK, lastFundingRate="0.0002"))
+        # C1 teşhis #6: fixture r1/r2 ile aynı TEK-düşürme sözleşmesine
+        # güncellendi (rate=0.0003 → RED) — REJECTED kararda notes == ().
+        g = _gate(premium=dict(PREMIUM_OK, lastFundingRate="0.0003"))
         r = BrainScanner().evaluate(
             "AAAUSDT", -1, cycle_id=1, now_ms=NOW, gate=g,
             quality=_quality(-1), warm=True, sigma_bar=0.02, momentum=-0.05)
@@ -285,11 +295,16 @@ class UnitConversionTests(unittest.TestCase):
         self.assertAlmostEqual(2 * TAKER_FEE_PCT, 0.10, places=12)
 
     def test_r9_huma_production_example_reproduced(self):
-        # ÜRETİM KANITI (Aşama 4, cycle 45 HUMA SHORT, 2026-12-04):
+        # ÜRETİM KANITI (Aşama 4, cycle 45 HUMA SHORT, 2026-12-04) —
+        # Görev 9 TEK-düşürme sözleşmesine güncellendi (C1 teşhis #7):
         # spread %0.0152, rate −7.431e-05, hold 162.2 bar →
         # costs = 2×(0.05+0.03) + 162.2×0.005 = 0.971
-        # net   = 0.989 − 0.971 = +0.018 → CANDIDATE (mevcut politika;
-        # yapısal marj sorunu §rapor — operatör kararı).
+        # embedded (kalibrasyona gömülü) = aynı formül = 0.971 →
+        # excess = 0 → net = gross = 0.989 → CANDIDATE.
+        # (Eski beklenti +0.018 = 0.989 − 0.971 çifte-düşürmeydi; Görev 8
+        # §5 bunu S4 çifte-maliyet hatası olarak kanıtladı.)
+        # 'expected_net_return_pct' = kalibrasyon-NET beklenti − aşan
+        # maliyet (COST_BASIS_NOTE) — 'brüt − tüm maliyetler' DEĞİLDİR.
         book = {"symbol": "HUMAUSDT", "bidPrice": "99.9924",
                 "askPrice": "100.0076"}
         g = _gate(book=book,
@@ -298,13 +313,15 @@ class UnitConversionTests(unittest.TestCase):
         self.assertAlmostEqual(g.spread_pct, 0.0152, places=6)
         costs = roundtrip_cost_pct(g.spread_pct, g.last_funding_rate, 162.2)
         self.assertAlmostEqual(costs, 0.971, places=3)
+        embedded = calibration_embedded_cost_pct(162.2)
+        self.assertAlmostEqual(embedded, 0.971, places=3)
         r = BrainScanner().evaluate(
             "HUMAUSDT", -1, cycle_id=1, now_ms=NOW, gate=g,
             quality=_quality(-1), warm=True, sigma_bar=0.02, momentum=-0.05)
         self.assertEqual(r.decision, DECISION_CANDIDATE)
         self.assertAlmostEqual(r.expected_transaction_costs_pct, 0.971,
                                places=3)
-        self.assertAlmostEqual(r.expected_net_return_pct, 0.018, places=3)
+        self.assertAlmostEqual(r.expected_net_return_pct, 0.989, places=3)
 
     def test_r10_direction_symmetry(self):
         # R10: aynı piyasa verisiyle iki yönün MALİYET matematiği aynı;
@@ -320,11 +337,14 @@ class UnitConversionTests(unittest.TestCase):
                                roundtrip_cost_pct(0.02, 0.0001, 100.0))
 
     def test_r11_double_cost_contract(self):
-        # R11: S4 sözleşmesi KORUNUR (bilinçli, operatör tekilleştirme
-        # kararı bekler): kalibrasyon beklentisi NET tabanlıdır ve evaluate
-        # TAM OLARAK BİR KEZ sembol maliyetlerini düşer (net = gross −
-        # costs). ÜÇÜNCÜ bir düşürme YOKTUR (adapter/execution katmanı
-        # yeniden hesaplamaz — aşağıda).
+        # R11 (Görev 9 sonrası TEK-düşürme sözleşmesine güncellendi — C1
+        # teşhis #8; test ADI tarihseldir): kalibrasyon beklentisi NET
+        # tabanlıdır (maliyetlerin gömülü varsayımı ZATEN düşülmüş) ve
+        # evaluate yalnız sembol maliyetinin gömülüyü AŞAN kısmını TAM
+        # OLARAK BİR KEZ düşer: net = gross − round(max(0, costs −
+        # embedded), …). excess < 0 geri EKLENMEZ (icat edge yok).
+        # ÜÇÜNCÜ bir düşürme YOKTUR (adapter/execution katmanı yeniden
+        # hesaplamaz — aşağıda).
         self.assertEqual(CALIBRATION_RETURN_BASIS, "NET_OF_COSTS")
         g = _gate(book={"symbol": "AAAUSDT", "bidPrice": "99.9924",
                         "askPrice": "100.0076"},
@@ -333,12 +353,14 @@ class UnitConversionTests(unittest.TestCase):
             "AAAUSDT", -1, cycle_id=1, now_ms=NOW, gate=g,
             quality=_quality(-1), warm=True, sigma_bar=0.02, momentum=-0.05)
         costs = roundtrip_cost_pct(g.spread_pct, g.last_funding_rate, 162.2)
+        embedded = calibration_embedded_cost_pct(162.2)
         self.assertAlmostEqual(
             r.expected_gross_return_pct,
             CALIBRATION_8SYM[-1]["oos_expectancy_pct"], places=4)
         self.assertAlmostEqual(r.expected_net_return_pct,
                                round(CALIBRATION_8SYM[-1]
-                                     ["oos_expectancy_pct"] - costs, 4),
+                                     ["oos_expectancy_pct"]
+                                     - max(0.0, costs - embedded), 4),
                                places=4)
         # kayıtta taban açıkça etiketli (yanlış okumayı engeller):
         self.assertIn(COST_BASIS_NOTE, r.notes)
