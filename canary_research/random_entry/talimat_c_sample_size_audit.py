@@ -64,6 +64,13 @@ def main():
 
     sig_daily_frac = sig_daily_pct / 100.0
 
+    # ---- Talimat C Aşama 2 §3: VIF kuralı -------------------------------
+    # Negatif otokorelasyon örneklem ihtiyacını i.i.d. altına İNDİREMEZ:
+    # senaryo hesapları VIF_used = max(1.0, VIF_raw) ile; nihai güç ve
+    # örneklem planlamasının BİRİNCİL yöntemi zaman-blok + kesit bağımlılığı
+    # koruyan blok-bootstrap simülasyonudur (bu analiz ikincildir).
+    vif_used = max(1.0, vif)
+
     # ---- §1: eski hesabın yeniden üretimi (formül DEĞİŞTİRİLMEDİ) -------
     # mme_mu_alt.py L198-200: mu_trade_pct = mme_pct_per_trade
     #   → δ_kullanılan = μ_alt − 0 = MME  (boş hipotez μ=0)
@@ -96,7 +103,7 @@ def main():
         d_trade = delta_pct
         d_daily = delta_pct * r
         n_tr = n_required(sig_trade, d_trade)
-        n_dy = n_required(sig_daily_frac, d_daily, vif)
+        n_dy = n_required(sig_daily_frac, d_daily, vif_used)
         scenarios.append({
             "scenario": name,
             "delta_pct_per_trade": round(delta_pct, 4),
@@ -129,7 +136,8 @@ def main():
                        "δ senaryoları (PROPOSED; MME/μ_alt benimsenmedi)",
         "inputs": {"mme_json": args.mme_json,
                    "z_alpha": Z_ALPHA, "z_beta": Z_BETA,
-                   "vif": vif, "trades_per_day": trades_per_day,
+                   "vif_raw": vif, "vif_used": vif_used,
+                   "trades_per_day": trades_per_day,
                    "window_days": window_days,
                    "available_trades_per_variant": avail_trades},
         "section1_formula_audit": {

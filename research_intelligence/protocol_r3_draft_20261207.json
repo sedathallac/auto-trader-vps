@@ -1,0 +1,61 @@
+{
+  "protocol_id": "CANARY-protocol-r3-DRAFT",
+  "date": "2026-12-07",
+  "status": "DRAFT_NOT_FROZEN",
+  "authority": "operator instruction Talimat C Stage 2 (2026-12-07)",
+  "supersedes": [],
+  "builds_on": [
+    "research_intelligence/protocol_v1_pointintime_20261206.md (+EK r2, UNMODIFIED)"
+  ],
+  "two_pass_rule": {
+    "max_exploration_passes_per_hypothesis_family": 2,
+    "scope_predeclaration_required": true,
+    "third_pass_rescue": "FORBIDDEN",
+    "pass_1_data": "dev core only (dev symbols x dev period)",
+    "final_holdout_access": "operator-approved final validation only, single shot"
+  },
+  "post_result_immutables": [
+    "MME", "mu_alt", "delta", "family_alpha", "tolerances",
+    "holdout_split", "thresholds", "variant_list", "window",
+    "sample_size_target"
+  ],
+  "approach_change_rule": {
+    "is_new_hypothesis": true,
+    "requires": [
+      "new trial registry entry",
+      "new protocol version pre-registration",
+      "pass counter restart"
+    ],
+    "prior_passes_count_toward_final_validation": false
+  },
+  "abandonment_rule": {
+    "conditions": [
+      "pass 2: strategy not distinguishable from matched random-entry empirical null (Holm-adjusted p > family alpha)",
+      "no delta scenario has attainable required sample size (INSUFFICIENT persists)",
+      "third parameter adjustment on same data without new information"
+    ],
+    "insufficient_is_not_pass": true,
+    "insufficient_verdict": "CANNOT_DECIDE only; never evidence of edge or no-edge",
+    "reopen_only_via": "new hypothesis + new protocol version"
+  },
+  "stage2_designs_referenced": {
+    "mme_methodology": "PROPOSED_NOT_ADOPTED — MME = Benchmark Hurdle + C2 + Safety Margin; C1 not double-counted; benchmark alternatives compared on same initial equity + daily net return metric",
+    "validation_layers": "Layer A signal-level event-study + Layer B portfolio-level; signal-positive != portfolio PASS",
+    "dev_holdout_split": "dev_holdout_split_manifest_20261207.json — Option 2 (intersection final holdout) RECOMMENDED; PROPOSED_NOT_FROZEN",
+    "signal_counting": "FORBIDDEN until operator approves the split"
+  },
+  "test_a_v2_evidence": {
+    "validation_fwer": 0.0472,
+    "wilson95_upper": 0.0491,
+    "date": "2026-12-07",
+    "single_shot": true,
+    "log": "~/canary-realdata-20261205/logs/test_family_fwer_calibration_20261207.log"
+  },
+  "freeze_state": {
+    "frozen": false,
+    "mme_mu_alt_adopted": false,
+    "split_approved": false,
+    "exploration_run_started": false,
+    "live_orders": "CLOSED (5 conditions + written approval, spec v2.0)"
+  }
+}
