@@ -46,8 +46,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tests.blok28_1_fake import FakeClock, FakeExchange, T0, make_canary, \
-    prime
+from tests.blok28_1_fake import FakeClock, FakeExchange, T0, \
+    grant_entry_auth, make_canary, prime
 
 H = 3600_000                    # saat (ms) — bar_ts ofsetleri için
 
@@ -89,6 +89,25 @@ def _make_child_canary(db_path, log_dir, ex):
                     filters=ex.filters, liq_model=liq,
                     clock_ms=ex._clock, log_dir=log_dir,
                     entry_policy=cq.ENTRY_POLICY_FLIP_ONLY)
+    # AŞAMA 5.5 R2 (C1 teşhis #9-#11, kapanış düzeltmesi): grant
+    # süreç-ÖRNEĞİNE bağlıdır ve entry_auth_state TABLOSU SİNGLETON'dur
+    # (tek satır — grant_entry_auth DELETE+INSERT yazar). Üç çocuk her
+    # biri KENDİ örneğine grant yazsa yalnız SON yazan geçerli olur;
+    # diğer ikisi INSTANCE_MISMATCH ile bloklanır ve test ASIL amacına
+    # (slot yarışı) HİÇ ulaşamaz (koşulsal kanıt: C1 kapanış §3.3 debug
+    # koşumu — 1 FILLED + 2 auth-ret; üretim doğru, test tasarımı
+    # uyumsuz). Bu testin AMACI yetki DEĞİL, flock altında cap=2 SLOT
+    # ATOMİKLİĞİDİR; yetki-instance bağlaması sözleşmesi
+    # test_entry_auth_5_5_20261204.py:289-291'de AYRICA kanıtlanır.
+    # Fixture bu yüzden üç çocuğun örnek kimliğini PAYLAŞTIRIR: gerçek
+    # kurulum + gerçek grant yolu + status()'un TAM doğrulama zinciri
+    # (HMAC + instance + TTL) aynen işletilir; yalnızca instance DEĞERİ
+    # ortak sabitlenir — üç süreç aynı yarışta kapıdan geçer ve ölçülen
+    # yeniden entry_gate flock + OPERATIONAL_POSITION_CAP olur.
+    shared_inst = "mp-two-slot-fixture-shared-instance"
+    lc._process_instance = shared_inst
+    lc._set_state("entry_auth_instance", shared_inst)
+    grant_entry_auth(lc)
     return lc, ex
 
 
