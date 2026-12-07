@@ -298,8 +298,15 @@ def main():
     def periods_for(cell_name):
         """(symbol, (ts, close, qv, p_start, p_end)) üreteci."""
         cell = cells[cell_name]
-        syms = cell["symbols"] if "symbols" in cell else \
-            list(cell["per_symbol"].keys())
+        if "symbols" in cell:
+            syms = cell["symbols"]
+        elif "per_symbol" in cell:
+            syms = list(cell["per_symbol"].keys())
+        else:
+            # diagnostic_secondary_time: dev_core'un sembolleri,
+            # holdout DÖNEMİyle (rol tanımı; manifest sembol listesini
+            # tekrar taşımaz)
+            syms = cells["dev_core"]["symbols"]
         for s in syms:
             loaded = load_symbol(s)
             if loaded is None:
