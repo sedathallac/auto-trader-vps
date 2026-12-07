@@ -1,0 +1,38 @@
+{
+ "ok": 2,
+ "excluded": [
+  {
+   "symbol": "BNTUSDT",
+   "reason": "delikli_segment",
+   "n_bars": 10660
+  },
+  {
+   "symbol": "RIFUSDT",
+   "reason": "delikli_segment",
+   "n_bars": 7352
+  },
+  {
+   "symbol": "OGUSDT",
+   "reason": "delikli_segment",
+   "n_bars": 4117
+  }
+ ],
+ "fetch_error": [],
+ "out_dir": "/home/reisfurkan/canary-pointintime-20261206/research_intelligence/realdata_tools/data/klines_4h_mark_v2",
+ "catalog": {
+  "CTUSDT": {
+   "n_bars": 398,
+   "first_ts": 1790827200000,
+   "last_ts": 1796544000000,
+   "warmup_ready": false,
+   "sha256": "f3117314fe6cc5bccf1a901ddfd460922d406ae4ff9fdb28e609de5f6de2adfa"
+  },
+  "PREDICTUSDT": {
+   "n_bars": 254,
+   "first_ts": 1792900800000,
+   "last_ts": 1796544000000,
+   "warmup_ready": false,
+   "sha256": "cd809794476a08292c7e2d423926a9dbfd9e9a0ec09fee37ce57d83f250d7893"
+  }
+ }
+}
