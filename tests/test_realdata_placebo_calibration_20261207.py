@@ -152,6 +152,10 @@ def symbol_slots(ts, close, qv, counters):
     valid = counts == 6                       # 6 tamamlanmış bar
     vd = uniq[valid]
     vq = qvsum[valid]
+    # yalnız dev dönemi günleri (dev-sonu SONRASI günler yuva olamaz;
+    # sayaçlar da yalnız dev günlerini saysın — holdout dokunulmaz)
+    in_dev = vd * DAY_MS <= DEV_END_MS
+    vd, vq = vd[in_dev], vq[in_dev]
     n = len(vd)
     if n == 0:
         return []
