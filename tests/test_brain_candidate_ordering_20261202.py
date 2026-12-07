@@ -96,6 +96,24 @@ class OrderingBase(unittest.TestCase):
         make_brain_db(self.brain_path, records)
 
     def _tick(self):
+        """Beyin tıkı — AŞAMA 5.5 (R8) saat uyumu (test_brain_primary
+        `_brain_tick` deseni, commit 28327af; bu dosya o güncellemede
+        atlanmıştı — C1 teşhis #1-#4 kök nedeni).
+
+        Beyin kayıtları ts=NOW ile yazılır; karar saati NOW'a dek
+        ilerletilir (idempotent — gelecek-dated kayıt BA_CLOCK_FUTURE
+        RED, fail-closed; üretim davranışı DEĞİŞMEDİ). FakeExchange
+        piyasa damgaları atlamayla birlikte tazelenir (mark >30s
+        blocker tetiklenmesin) ve risk döngüsü premium_index'ten
+        doldurulur."""
+        if self.clock() < NOW:
+            self.clock.advance(NOW - self.clock())
+        for s in list(self.ex.mark_ts):
+            self.ex.mark_ts[s] = self.clock()
+        self.ex.book_ticker_time = {}
+        for r in self.ex.premium_index():
+            self.lc.rm.update_mark(r["symbol"], float(r["markPrice"]),
+                                   int(r["time"]))
         return self.lc.strategy_tick(now_ms=self.clock())
 
     def _orders_log(self):
