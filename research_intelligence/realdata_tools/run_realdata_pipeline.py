@@ -34,8 +34,11 @@ import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_REPO = "/home/reisfurkan/canary-lossfix-20261205"
-KLINES_DIR = os.path.join(ROOT, "data", "klines_4h_ohlc")
-MARK_DIR = os.path.join(ROOT, "data", "klines_4h_mark")
+# P2-C düzeltmesi: öntanımlılar v1 (eski, qv/410 ELEMELİ, DOKUNULMAZ)
+# dizinlerden SÜRÜMLÜ v2 dizinlerine taşındı (kolektör 2026-12-06'dan
+# beri v2'ye yazar; pipeline eski öntanımlıyla elemeli evreni okuyordu).
+KLINES_DIR = os.path.join(ROOT, "data", "klines_4h_ohlc_v2")
+MARK_DIR = os.path.join(ROOT, "data", "klines_4h_mark_v2")
 SMOKE_SYMS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT",
               "XRPUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT"]
 
@@ -56,12 +59,75 @@ def load_protocol(repo):
     return json.loads(raw.decode("utf-8")), hashlib.sha256(raw).hexdigest()
 
 
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def eligible_symbols(klines_dir):
-    """Kalite geçen semboller (dosya var, .EXCLUDED yok)."""
-    all_json = [f[:-5] for f in os.listdir(klines_dir)
-                if f.endswith(".json")
-                and not f.endswith(".EXCLUDED.json")]
-    return sorted(all_json)
+    """P2-C düzeltmesi: katalog-DOĞRULAMALI sembol seçimi.
+
+    Eski davranış (Görev C ok=482 hatasının mekanizması): {sym}.json
+    dosyası VAR ve .EXCLUDED yok → sembol başarılı sayılıyordu. Yarıda
+    kesilen / doğrulanmamış koşularda bu, dosya-varlığı başarı saymış
+    oluyordu.
+
+    Yeni davranım (fail-closed):
+      - _catalog.json YOK → SystemExit (kolektör koşusu gerekir; dosya
+        varlığına sessiz güven YOK)
+      - sembol uygun ⇔ katalogda kaydı VAR + dosya sha256'si katalogdaki
+        ile EŞLEŞİYOR + .EXCLUDED.json işaretleyicisi yok
+      - dosyası olan ama katalogda olmayan semboller 'present_unverified'
+        olarak raporlanır (uygun SAYILMAZ)
+    """
+    catalog_path = os.path.join(klines_dir, "_catalog.json")
+    if not os.path.exists(catalog_path):
+        print(f"HATA: {catalog_path} yok — veri dizini kolektörle "
+              f"doğrulanmamış. Önce collect_ohlc_mark_20261205.py "
+              f"çalıştırın (dosya-varlığı başarı sayılamaz).",
+              file=sys.stderr)
+        sys.exit(2)
+    with open(catalog_path) as f:
+        catalog = json.load(f)
+    symbols = catalog.get("symbols", {})
+    files = [f[:-5] for f in os.listdir(klines_dir)
+             if f.endswith(".json")
+             and not f.endswith(".EXCLUDED.json")
+             and not f.startswith("_")]
+    present_unverified, sha_mismatch, eligible = [], [], []
+    for sym in sorted(set(files) & set(symbols)):
+        if os.path.exists(os.path.join(klines_dir,
+                                       f"{sym}.EXCLUDED.json")):
+            continue
+        entry = symbols[sym]
+        path = os.path.join(klines_dir, f"{sym}.json")
+        if entry.get("sha256") and _sha256_file(path) != entry["sha256"]:
+            sha_mismatch.append(sym)
+            continue
+        eligible.append(sym)
+    for sym in sorted(set(files) - set(symbols)):
+        present_unverified.append(sym)
+    summary = {"n_files_present": len(files),
+               "n_catalog_verified": len(eligible),
+               "n_present_unverified": len(present_unverified),
+               "n_sha_mismatch": len(sha_mismatch),
+               "catalog_counters": {
+                   k: catalog.get(k) for k in
+                   ("n_ok", "n_verified", "n_excluded",
+                    "n_insufficient_warmup", "n_fetch_error")}}
+    print(f"eligible_symbols: {summary}", flush=True)
+    if present_unverified:
+        print(f"UYARI: {len(present_unverified)} sembol dosyası katalog "
+              f"KAYITSIZ (doğrulanmamış) — uygun SAYILMADI: "
+              f"{present_unverified[:10]}{'...' if len(present_unverified) > 10 else ''}",
+              flush=True)
+    if sha_mismatch:
+        print(f"UYARI: {len(sha_mismatch)} sembol sha256 UYUŞMAZLIĞI — "
+              f"uygun SAYILMADI: {sha_mismatch[:10]}", flush=True)
+    return eligible
 
 
 def load_data(symbols, klines_dir):

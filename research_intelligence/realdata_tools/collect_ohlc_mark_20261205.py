@@ -266,6 +266,45 @@ def _catalog_entry(path, n_bars, ts_list, *, excluded_reason=None):
     return e
 
 
+def _atomic_write_json(path, obj):
+    """Atomik yazma: önce .tmp, sonra os.replace — yarıda kesilen koşu
+    KISMİ dosya bırakamaz (P2-B incelemesi; eski davranış doğrudan
+    open(path,'w') idi)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _quarantine_violating(out_dir, sym, reason, n_bars, gaps):
+    """P2-B düzeltmesi: var-dosya yapısal ihlali.
+
+    Eski davranış: ihlal eden {sym}.json diskte GEÇERLİ VERİ ADIYLA
+    kalıyordu (yalnız stats['excluded'] kaydı yazılıyordu) —
+    cross_check/eligible tüketicileri dosyayı veri olarak okuyordu.
+
+    Yeni davranış:
+      1. ihlal eden dosya _quarantine/{sym}.json altına TAŞINIR
+         (kanıt olarak korunur; veri olarak okunamaz — tüketiciler
+         yalnız üst dizindeki *.json tarar)
+      2. {sym}.EXCLUDED.json işaretleyicisi yazılır (reason + orijinal
+         sha256 + karantina yolu) — atomik
+      3. doğrulanmış arşivlere DOKUNULMAZ (yalnız ihlal eden dosya)
+    """
+    path = os.path.join(out_dir, f"{sym}.json")
+    quarantine_dir = os.path.join(out_dir, "_quarantine")
+    os.makedirs(quarantine_dir, exist_ok=True)
+    orig_sha = _sha256_file(path) if os.path.exists(path) else None
+    if os.path.exists(path):
+        os.replace(path, os.path.join(quarantine_dir, f"{sym}.json"))
+    _atomic_write_json(os.path.join(out_dir, f"{sym}.EXCLUDED.json"), {
+        "reason": reason, "n_bars": n_bars, "gaps": gaps,
+        "quarantined_sha256": orig_sha,
+        "quarantine_path": f"_quarantine/{sym}.json"})
+
+
 def collect(target, args, rest):
     """Bir hedefi (ohlc/mark) topla. YAPISAL kalite geçenLER yazılır;
     hacim/geçmiş-süresi elemesi YOKTUR (2026-12-06 §3)."""
@@ -291,15 +330,25 @@ def collect(target, args, rest):
         if os.path.exists(path) and not args.force:
             # var-dosya atlama ARTIK DOĞRULAMALI (Görev C ok=482 hatası:
             # yarıda kesilen koşuda var dosyalar kontrolsüz 'ok' sayılıyordu)
-            with open(path) as f:
-                raw = json.load(f)
-            bars = {int(ts): v for ts, v in raw.items()}
-            ok, reason, n, gaps = quality_check(sym, bars, n_fields)
+            try:
+                with open(path) as f:
+                    raw = json.load(f)
+                bars = {int(ts): v for ts, v in raw.items()}
+            except (ValueError, TypeError, UnicodeDecodeError):
+                # P2-B: bozuk/kısmi JSON da yapısal ihlal — karantinaya
+                ok = False
+                reason, n, gaps = "json_ayristirma_hatasi", 0, []
+                bars = None
+            else:
+                ok, reason, n, gaps = quality_check(sym, bars, n_fields)
             if not ok:
+                # P2-B düzeltmesi: ihlal eden dosya diskte geçerli-veri
+                # adıyla KALAMAZ — karantinaya taşınır + işaretleyici
+                _quarantine_violating(out_dir, sym, reason, n, gaps)
                 stats["excluded"].append({"symbol": sym, "reason": reason,
                                           "n_bars": n})
                 log(f"[{target}] {sym}: var dosya YAPISAL ihlal "
-                    f"{reason} — ELENDİ")
+                    f"{reason} — ELENDİ, karantinaya taşındı")
                 continue
             stats["ok"] += 1
             stats["catalog"][sym] = _catalog_entry(
@@ -318,13 +367,13 @@ def collect(target, args, rest):
                                       "n_bars": n})
             log(f"[{target}][{i+1}/{len(universe)}] {sym}: ELENDİ "
                 f"{reason} (n={n}, gaps={gaps})")
-            with open(os.path.join(out_dir, f"{sym}.EXCLUDED.json"),
-                      "w") as f:
-                json.dump({"reason": reason, "n_bars": n, "gaps": gaps},
-                          f)
+            _atomic_write_json(os.path.join(out_dir,
+                                            f"{sym}.EXCLUDED.json"),
+                               {"reason": reason, "n_bars": n,
+                                "gaps": gaps})
             continue
-        with open(path, "w") as f:
-            json.dump({str(ts): v for ts, v in sorted(bars.items())}, f)
+        _atomic_write_json(path, {str(ts): v
+                                  for ts, v in sorted(bars.items())})
         stats["ok"] += 1
         stats["catalog"][sym] = _catalog_entry(path, len(ts_list), ts_list)
         if not stats["catalog"][sym]["warmup_ready"]:
@@ -336,23 +385,34 @@ def collect(target, args, rest):
                 f"hata={len(stats['fetch_error'])} "
                 f"weight={rest.used_weight}")
         time.sleep(SLEEP_MS / 1000.0)
-    with open(os.path.join(ROOT, "logs",
-                           f"collect_{target}_stats.json"), "w") as f:
-        json.dump(stats, f, indent=1)
+    _atomic_write_json(os.path.join(ROOT, "logs",
+                                    f"collect_{target}_stats.json"),
+                       stats)
     # katalog: koleksiyon evreninin kalite/warm-up dökümü (§3 — veri
     # kalitesi AYRI raporlanır; aday-hazırlık replay karar-anında ölçülür)
-    with open(os.path.join(out_dir, "_catalog.json"), "w") as f:
-        json.dump({"target": target, "warmup_bars": WARMUP_BARS,
-                   "n_ok": stats["ok"],
-                   "n_excluded": len(stats["excluded"]),
-                   "n_fetch_error": len(stats["fetch_error"]),
-                   "symbols": stats["catalog"]}, f, indent=1, sort_keys=True)
+    # P2-C düzeltmesi: sayaçlar mevcut-dosya / doğrulanmış / yetersiz
+    # ayrımlarını açıkça taşır (dosya VAR ≠ doğrulanmış indirme).
+    n_files_present = len([f for f in os.listdir(out_dir)
+                           if f.endswith(".json")
+                           and not f.endswith(".EXCLUDED.json")
+                           and not f.startswith("_")])
+    n_verified = len(stats["catalog"])
     n_warm = sum(1 for c in stats["catalog"].values()
                  if not c["warmup_ready"])
+    _atomic_write_json(os.path.join(out_dir, "_catalog.json"), {
+        "target": target, "warmup_bars": WARMUP_BARS,
+        "n_ok": stats["ok"],                    # geri-uyumluluk adı
+        "n_verified": n_verified,               # kalite GEÇEN semboller
+        "n_files_present": n_files_present,     # {sym}.json olarak duran
+        "n_excluded": len(stats["excluded"]),
+        "n_insufficient_warmup": n_warm,
+        "n_fetch_error": len(stats["fetch_error"]),
+        "symbols": stats["catalog"]})
     log(f"[{target}] BİTTİ: ok={stats['ok']} "
         f"excluded={len(stats['excluded'])} "
         f"fetch_error={len(stats['fetch_error'])} "
-        f"warmup_disi={n_warm}")
+        f"warmup_disi={n_warm} "
+        f"dosya_var={n_files_present} dogrulanmis={n_verified}")
     return stats
 
 
