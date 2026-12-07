@@ -1,0 +1,6 @@
+# Talimat D K4 freeze manifest — 2026-12-07
+# donan belgeler: r3 (md+json) + r3.1 (pivot dahil) + split manifest v2 (donmuş kopya)
+ce0c075717cd1fc8df5fde52e76a8a3c02a1cd6b1aaffea9b95c7ffce85d42bd  protocol_r3_draft_20261207.md
+53eb1f439d4866e6a8e2fa97bce98b80e36a27bbdc31125da381a11187774f6d  protocol_r3_draft_20261207.json
+d76b04c04b635a7dc01a60b3c574ae5d46a23d900768303922b62b7e272a0211  protocol_r3_1_draft_20261207.md
+14fdd89a86e526f4a891ffd26fadd6e1bd90c2a874cd58ccddc5082db03f8b26  dev_holdout_split_manifest_v2_20261207_FROZEN_COPY.json
