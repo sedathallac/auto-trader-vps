@@ -71,8 +71,9 @@ run_stage G3_targeted_tests $PY -m pytest -q --tb=short -p no:cacheprovider \
     tests/test_power_assumptions_20261207.py \
     tests/test_mme_daily_units_20261208.py \
     tests/test_ci_gate_20261208.py \
-    tests/test_entry_auth_gate.py \
-    tests/test_stop_risk_contract.py
+    tests/test_c4_execution_audit_20261207.py \
+    tests/test_entry_auth_5_5_20261204.py \
+    tests/test_stop_integrity_5_4_20261204.py
 
 # ---- G4 TAM paket ------------------------------------------------------------
 run_stage G4_full_suite $PY -m pytest tests/ tests_intelligence/ \
