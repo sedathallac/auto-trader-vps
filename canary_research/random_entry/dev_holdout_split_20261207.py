@@ -58,9 +58,11 @@ EMBARGO_DAYS = 31
 HOLDOUT_START_ISO = "2025-02-01T00:00:00Z"
 ARTIFICIAL_END_GRACE_DAYS = 35    # pencere sonu − 35g ≥ last_ts → yapay
 
+
 def _utc_ms(iso):
     return int(datetime.datetime.fromisoformat(
         iso.replace("Z", "+00:00")).timestamp() * 1000)
+
 
 DEV_END_MS = _utc_ms("2024-12-31T23:59:59.999Z")
 HOLDOUT_START_MS = _utc_ms(HOLDOUT_START_ISO)

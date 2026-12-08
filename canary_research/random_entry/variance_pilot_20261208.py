@@ -32,7 +32,6 @@ sys.path.insert(0, __file__.rsplit("/canary_research/", 1)[0])
 
 from canary_research.random_entry.candidate_episodes_20261208 import (  # noqa: E402
     BAR_MS,
-    DAY_MS,
     build_runs,
     close_reason,
     load_attempts,
@@ -219,6 +218,7 @@ def bootstrap_variance_ci(xs, block_len, b=BOOT_B, seed=BOOT_SEED):
     if not stats:
         return None
     stats.sort()
+
     def _pct(p):
         k = min(int(p * len(stats)), len(stats) - 1)
         return stats[k]

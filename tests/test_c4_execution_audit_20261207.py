@@ -370,7 +370,7 @@ class C4ProtectionContractTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_protection_order_contract(self):
-        rec = open_one(self.lc)                   # FILLED + PROTECTED
+        open_one(self.lc)                         # FILLED + PROTECTED
         posts = [c for c in self.ex.post_calls
                  if c["method"] == "new_algo_order"]
         self.assertEqual(len(posts), 1)

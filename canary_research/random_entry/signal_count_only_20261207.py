@@ -152,7 +152,6 @@ def count_flips(ts, close, qv, period_start_ms, period_end_ms):
     gate = day_liquidity_gate(ts, qv)
     cl = close.tolist()            # hızlı skalar erişim
     tsl = ts.tolist()
-    prev_close = None
     var = None
     dir_ = 0
     pend = 0

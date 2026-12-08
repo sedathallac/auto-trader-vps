@@ -21,17 +21,16 @@ Ağ YOK; canlı DB YOK; emir YOK. Bütün veri sentetik/deterministik.
 """
 import math
 import os
-import sqlite3
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from brain_replay import (BAR_MS, DAY_MS, LIQ_WINDOW_DAYS,
+from brain_replay import (BAR_MS, DAY_MS, LIQ_WINDOW_DAYS,  # noqa: E402
                           LIQ_MIN_DAILY_OBS, HistoricalMarketData,
-                          ReplayEngine, ReplayResultStore, decision_now_ms)
-from canary_brain import gate_market_data
+                          ReplayEngine, ReplayResultStore)
+from canary_brain import gate_market_data  # noqa: E402
 
 # UTC-gün hizalı taban (DAY_MS'in katı = BAR_MS'in katı; izzgaraya uyar)
 DAY0 = 86400000 * 20600

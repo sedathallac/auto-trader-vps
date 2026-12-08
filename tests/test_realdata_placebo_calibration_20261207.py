@@ -61,6 +61,7 @@ import unittest
 from collections import defaultdict
 
 import numpy as np
+import pytest
 
 # ---- önceden sabitlenmiş parametreler (yukarıdaki ön-kayıt) --------------
 ALPHA_FAMILY = 0.05
@@ -269,6 +270,17 @@ def run_calibration(rng, n_families, day_arr, good_starts, day_set):
 class TestRealDataPlaceboFWER(unittest.TestCase):
     """Gerçek dev verisiyle placebo aile-FWER kalibrasyonu (tek atış)."""
 
+    # TC001 (trial_registry_ext_20261207.csv, result_status=FAIL,
+    # değişmez kayıt — Talimat F §5): gerçek-veri placebo kalibrasyonu
+    # marjinal red aldı (FWER Wilson CI'ı nominali içeriyor → Test A/B
+    # v2 benimsenmez). Bu test BİLİNÇLİ kırmızıdır: iddialar, seed ve
+    # eşikler DOKUNULMAZ (silme/gevşetme yasak). strict xfail yalnız
+    # süit sayımında dürüst etiketleme sağlar; XPASS (beklenmedik geçiş)
+    # yine başarısız sayılır.
+    @pytest.mark.xfail(
+        strict=True,
+        reason="TC001 immutable FAIL — placebo gerçek-veri kalibrasyonu "
+               "marjinal red; düzeltme/gevşetme yasak (§5)")
     def test_placebo_fwer_single_shot(self):
         day_arr, good_starts, stats = prepare()
         print(f"\n[PLACEBO veri] {json.dumps(stats, indent=1,

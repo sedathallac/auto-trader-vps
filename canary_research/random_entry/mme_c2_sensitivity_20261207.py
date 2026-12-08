@@ -24,8 +24,6 @@ değildir; yalnız dev dönemi pasif benchmark verisi okunur.
 import argparse
 import datetime
 import json
-import math
-import os
 
 DAY_MS = 86_400_000
 DEV_END_MS = int(datetime.datetime(
@@ -123,9 +121,9 @@ def main():
                 "funding_floor": "0,005 %/bar (senaryo sabiti)",
                 "hold_bars": 30, "n_trades_cost_sample": 12},
             "unit": "%/işlem (notional yüzdesi)",
-            "per_trade_cost_model_error_margin": "üst hata tahmini: "
-                "slippage senaryo sınırları + funding P90 — GERÇEK "
-                "belirsizlik dağılımı DEĞİL",
+            "per_trade_cost_model_error_margin":
+                "üst hata tahmini: slippage senaryo sınırları + "
+                "funding P90 — GERÇEK belirsizlik dağılımı DEĞİL",
             "represents_real_uncertainty": "INSUFFICIENT — C2 üst-tahmin "
                 "kurulumudur; gerçek maliyet-model hatasının dağılımı "
                 "ölçülmedi (canlı-replay fark verisi YOK)",

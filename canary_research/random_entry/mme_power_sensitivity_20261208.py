@@ -317,10 +317,11 @@ def main(argv=None):
                 "per_trade_equivalent_pct": btc[
                     "per_trade_equivalent_pct"],
             },
-            "regime_dependency": "ETH yıllık kırılım −72,6 % (2019 kısmi) "
-                                  "ile +468,9 % (2020) arasında — hurdle "
-                                  "rejime BAĞLIDIR; ayı yıllarda negatif "
-                                  "(nakit kuralı)",
+            "regime_dependency":
+                "ETH yıllık kırılım −72,6 % (2019 kısmi) "
+                "ile +468,9 % (2020) arasında — hurdle "
+                "rejime BAĞLIDIR; ayı yıllarda negatif "
+                "(nakit kuralı)",
         },
         "c2_components_separate": {
             "C2_pct_per_trade_PROPOSED": C2_PT,

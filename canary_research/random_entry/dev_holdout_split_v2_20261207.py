@@ -36,9 +36,11 @@ ARTIFICIAL_END_GRACE_DAYS = 35
 WARMUP_BARS = 410            # üretim KLINES_LIMIT (protokol v1 §2.1)
 FEATURE_LOOKBACK_BARS = 180  # TSMom(180×4h) — embargo içine uzanabilir
 
+
 def _utc_ms(iso):
     return int(datetime.datetime.fromisoformat(
         iso.replace("Z", "+00:00")).timestamp() * 1000)
+
 
 DEV_END_MS = _utc_ms("2024-12-31T23:59:59.999Z")
 HOLDOUT_START_MS = _utc_ms(HOLDOUT_START_ISO)
@@ -107,7 +109,6 @@ def main():
                                        "embargo_window_listing"):
             continue
         first, last, n_bars = r["first_ts"], r["last_ts"], r["n_bars"]
-        expected = (last - first) // BAR_MS + 1
         # kullanılabilir değerlendirme penceresi: listelemeden sonra,
         # warm-up tamamlandıktan sonra
         warmup_end = first + WARMUP_BARS * BAR_MS
@@ -207,8 +208,8 @@ def main():
                     "by_v1_exclusion_reason": by_reason,
                     "by_listing_year": dict(sorted(by_year.items())),
                     "by_data_source": by_src,
-                    "n_with_data": by_src.get("v2", 0)
-                                   + by_src.get("delist_archive", 0),
+                    "n_with_data": (by_src.get("v2", 0)
+                                    + by_src.get("delist_archive", 0)),
                     "n_data_missing": by_src.get("NONE", 0),
                     "n_evaluable_after_warmup": n_evaluable,
                 },

@@ -18,7 +18,7 @@ sabitleri doğrudan içe aktarılır (kopya YOK).
 
 import math
 
-from h1_adapter import LAMBDA, LOOKBACK
+from h1_adapter import LAMBDA
 from brain_replay import (BAR_MS, DAY_MS, BARS_PER_DAY, LIQ_WINDOW_DAYS,
                           LIQ_MIN_DAILY_OBS, KLINES_LIMIT,
                           decision_now_ms)

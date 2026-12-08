@@ -36,9 +36,9 @@ WINDOW_END_TS = None  # --window-end ile aşılır (öntanımlı 2026-12-05)
 
 def window_end_default():
     import datetime
-    return int(datetime.datetime(2026, 12, 5, 23, 59, 59, 999999,
-                                  tzinfo=datetime.timezone.utc)
-               .timestamp() * 1000)
+    return int(datetime.datetime(
+        2026, 12, 5, 23, 59, 59, 999999,
+        tzinfo=datetime.timezone.utc).timestamp() * 1000)
 
 
 def load_symbol_maps(dirs, window_end_ts):
@@ -106,6 +106,7 @@ def symbol_stats(bars):
                             for i in range(1, len(cs))))
     var4 = statistics.pvariance(r4) if len(r4) >= 3 else None
     vard = statistics.pvariance(rday) if len(rday) >= 3 else None
+    r4_abs = [abs(x) for x in r4]
     out = {
         "n_bars": len(ts_list),
         "first_ts": ts_list[0], "last_ts": ts_list[-1],
@@ -114,10 +115,12 @@ def symbol_stats(bars):
                                          if var4 else None),
         "var_daily": vard, "sigma_daily_pct": (math.sqrt(vard) * 100.0
                                                if vard else None),
-        "autocorr_4h": {str(l): autocorr(r4, l) for l in range(1, 7)},
-        "autocorr_daily": {str(l): autocorr(rday, l) for l in range(1, 6)},
-        "autocorr_abs_4h": {str(l): autocorr([abs(x) for x in r4], l)
-                            for l in range(1, 7)},
+        "autocorr_4h": {str(lag): autocorr(r4, lag)
+                        for lag in range(1, 7)},
+        "autocorr_daily": {str(lag): autocorr(rday, lag)
+                           for lag in range(1, 6)},
+        "autocorr_abs_4h": {str(lag): autocorr(r4_abs, lag)
+                            for lag in range(1, 7)},
     }
     # varyans oranı VR6 = var(günlük) / (6·var(4h)) — zaman-küme /
     # gün-içi bağımlılık ölçüsü (1'den büyük → kümelenme)
@@ -133,6 +136,7 @@ def pooled(stats):
         vals = sorted(s[key] for s in stats if s.get(key) is not None)
         if not vals:
             return None
+
         def q(p):
             pos = p * (len(vals) - 1)
             lo = int(pos)

@@ -9,7 +9,6 @@ KULLANILMADIĞINI kanıtlar (talimat §4).
 Sentetik veri — ağ/gerçek borsa YOK; deterministik.
 """
 import json
-import math
 import os
 import sys
 import tempfile
@@ -18,14 +17,12 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from canary_research.random_entry.mme_power_sensitivity_20261208 import (  # noqa: E402
-    C1_BENCHMARK,
     C2_ALT_50PCT,
     C2_PT,
     H_PT_BTC,
     H_PT_ETH,
     N_PILOT,
     SIGMA_OLD_FROZEN,
-    Z0_HOLM,
     build_models,
     delta_scenarios,
     main,

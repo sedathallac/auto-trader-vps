@@ -80,12 +80,10 @@ def main():
 
     # ---- §1: δ = μ_alt − MME açık doğrulaması ---------------------------
     delta_current = mu_alt_pct - mme_pct          # = 0 (μ_alt = MME ataması)
-    n_under_pass_b = n_required(sig_trade, delta_current)
 
     # ---- §2: günlük equity birimine çevrim (oranlar sabit) --------------
     # daily_frac doğrusal: pct→daily oranı = mme_daily/mme_pct
     r = mme_daily / mme_pct
-    c1_daily, c2_daily = c1 * r, c2 * r
 
     # ---- §2: δ senaryoları (ekonomik gerekçeler raporda) ----------------
     scenarios = []
@@ -209,8 +207,8 @@ def main():
                            f"{mme_daily} equity fraksiyonu/gün"},
             "scenarios": scenarios,
             "mme_variants_note": {
-                "as_is": {"pct_per_trade": mme_pct, "flag": "C3 çift-sayım "
-                           "sorusu açık"},
+                "as_is": {"pct_per_trade": mme_pct,
+                          "flag": "C3 çift-sayım sorusu açık"},
                 "floor_C1_plus_C2": {
                     "pct_per_trade": round(c1 + c2, 4),
                     "note": "C3'siz taban; rejim/canlı güvenlik marjı "

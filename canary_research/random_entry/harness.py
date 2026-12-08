@@ -17,7 +17,6 @@ değiştirilir; db_path var olmayan dosyaya işaret eder — bağlantı tembel,
 açılışta hata vermez).
 """
 
-import json
 import os
 import shutil
 

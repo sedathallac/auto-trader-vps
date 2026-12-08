@@ -44,16 +44,16 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from brain_replay import (BAR_MS, DAY_MS, HistoricalMarketData,
+from brain_replay import (BAR_MS, DAY_MS, HistoricalMarketData,  # noqa: E402
                           LIQ_MIN_DAILY_OBS, LIQ_WINDOW_DAYS)
-from canary_intelligence.bootstrap import bootstrap_ci_mean
-from canary_intelligence.multiple_testing import romano_wolf
-from canary_intelligence.stats_core import mean, sd
-from canary_research.random_entry import (IncrementalLiquidityIndex,
+from canary_intelligence.bootstrap import bootstrap_ci_mean  # noqa: E402
+from canary_intelligence.multiple_testing import romano_wolf  # noqa: E402
+from canary_intelligence.stats_core import mean, sd  # noqa: E402
+from canary_research.random_entry import (IncrementalLiquidityIndex,  # noqa: E402
                                           MatchedPoolBuilder,
                                           RandomEntryHarness,
                                           RandomScheduleBuilder)
-from canary_research.random_entry.schedule import sigma_quartile
+from canary_research.random_entry.schedule import sigma_quartile  # noqa: E402
 
 # UTC-gün hizalı taban (DAY_MS ∈ BAR_MS katları — ızgaraya uyar)
 DAY0 = 86_400_000 * 20600
@@ -147,7 +147,8 @@ class LiquidityIndexEquivalenceTests(unittest.TestCase):
     def test_equivalence_sweep_all_symbols_and_phases(self):
         # üç yapı: tam koşu / geç başlayan (önde kısmi gün) / erken biten
         # (arkada kısmi gün) + hiç verisi olmayan sembol (None ≡ None)
-        qv = lambda d: (1.0 + (d % 7)) * 6_000_000.0   # gün toplamı qv
+        def qv(d):                      # gün toplamı qv
+            return (1.0 + (d % 7)) * 6_000_000.0
         data = {
             "HHHUSDT": self._run_data(0, 45, qv, end_offset=6),
             "IIIUSDT": self._run_data(3, 44, qv, end_offset=6),
@@ -181,7 +182,8 @@ class LiquidityIndexEquivalenceTests(unittest.TestCase):
         # sözlüğünde YOK (üretim: ts+BAR_MS-1<=now); kapandıktan sonra
         # pencere yuvası İŞGAL EDER ama tam gün SAYILMAZ (n_obs=0);
         # ilk TAM gün kapanınca n_obs=1.
-        qv = lambda d: 6_000_000.0
+        def qv(d):
+            return 6_000_000.0
         data = {"MMMUSDT": self._run_data(3, 3, qv, end_offset=6)}
         hmd = HistoricalMarketData(data)
         idx = IncrementalLiquidityIndex(hmd)
@@ -205,7 +207,8 @@ class LiquidityIndexEquivalenceTests(unittest.TestCase):
         # pencere = son 30 gün-kovası (kısmi gün DAHİL) → tam gün sayısı
         # 29 (gün 5 pencereden düşer). Üretim ile indeks aynı sonucu
         # vermeli VE beklenen sayı 29 olmalı.
-        qv = lambda d: (1.0 + d) * 1_000_000.0
+        def qv(d):
+            return (1.0 + d) * 1_000_000.0
         data = {"NNNUSDT": self._run_data(0, 35, qv, end_offset=3)}
         hmd = HistoricalMarketData(data)
         idx = IncrementalLiquidityIndex(hmd)
@@ -366,7 +369,6 @@ class HarnessEndToEndTests(unittest.TestCase):
                 self.assertEqual(notional, ATTEMPT_NOTIONAL)
         self.assertGreater(filled, 10)
         # kapasite ≤ 2 (üretim RiskManager atomik kapısı)
-        last_ts = DAY0 + (N_BARS - 1) * BAR_MS
         for r in rows:
             self.assertEqual(r[5], ATTEMPT_NOTIONAL)
             pool = self.pools[r[2]]

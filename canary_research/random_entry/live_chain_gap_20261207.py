@@ -80,7 +80,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))))
 sys.path.insert(0, REPO)
 
-from brain_replay import (BAR_MS, BARS_PER_DAY, DAY_MS,
+from brain_replay import (BAR_MS, BARS_PER_DAY, DAY_MS,  # noqa: E402
                           HistoricalMarketData, LIQ_WINDOW_DAYS,
                           ReplayEngine, strategy_code_hash,
                           trade_accounting)
@@ -315,7 +315,7 @@ def cmd_aggregate(args):
     cand_by_year = {}
     matched = {}                          # flip_idx → (decision, reason)
     cand_bars = {}                        # (sym, dir) → sorted aday barları
-    cur = db2 = sqlite3.connect(brain_db)
+    db2 = sqlite3.connect(brain_db)
     c = db2.execute(
         "SELECT symbol, direction, ts, decision, record_json FROM"
         " prediction_records")

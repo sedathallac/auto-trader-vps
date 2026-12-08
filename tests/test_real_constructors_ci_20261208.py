@@ -23,11 +23,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from canary_exchange import BinanceFuturesClient
-from canary_live import LiveCanary
-from canary_risk import RiskManager
-from canary_entry_auth import EntryAuthStore
-from tests.blok28_1_fake import FakeExchange
+from canary_exchange import BinanceFuturesClient  # noqa: E402
+from canary_live import LiveCanary  # noqa: E402
+from canary_risk import RiskManager  # noqa: E402
+from canary_entry_auth import EntryAuthStore  # noqa: E402
+from tests.blok28_1_fake import FakeExchange  # noqa: E402
 
 
 class _NoNetSession:

@@ -43,8 +43,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))))
 
 from canary_research.random_entry.ess_sensitivity_20261207 import (  # noqa: E402
-    BAR_MS, DAY_MS, DELTA_C1, DELTA_C2, SIGMA, Z0,
-    autocorr, build_series, cond_sd, first_step_power, load_flips, phi,
+    DELTA_C1, DELTA_C2, SIGMA, Z0,
+    build_series, cond_sd, first_step_power, load_flips, phi,
     sum_autocorr_firstneg)
 
 OUT_JSON = os.path.expanduser(

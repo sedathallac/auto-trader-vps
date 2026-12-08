@@ -16,7 +16,6 @@ başarı sayılmaz — Görev C ok=482 mekanizmasının engeli).
 import importlib.util
 import json
 import os
-import sys
 import tempfile
 import unittest
 
@@ -207,7 +206,6 @@ class P2CPipelineTests(_Base):
         # sha bozuk: katalog kaydı var ama dosya değişmiş
         self._write_bars(os.path.join(d, "TAMPERUSDT.json"),
                          {**good, 0: [999.0, 1, 1, 1, 1, 1]})
-        h2 = col._sha256_file(os.path.join(d, "TAMPERUSDT.json"))
         # katalogsuz: dosya var, kayıt yok
         self._write_bars(os.path.join(d, "NOCATUSDT.json"), good)
         with open(os.path.join(d, "_catalog.json"), "w") as f:

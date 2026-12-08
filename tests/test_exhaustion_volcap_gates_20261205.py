@@ -19,13 +19,13 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from canary_brain import (BrainScanner, gate_market_data,
+from canary_brain import (BrainScanner, gate_market_data,  # noqa: E402
                           DECISION_CANDIDATE, DECISION_REJECTED,
                           BR_MOMENTUM_EXHAUSTED, BR_VOL_TOO_HIGH,
                           MOMENTUM_EXHAUSTION_MAX_MOM_T,
                           VOLATILITY_CEILING_MAX_VOL_REG, MODEL_VERSION)
-import canary_brain
-from brain_shadow import classify_rejection
+import canary_brain  # noqa: E402
+from brain_shadow import classify_rejection  # noqa: E402
 
 NOW = 1_792_000_000_000
 TICKER_OK = {"symbol": "AAAUSDT", "lastPrice": "100.0",

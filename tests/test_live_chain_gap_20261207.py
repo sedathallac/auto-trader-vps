@@ -29,8 +29,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from brain_replay import BAR_MS, DAY_MS, HistoricalMarketData
-from canary_research.random_entry.live_chain_gap_20261207 import (
+from brain_replay import BAR_MS, DAY_MS, HistoricalMarketData  # noqa: E402
+from canary_research.random_entry.live_chain_gap_20261207 import (  # noqa: E402
     FastHistoricalMarketData)
 
 # 2021-01-01 00:00 UTC — 4h ızgarasına hizalı

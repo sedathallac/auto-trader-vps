@@ -14,7 +14,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from canary_research.random_entry.ess_sensitivity_20261207 import (
+from canary_research.random_entry.ess_sensitivity_20261207 import (  # noqa: E402
     LAGS, autocorr, build_series, k_eff, quantiles,
     stationary_block_bootstrap, sum_autocorr_bartlett,
     sum_autocorr_firstneg, sum_autocorr_rect, year_detrend)

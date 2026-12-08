@@ -29,11 +29,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import brain_replay
-from brain_replay import (BAR_MS, HistoricalMarketData, ReplayEngine,
+import brain_replay  # noqa: E402
+from brain_replay import (BAR_MS, HistoricalMarketData, ReplayEngine,  # noqa: E402
                           SimulationExecution, ReplayResultStore,
                           decision_now_ms, trade_accounting)
-from canary_brain_runner import BrainDB
+from canary_brain_runner import BrainDB  # noqa: E402
 
 BASE_TS = 1781812800000
 SYM = "AAAUSDT"

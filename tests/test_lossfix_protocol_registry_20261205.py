@@ -24,10 +24,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from canary_intelligence.pipeline import VariantOverride, _n_trials_eff
-import brain_replay
-import canary_brain
-import canary_brain_sizing
+from canary_intelligence.pipeline import VariantOverride, _n_trials_eff  # noqa: E402
+import brain_replay  # noqa: E402
+import canary_brain  # noqa: E402
+import canary_brain_sizing  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROTOCOL_PATH = os.path.join(REPO, "research_intelligence",
@@ -198,7 +198,7 @@ class FreezeLogTests(unittest.TestCase):
 
     def test_last_line_matches_current_hash(self):
         with open(FREEZE_LOG_PATH, encoding="utf-8") as f:
-            lines = [l.rstrip("\n") for l in f if l.strip()]
+            lines = [ln.rstrip("\n") for ln in f if ln.strip()]
         self.assertEqual(len(lines), 2)        # FROZEN + AMENDED (append-only)
         _, protocol_sha = _load_protocol()
         last = lines[-1].split("\t")

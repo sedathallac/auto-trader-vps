@@ -27,7 +27,6 @@ Birim dönüşüm zinciri:
 Deterministik (raslantı YOK). Kapı ihlali → SystemExit (fail-closed).
 """
 import json
-import math
 import os
 
 OUT_JSON = os.path.expanduser(
@@ -210,7 +209,7 @@ def main():
     with open(OUT_JSON, "w") as fh:
         json.dump(doc, fh, ensure_ascii=False, indent=1)
     print(f"[ok] {OUT_JSON}")
-    print(f"[mme] MME SAYISI ÜRETİLMEDİ (UNRESOLVED korunur)")
+    print("[mme] MME SAYISI ÜRETİLMEDİ (UNRESOLVED korunur)")
     print(f"[mme] çözülmüş: H_gun={h_day:.8f} %/gün | MME_pt (sembolik, "
           f"PROPOSED) = {mme_pt_symbolic:.4f} %/işlem")
 

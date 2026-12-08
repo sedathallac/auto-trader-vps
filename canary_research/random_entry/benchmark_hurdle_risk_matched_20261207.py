@@ -152,7 +152,7 @@ def main():
                                  "trades_per_year — %100 maruziyet "
                                  "varsayımı; yeni yöntem λ faktörüyle "
                                  "(≈0,36) maruziyet eşitlemesi yapar",
-            },
+                },
         }
 
     out = {

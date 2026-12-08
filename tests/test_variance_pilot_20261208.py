@@ -10,7 +10,6 @@ Sharpe, kâr toplamı) çıktıda YER ALMADIĞINI kanıtlar (talimat §3).
 Sentetik veri — ağ/gerçek borsa/gerçek DB YOK; deterministik.
 """
 import json
-import math
 import os
 import random
 import sqlite3

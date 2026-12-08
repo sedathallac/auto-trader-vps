@@ -82,8 +82,12 @@ class TestPositionSizingStressed(unittest.TestCase):
         r50 = size_position_stressed(**_base(expected_hold_bars=50))["notional_usdt"]
         self.assertGreater(r5, r50)
         # funding bileşeni çizgisel
-        c5 = size_position_stressed(**_base(expected_hold_bars=5))["stress_components_pct"]["funding_total_pct"]
-        c50 = size_position_stressed(**_base(expected_hold_bars=50))["stress_components_pct"]["funding_total_pct"]
+        c5 = size_position_stressed(
+            **_base(expected_hold_bars=5))["stress_components_pct"][
+                "funding_total_pct"]
+        c50 = size_position_stressed(
+            **_base(expected_hold_bars=50))["stress_components_pct"][
+                "funding_total_pct"]
         self.assertAlmostEqual(c50, 10 * c5, places=6)
 
     def test_wider_stop_smaller_size(self):

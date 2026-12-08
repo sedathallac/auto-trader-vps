@@ -17,7 +17,6 @@ Koşum: /usr/bin/python3 -m unittest tests.test_signal_count_only_
 20261207 -v  (numpy 1.26; repo kökünden).
 """
 import importlib.util
-import math
 import os
 import unittest
 
