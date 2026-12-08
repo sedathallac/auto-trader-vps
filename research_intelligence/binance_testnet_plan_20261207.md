@@ -148,3 +148,41 @@ deseni).
   arşivlenmelidir (sonradan tekrar elde edilemeyebilir).
 
 **PROPOSED** — TASARIM — UYGULAMA/ÇALIŞTIRMA OPERATÖR ONAYI GEREKLİDİR
+
+---
+
+## EK (2026-12-08): TALİMAT F §7 EKLEMELERİ — emir-yaşam döngüsü uç durumları
+
+Talimat F §7 gereği plana eklenen senaryolar (Aşama 2 ile Aşama 3
+arasına Aşama 2A olarak yerleşir; hepsi YALNIZ testnet, koşum AYRI
+operatör onayıyla):
+
+### Aşama 2A — Emir yaşam döngüsü uç durumları (ek senaryolar)
+
+| # | Senaryo | Beklenen gözlem | Kabul kriteri |
+|---|---|---|---|
+| 1 | **Partial fill + kalanın iptali** | LIMIT emir kısmi dolar; kalan miktar `DELETE /fapi/v1/order` ile iptal edilir; `executedQty < origQty` kalıcı kaydedilir | İptal SONRASI emir durumu `CANCELED` REST'ten DOĞRULANIR; defter YALNIZ dolan miktarı taşır; kalan miktar için pozisyon YOK |
+| 2 | **İptal onayının doğrulanması** | İptal isteğinin yanıtı (orderId + status) ile bağımsız `GET /fapi/v1/order` sorgusu UYUŞUR | Yanıt ve sorgu aynı `status`/`executedQty` döner; uyuşmazlıkta emir "bilinmeyen durum" sayılır ve izleyen çevrimde çözülmeden yeni emir YOK |
+| 3 | **Ağ kopması** | Aktif pozisyon + koruma emri varken istemci ağı kesilir; bağlantı dönünce durum toparlanır | Dönüşte positionRisk + açık-emir sorgusu defterle mutabık; koruma emri (STOP_MARKET) kesintide borsada yaşıyordu; defter-borsa farkı yok |
+| 4 | **POST timeout / bilinmeyen emir sonucu** | Emir POST'u zaman aşımına uğrar; sonuç BİLİNMEYENDİR | Körlemesine yeniden gönderim YOK (canary_live.py §2.3 sözleşmesi); `clientOrderId` ile sorgu → emir yerleştiyse durum alınır, yerleşmediyse (emir yok + -2013) güvenli yeniden deneme kararı kayıtlı |
+| 5 | **ClientOrderId idempotency** | AYNI `clientOrderId` ile ikinci POST | Borsa duplicate reddi veya orijinal emir döner; ÇİFT pozisyon OLUŞMAZ; id anahtarının (süreç-örneği + çevrim + sembol) tekliği kanıtlanır |
+| 6 | **Stop + partial close** | Pozisyon yarısını reduce-only ile kapat → kalan pozisyon için koruma emri YENİDEN hesaplanır/doğrulanır | Kalan miktar için STOP_MARKET yakın tetikte tetiklenir veya manuel tetikle test edilir; defter kalan miktarı taşır; toplam kayıp bütçesi (−5 eşik) AŞILMAZ |
+| 7 | **Borsa/defter mutabakatı (bağımsız)** | Aşama 5 (watchdog) ÖNCESİ, bot-dışı bağımsız kontrol: REST positionRisk ↔ `positions` tablosu | MISSING_ON_EXCHANGE / UNOWNED_POSITION / SIZE_MISMATCH sınıflandırması (canary_risk.reconcile L556 semantiği) uygulanır; tolere edilen fark YALNIZ stepSize ızgarası içi (C3 kapanışı §4) |
+
+### Anahtar bağımsızlığı (talimat şartı — pekiştirme)
+
+Testnet anahtarı YALNIZ testnet hesabına ait OLALI ve mainnet hesabının
+anahtarından TAMAMEN bağımsız üretilmelidir (aynı anahtar materyalinin
+yeniden kullanımı YASAK; testnet anahtarının mainnet hesabına hiçbir
+erişimi olmamalıdır). Anahtar yüklemesi operatör ELLE yapar; ajan
+gizli dosyaları OKUMAZ.
+
+### Mevcut durum kaydı (2026-12-08)
+
+**`WAITING_FOR_OPERATOR_TESTNET_CREDENTIAL`** — testnet anahtarı
+temin edilmemiştir; bu görevde HİÇBİR credential dosyası aranMADI veya
+açıLMADI (talimat §7), hiçbir testnet işlemi koşulMADI. Aşama 0
+tamamlanana dek Aşama 1-2A-3-4-5-6'nın TAMAMI BLOCKED'dır.
+
+**EK Sınıflandırması: PROPOSED** (plan eklemesi; koşum YOK; credential
+bekleniyor — `WAITING_FOR_OPERATOR_TESTNET_CREDENTIAL`).
