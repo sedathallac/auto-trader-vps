@@ -14,7 +14,10 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from close_adapter import BinanceHBCloseAdapter
 from close_coordinator import CloseCoordinator, CloseState
-from test_inc5_review import FakeBinance, SYM, PAIR, _oo
+# tests bir PAKETTİR (tests/__init__.py) — üst düzey modül adı çözülmez;
+# paket-içi mutlak içe aktarım gerekir (CI toplama hatası düzeltmesi,
+# Talimat E §5; davranış değişikliği YOK)
+from tests.test_inc5_review import FakeBinance, SYM, PAIR, _oo
 
 _MISSING = object()
 
