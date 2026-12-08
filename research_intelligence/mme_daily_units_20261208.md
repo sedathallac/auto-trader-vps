@@ -91,3 +91,17 @@ yazılı kararıyla; bu belge yalnızca birim çerçevesini kurar.
 
 Talimat E §3 teslim edildi. σ/δ/n/family değişmedi; holdout'a
 erişilmedi; forward-return okunmadı; emir/canlı sistem etkisi yok.
+
+---
+
+## EK — τ çözümü (2026-12-08, §2.1 sonrası tarihli ek; formül/eşik
+DEĞİŞMEDİ)
+
+§2.1 tam-zincir replay (TC006) tamamlandı: **τ = 0,1442 işlem/gün**
+(270 dolgu / 1.873 gün; dev_core; senaryo maliyetleri; SL close-vekil
+tetik — tamamı `live_chain_gap_report_20261208.md` §5'te etiketli).
+Sınıflandırma: **MEASURED**. Kıyas bağlamı korunur: Görev C
+gerçekleşeni 0,0721/gün (12 dolguluk OOS örneği); flip hızı giriş
+DEĞİL. **MME sayısal değeri hâlâ ÜRETİLMEDİ** — K3 operatör risk
+beyanı boş; benimseme anında hurdle'ın işlem-uzayı karşılığı AYNI τ
+ile yeniden türetilir (§2 tutarlılık notu).
