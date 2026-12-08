@@ -31,14 +31,26 @@ class NewBypassScanTests(unittest.TestCase):
 
     def test_planted_bypass_detected(self):
         """Korunan sınıfta __new__ bypass'ı → tarama RED üretir."""
+        # SADECE GEÇİCİ dosyada kalıp bulunur; bu dosyanın KENDİSİNDE
+        # kalıp YOK (kapının kendi testi G6 metin taramasını
+        # tetiklememeli — bkz. test_repo_tests_dir_clean).
+        cls = "LiveCanary"
+        planted = (f"from canary_live import {cls}\n"
+                   f"lc = {cls}.__new__({cls})\n")
         with tempfile.TemporaryDirectory() as td:
             td_tests = os.path.join(td, "tests")
-            _write(os.path.join(td_tests, "test_evil.py"),
-                   "from canary_live import LiveCanary\n"
-                   "lc = LiveCanary.__new__(LiveCanary)\n")
+            _write(os.path.join(td_tests, "test_evil.py"), planted)
             v = scan_new_bypass(td_tests)
             self.assertEqual(len(v), 1)
             self.assertIn("test_evil.py", v[0][0])
+
+    def test_repo_tests_dir_clean(self):
+        """Kapının kendi test dosyası dahil repo tests/ dizini
+        G6 taramasını KENDİ KENDİNE tetiklemez (2026-12-08 koşumunda
+        line-38 fixture literal'i self-trip yaptı — kök neden düzeltildi:
+        kalıp yalnız geçici fixture dosyasında üretilir)."""
+        v = scan_new_bypass(os.path.join(REPO_ROOT, "tests"))
+        self.assertEqual(v, [])
 
     def test_allowlisted_fixture_passes(self):
         """Allowlist'li dosya (blok32 fixture sınıfı) RED üretmez."""
