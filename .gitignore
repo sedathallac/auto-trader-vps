@@ -50,3 +50,6 @@ tmp*_c3_mod.py
 *.db-wal
 *.db
 .pytest_cache/
+
+# CI gate runtime output (kanıt kopyası ~/canary-realdata altında tutulur)
+artifacts/
