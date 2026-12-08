@@ -85,7 +85,23 @@ class UnknownResult(ExchangeError):
         self.client_id = client_id
         self.cause = cause
         super().__init__(f"UNKNOWN_RESULT {method} {path} client_id={client_id} "
-                         f"cause={type(cause).__name__}: {cause}")
+                         f"cause={sanitize_exception_text(cause)}")
+
+
+def sanitize_exception_text(e):
+    """ONARIM 2026-12-08 (P0/P1 denetim F2): requests istisnalarının metni
+    isteğin TAM URL'sini taşır; imzalı isteklerde sorgu dizgisinde HMAC
+    imzası da vardır (API anahtarı header'dadır, sırrı ASLA istisnada
+    yoktur; imza recvWindow=5000 sonrası replay işe yaramaz — kalıcı
+    loglara yazılması hijyen sorunudur). Metinden '?' sonrası sorgu
+    dizgisi kaldırılır; tip adı korunur. canary_account_adapter.redact()
+    ile aynı ilke (bağımsız modül, import döngüsü yok)."""
+    if e is None:
+        return "None"
+    s = str(e)
+    if "?" in s:
+        s = s.partition("?")[0] + "?[QUERY-REDACTED]"
+    return f"{type(e).__name__}: {s}"
 
 
 class BinanceApiError(ExchangeError):
@@ -208,7 +224,7 @@ class BinanceFuturesClient:
                        or params.get("origClientOrderId"))
                 raise UnknownResult(http_method, path, cid, e)
             raise ExchangeUnavailable(f"{http_method} {path}: "
-                                      f"{type(e).__name__}: {e}")
+                                      f"{sanitize_exception_text(e)}")
         if r.status_code in (429, 418):
             # AŞAMA 7 (S7-B): rate limit — soğumaya gir (aşağıda istisna
             # yükselir; hata gövdesi ASLA veri gibi döndürülMEZ)

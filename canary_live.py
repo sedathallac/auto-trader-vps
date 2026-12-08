@@ -510,13 +510,39 @@ def _read_state_value(db, k, table="live_state"):
 
 def read_entry_pause(db_path):
     """Salt-okunur PAUSE/HALT/pending-entry görünümü (status aracı).
-    mode=ro ile açılır — hiçbir şey YAZMAZ, borsa API'si ÇAĞIRMAZ."""
+    mode=ro ile açılır — hiçbir şey YAZMAZ, borsa API'si ÇAĞIRMAZ.
+
+    ONARIM 2026-12-08 (P0/P1 denetim F4): durum tablosu olmayan/okunamayan
+    DB'de entry_paused=False (duraklatılmamış) GÖSTERİLMEZ — değer None +
+    'error' alanı (görünüm fail-closed; karar yolu zaten katı parser
+    kullanır, bu yalnız operatör görünürlüğü düzeltmesidir)."""
     out = {"db": str(db_path), "exists": os.path.exists(str(db_path)),
            "entry_paused": False}
     if not out["exists"]:
         return out
-    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error as e:
+        out["entry_paused"] = None
+        out["error"] = f"DB açılamadı: {e}"
+        return out
+    try:
+        # F4: live_state tablosu gerçekten okunabiliyor mu? (boş/bozuk
+        # dosyada sqlite_master sorgusu sqlite3.Error üretir)
+        try:
+            tbl = db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name='live_state'").fetchone()
+        except sqlite3.Error as e:
+            tbl = None
+            out["error"] = f"live_state okunamadı: {e}"
+        if tbl is None:
+            out["entry_paused"] = None
+            out.setdefault(
+                "error", "live_state tablosu yok — entry_paused BİLİNMEYOR "
+                         "(fail-closed görünüm)")
+            return out
+
         def get(k, table="live_state"):
             # tablo adı allowlist'ten geçer (bkz. _read_state_value) —
             # {table} yalnız izinli identifier olabilir
@@ -696,7 +722,16 @@ class LiveCanary:
 
     @property
     def halt_state(self):
-        return self._get_state("halt_state") or HALT_ACTIVE
+        # ONARIM 2026-12-08 (P0/P1 denetim F1): `or HALT_ACTIVE` kalıbı bozuk/
+        # boş ("") değeri sessizce CANARY_ACTIVE'e indiriyordu — katı ham
+        # okuma yalnız _evaluate_state_gate_records'te uygulanıyordu.
+        # _entry_blockers/_entry_submission_guard/_final_entry_gate/risk_tick
+        # HALT kontrolleri bu özelliği kullanır. Artık yalnız eksik anahtar
+        # (None) varsayılan ACTIVE'dir; başka her değer (bozuk boş dize
+        # dahil) OLDUĞU GİBİ döner → `!= HALT_ACTIVE` kontrolleri engeller
+        # (fail-closed sıkılaştırma; meşru HALT_* değerleri non-empty).
+        hs = self._get_state("halt_state")
+        return HALT_ACTIVE if hs is None else hs
 
     @property
     def entry_paused(self):
@@ -4270,6 +4305,41 @@ class LiveCanary:
     # =========================================================================
     # RISK LOOP (§4.2 — strategy loop'tan BAĞIMSIZ)
     # =========================================================================
+    # ONARIM 2026-12-08 (F3): ardışık koruma-döngüsü hatası eşiği. HALT
+    # yalnız operatör bayrağıyla (enforce_fail_halt_enabled='1'); eşik
+    # değeri risk limiti DEĞİLDİR — hata sayısıdır (3 ardışık hata =
+    # koruma zinciri ~15sn'dir çalışmıyor demektir; risk tick'i 5sn'de
+    # bir atar). Varsayılan KAPALI: sayaç + görünür olay her durumda
+    # çalışır, HALT tetiği operatör onayına tabidir.
+    ENFORCE_FAIL_HALT_THRESHOLD = 3
+
+    def _note_protection_loop_failure(self, event_kind, counter_key, err):
+        """F3: koruma zinciri hatasını GÖRÜNÜR kıl + ardışık say.
+        risk_events'e yazar (ENFORCE_ERROR / RISK_TICK_FAIL); operatör
+        bayrağı açıksa eşik aşımında kalıcı risk HALT (fail-closed yönü).
+        Sayacın KENDİSİ yazılamıyorsa istisna yükselir — çağıranlar
+        yutmalı (döngü ölmesin); hata cyc/jsonl kaydında zaten görünür."""
+        try:
+            n = int(self._get_state(counter_key) or 0) + 1
+        except (TypeError, ValueError):
+            n = 1
+        self._set_state(counter_key, str(n))
+        self.rm._event(event_kind,
+                       f"ardışık {n}: {type(err).__name__}: {err}")
+        flag = parse_flag_strict(
+            self._get_state("enforce_fail_halt_enabled"))
+        if n >= self.ENFORCE_FAIL_HALT_THRESHOLD and flag == FLAG_TRUE \
+                and self.rm.status != STATUS_HALTED:
+            self.rm._halt(f"enforce/risk_tick ardışık {n} hata "
+                          f"(operatör bayrağı enforce_fail_halt_enabled)")
+        return n
+
+    def _note_risk_loop_failure(self, err):
+        """risk_tick'in TAMAMININ patlaması (enforce'a ulaşamadan) —
+        aynı sözleşme, ayrı sayaç anahtarı."""
+        return self._note_protection_loop_failure(
+            "RISK_TICK_FAIL", "risk_tick_fail_consecutive", err)
+
     def risk_tick(self, now_ms=None):
         now = now_ms or self._now()
         cyc = {"t": now, "kind": "RISK_TICK",
@@ -4367,8 +4437,26 @@ class LiveCanary:
         # 4) limit değerlendirme (SAFE_EXIT / HALT tetikleri)
         try:
             actions = self.rm.enforce(now)
+            # ONARIM 2026-12-08 (F3): başarılı enforce ardışık hata
+            # sayacını sıfırlar (yalnız ART ARDA hata sayılır).
+            try:
+                self._set_state("enforce_fail_consecutive", "0")
+            except sqlite3.Error:
+                pass
         except Exception as e:
             actions = [{"action": "ENFORCE_ERROR", "error": str(e)}]
+            # ONARIM 2026-12-08 (P0/P1 denetim F3): yutulan enforce hatası
+            # risk-limit çıkışlarını (SAFE_EXIT/HALT tetikleri) süreç ayakta
+            # kalırken sessizce devre dışı bırakırdı. Artık (a) her hata
+            # görünür risk olayı, (b) ART ARDA hata sayılır. HALT yalnız
+            # operatör bayrağıyla (enforce_fail_halt_enabled TAM OLARAK '1';
+            # varsayılan KAPALI → mevcut davranış birebir korunur).
+            # OPERATÖR ONAYI GEREKLİ alanıdır (bkz. onarım raporu F3).
+            try:
+                self._note_protection_loop_failure(
+                    "ENFORCE_ERROR", "enforce_fail_consecutive", e)
+            except Exception:
+                pass   # sayaç yazılamadı — döngü yaşasın; hata zaten cyc'de
         cyc["risk_actions"] = actions
         for a in actions:
             if isinstance(a, dict) and a.get("action") == "SAFE_EXIT":
@@ -5528,6 +5616,11 @@ class LiveCanary:
             self._log("live_cycles.jsonl", {"t": self._now(),
                                             "kind": "RISK_TICK_ERROR",
                                             "error": str(e)})
+            # ONARIM 2026-12-08 (F3): tam-tick hatası da görünür + sayılır
+            try:
+                self._note_risk_loop_failure(e)
+            except Exception:
+                pass
 
         def _risk_loop():
             while not self._stop.is_set():
@@ -5538,6 +5631,17 @@ class LiveCanary:
                     self._log("live_cycles.jsonl",
                               {"t": self._now(), "kind": "RISK_TICK_ERROR",
                                "error": f"{type(e).__name__}: {e}"})
+                    # ONARIM 2026-12-08 (F3): tam-tick hatası görünür +
+                    # ardışık sayaç (HALT yalnız operatör bayrağıyla)
+                    try:
+                        self._note_risk_loop_failure(e)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        self._set_state("risk_tick_fail_consecutive", "0")
+                    except sqlite3.Error:
+                        pass
                 elapsed = time.time() - t0
                 self._stop.wait(max(0.0, risk_interval - elapsed))
 

@@ -81,13 +81,24 @@ def _fmt_ts(ms):
         "%Y-%m-%d %H:%M:%S UTC")
 
 
+def _fmt_entry_paused(v):
+    """ONARIM 2026-12-08 (F4): okunamayan DB'de 'duraklatılmamış'
+    GÖSTERİLMEZ — None BİLİNMEYOR olarak etiketlenir (görünüm
+    fail-closed; karar yolu katı parser kullanır)."""
+    if v is None:
+        return "BİLİNEMİYOR (DB okunamadı — fail-closed görünüm)"
+    return "1 (YENİ GİRİŞLER DURDURULDU)" if v else "0"
+
+
 def _print_state(st):
     print(f"DB                       : {st['db']}"
           f" (exists={st['exists']})")
+    if st.get("error"):
+        print(f"DİKKAT                   : {st['error']}")
     print(f"entry-gate kilit dosyası : {entry_gate_lock_path(st['db'])}"
           f"  ← uygulama ve bu araç aynı kilidi paylaşır")
     print(f"entry_paused             : "
-          f"{'1 (YENİ GİRİŞLER DURDURULDU)' if st['entry_paused'] else '0'}")
+          f"{_fmt_entry_paused(st['entry_paused'])}")
     if st.get("entry_pause_last_action"):
         print(f"son işlem                : {st['entry_pause_last_action']}"
               f"  @ {_fmt_ts(st.get('entry_pause_ts'))}"
@@ -298,7 +309,7 @@ def cmd_entry_auth_status(args):
     # diğer giriş kapılarının özeti (aynı salt-okunur okuma)
     st2 = read_entry_pause(args.db)
     print(f"entry_paused             : "
-          f"{'1 (YENİ GİRİŞLER DURDURULDU)' if st2['entry_paused'] else '0'}")
+          f"{_fmt_entry_paused(st2['entry_paused'])}")
     print(f"halt_state               : {st2.get('halt_state')}")
     print(f"rm_status                : {st2.get('rm_status')}")
     print(f"LONG/SHORT giriş izni    : "
