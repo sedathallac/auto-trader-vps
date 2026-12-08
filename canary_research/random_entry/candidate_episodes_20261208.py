@@ -92,12 +92,22 @@ def load_attempts(conn, run_id):
 
 
 def load_trade_exits(conn, run_id):
-    """FILLED decision_id → exit_bar_ts (NULL → None; sansürlü)."""
+    """FILLED decision_id → exit_bar_ts (sansürlü → None).
+
+    Sansürlü işlemin (OPEN_AT_END) veri kodlaması: exit_bar_ts grid
+    sonuna TARANMIŞ dolar ve net muhasebe alanları NULL'dır. R6 kuralı
+    'OPEN_AT_END → bölme yok' olduğundan exit_reason ile sansürlülük
+    tespit edilir (2026-12-08 düzeltmesi; ön-kayıt §4 metniyle
+    uyumlu, TC012A kaydına bakınız).
+    """
     out = {}
-    for decision_id, exit_bar_ts in conn.execute(
-            "SELECT decision_id, exit_bar_ts FROM replay_trades"
-            " WHERE run_id = ?", (run_id,)):
-        out[decision_id] = None if exit_bar_ts is None else int(exit_bar_ts)
+    for decision_id, exit_bar_ts, exit_reason in conn.execute(
+            "SELECT decision_id, exit_bar_ts, exit_reason"
+            " FROM replay_trades WHERE run_id = ?", (run_id,)):
+        if exit_reason == "OPEN_AT_END" or exit_bar_ts is None:
+            out[decision_id] = None
+        else:
+            out[decision_id] = int(exit_bar_ts)
     return out
 
 

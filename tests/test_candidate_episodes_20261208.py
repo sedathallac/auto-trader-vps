@@ -38,6 +38,7 @@ from canary_research.random_entry.candidate_episodes_20261208 import (  # noqa: 
     derived_bar,
     episode_fill_status,
     is_capacity_reason,
+    load_trade_exits,
     main,
     self_check,
     split_run_by_exits,
@@ -303,6 +304,27 @@ class TestSelfCheck(unittest.TestCase):
 class TestGuards(unittest.TestCase):
     """§9 kaynak taraması + yardımcılar."""
 
+    def test_load_trade_exits_censored_encoding(self):
+        """Sansürlü kodlaması: OPEN_AT_END + grid-sonuna taranmış
+        exit_bar_ts → None (bölme yok; 2026-12-08 düzeltmesi)."""
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "t.db")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE replay_trades (run_id INTEGER, decision_id"
+                " TEXT, exit_bar_ts INTEGER, exit_reason TEXT)")
+            conn.execute(
+                "INSERT INTO replay_trades VALUES (1,'a',?,'SL_EXIT')",
+                (BAR_MS * 20,))
+            conn.execute(
+                "INSERT INTO replay_trades VALUES (1,'b',?,"
+                "'OPEN_AT_END')", (BAR_MS * 999,))
+            conn.commit()
+            out = load_trade_exits(conn, 1)
+            conn.close()
+            self.assertEqual(out["a"], BAR_MS * 20)
+            self.assertIsNone(out["b"])
+
     def test_module_source_has_no_forbidden_identifiers(self):
         with open(MODULE_PATH, encoding="utf-8") as fh:
             src = fh.read().lower()
@@ -348,7 +370,8 @@ class TestCliEndToEnd(unittest.TestCase):
         conn.execute(
             "CREATE TABLE replay_trades (run_id INTEGER, decision_id"
             " TEXT, symbol TEXT, direction INTEGER, cycle_id INTEGER,"
-            " entry_bar_ts INTEGER, exit_bar_ts INTEGER)")
+            " entry_bar_ts INTEGER, exit_bar_ts INTEGER, exit_reason"
+            " TEXT)")
         # AAA: 3 ardışık aday; ilki FILLED, exit 2. barda → EXIT_SPLIT
         bars = [BAR_MS * 10, BAR_MS * 11, BAR_MS * 12]
         for i, bar in enumerate(bars):
@@ -373,8 +396,8 @@ class TestCliEndToEnd(unittest.TestCase):
                 (did, 50 + i, bar, "AAA", 1, result, reason, 10.0))
         conn.execute(
             "INSERT INTO replay_trades (run_id, decision_id, symbol,"
-            " direction, cycle_id, entry_bar_ts, exit_bar_ts)"
-            " VALUES (1,?,'AAA',1,50,?,?)",
+            " direction, cycle_id, entry_bar_ts, exit_bar_ts, exit_reason)"
+            " VALUES (1,?,'AAA',1,50,?,?,'SL_EXIT')",
             (f"BR{bars[0]}:AAA:1", bars[0], bars[1]))
         # BBB: kapasite-engelli tek aday episode
         bar = BAR_MS * 10

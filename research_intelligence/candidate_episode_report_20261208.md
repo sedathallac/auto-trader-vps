@@ -144,3 +144,26 @@ funnel'da gerçekleşiyor (TC006 hunisi; `eliminated_by_reason`).
 **§2 Sınıflandırması: VERIFIED** (ön-kayıt + test + tek koşum + gerçek
 exit code + hash zinciri). Sayım sonuçları §9 nihai raporun
 DEV_ONLY_EPISODE_COUNTS bölümüne taşınacak.
+
+---
+
+## EK (2026-12-08): TC012A — sansürlü kodlama düzeltmesi
+
+§3 varyans pilotunun deneme-1 koşumu (TC013, EXIT=1) sırasında keşfedilen
+veri kodlaması: sansürlü işlemler (OPEN_AT_END, 2 adet) `exit_bar_ts`'yi
+**grid sonuna taranmış olarak** taşır (1735675200000; tüm aday
+barlarının ötesinde) ve `net_pnl` NULL'dır. Uygulama sansürlülüğü
+"exit NULL" koşuluyla kodlamıştı — ön-kayıt R6 kural metni ("OPEN_AT_END
+→ bölme YOK") ile uygulama arasında tespit-koşulu uyumsuzluğu.
+
+**Düzeltme (kural DEĞİŞMEDİ, tespit koşulu `exit_reason` ile
+düzeltildi):** TC012A olarak ayrı koşum; BEKLENEN etki koşumdan ÖNCE
+kayıtlıydı: yalnız 2 episode'un alt-etiketi FILLED → FILLED_CENSORED.
+**Doğrulandı (diff, birebir):** değişen alanlar yalnız
+`episodes_by_fill_status.FILLED: 270 → 268` ve
+`fill_status_x_close_reason.FILLED|GATE_CLOSE: 264 → 262` (yeni
+`FILLED_CENSORED|GATE_CLOSE: 2`). Episode sayıları (21.031), bölmeler
+(EXIT_SPLIT 5), kapanış nedenleri, kapasite ve kapı sayımları
+DEĞİŞMEDİ. Kanıt: `episodes_report_20261208_v2.json` (sha256
+654eed18…f3efe; log 0e7e03d9…5fee, EXIT=0). Yukarıdaki §2 tablolarında
+FILLED 270 → **268** ve FILLED_CENSORED **2** olarak okunmalıdır.
