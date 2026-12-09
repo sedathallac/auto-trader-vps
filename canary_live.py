@@ -1020,9 +1020,20 @@ class LiveCanary:
                 resolved = self._resolve_unexpected_flat(pos, pr_map)
                 if not resolved:
                     state_unknown.append(sym)
-            elif pos["direction"] * pos["units"] != amt:
+            elif abs(pos["direction"] * pos["units"] - amt) > \
+                    abs(amt) * 1e-6 + 1e-12:
+                # GÖREV 2026-12-10 (P0, Aşama 4 madde 4): startup
+                # SIZE_MISMATCH eskiden yalnız rec kaydıydı — latch YOKTU →
+                # ilk _drift_check'e (~5 sn) dek giriş kilidi yoktu; diğer
+                # tüm startup anomalileri (unowned/state_unknown) ise anında
+                # latch'liydi. Artık sürekli denetimle AYNI tolerans (eski
+                # tam-eşitlik karşılaştırması float gürültüsünde yanlış
+                # kayıt üretirdi; latch'e bağlanınca yanlış BLOK üretirdi)
+                # ve AYNI latch (unowned_position_seen — temiz _drift_check
+                # kanıtıyla açılır).
                 rec.setdefault("drift", []).append(
-                    {"symbol": sym, "ledger": pos["direction"] * pos["units"],
+                    {"symbol": sym, "kind": "SIZE_MISMATCH",
+                     "ledger": pos["direction"] * pos["units"],
                      "exchange": amt})
         # 3) bizim INTENT/UNKNOWN emirler → çöz (GÖREV 2026-11-27 kusur 1:
         #    FILLED ama deftere işlenmemiş pos_id'siz emirler DAHİL — ENA)
@@ -1057,7 +1068,10 @@ class LiveCanary:
         except Exception as e:
             rec["protection_cleanup_error"] = str(e)
         self._set_state("reconciled_ok", 1 if ok else 0)
-        self._set_state("unowned_position_seen", 1 if unowned_pos else 0)
+        # GÖREV 2026-12-10 (P0, Aşama 4): SIZE_MISMATCH de latch'ler (yukarıdaki
+        # yorum) — unowned pozisyonla AYNI kilit; temiz kanıtla çözülür.
+        self._set_state("unowned_position_seen",
+                        1 if (unowned_pos or rec.get("drift")) else 0)
         self._set_state("position_state_unknown", 1 if state_unknown else 0)
         # GÖREV 2026-11-27 §3.6: sahipliği kanıtlanamayan açık EMİR de
         # giriş kilididir. Algo emirleri OKUNAMADIYSA kanıt yok demektir —
