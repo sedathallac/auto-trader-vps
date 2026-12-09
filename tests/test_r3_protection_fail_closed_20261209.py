@@ -438,13 +438,19 @@ class TestMatrixOpenPositionSafety(R3MatrixBase):
     def test_m15_s6b_limit_breach_plus_protection_error(self):
         """M15 / S6b: pozisyon zarar limiti ihlali + koruma döngüsü hatası.
 
-        Yeni ENTRY sıfır olmalı. SAFE_EXIT/POSITION_LOSS_LIMIT ise
-        ÜRETİLEMEZ — değerlendirici (rm.enforce) kırık bileşenin kendisidir;
-        bu onarımın kapsamı YENİ risk girişini kilitlemektir (görev §3.D:
-        yeni kapatma politikası icat EDİLMEZ; açık P0 olarak raporlanır).
+        R3B güncellemesi (2026-12-09, fix/r3b-open-position-safe-exit-
+        20261209): R3 onarımı bu durumu 'RAPORLU açık P0' bırakmıştı;
+        R3B kapattı. Yeni sözleşme DAHA GÜÇLÜDÜR: yeni ENTRY sıfır kalır
+        VE onaylı -5 limiti güvenilir veriyle doğrulandığında bağımsız
+        değerlendirme SAFE_EXIT + TEKİL reduce-only çıkış üretir
+        (rm.enforce yeniden çağrılmaz; mevcut politika parçaları
+        yeniden kullanılır). Borsadaki STOP koruması kaldırılmıştır —
+        çıkışın bağımsız değerlendirmeden geldiği izole kanıtlanır.
         """
         open_one(self.lc, SYM, 1)
         pos_id = self.lc.rm.open_positions()[0]["pos_id"]
+        lp = self.lc._live_pos_row(pos_id)
+        del self.ex.algos[lp["protection_client_id"]]  # stop'suz izolasyon
         self.ex.set_mark(SYM, loss_mark(self.lc, pos_id, 10.0))  # ≈ -10
         self.lc.rm.enforce = boom
         for _ in range(3):
@@ -453,11 +459,13 @@ class TestMatrixOpenPositionSafety(R3MatrixBase):
         self.assertTrue(try_direct_entry(self.lc))
         self.assertEqual(len(entry_posts(self.ex, self.base)), 1,
                          "yalnız hatadan önceki normal giriş")
-        # koruma kör: SAFE_EXIT işaretlenmedi, limit olayı yok (RAPORLU)
-        self.assertEqual(self.lc.rm._pos(pos_id)["status"], "OPEN")
-        self.assertFalse(events(self.lc, "POSITION_LOSS_LIMIT"),
-                         "kırık enforce limit olayı üretemez — beklenen")
-        # ...ama ÇIKIŞ yolu hâlâ açıktır (M16'da kanıtlanır)
+        # R3B: SAFE_EXIT ÜRETİLDİ (bağımsız değerlendirme) + tekil çıkış
+        self.assertIn(self.lc.rm._pos(pos_id)["status"], ("SAFE_EXIT",
+                                                          "CLOSED"))
+        self.assertTrue(events(self.lc, "POSITION_LOSS_LIMIT"),
+                        "bağımsız değerlendirme limit olayı üretir")
+        self.assertEqual(len(reduce_posts(self.ex, self.base)), 1,
+                         "tekil reduce-only çıkış — mükerrer yok")
 
     def test_m15b_protection_works_when_healthy(self):
         """M15 tamamlayıcı kanıt: koruma SAĞLIKLIYKEN aynı -10 senaryosunda

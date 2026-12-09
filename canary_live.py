@@ -58,7 +58,7 @@ from typing import Optional
 from canary_risk import (RiskManager, OrderRejected, MAX_OPEN_POSITIONS,
                          MAX_POSITION_NOTIONAL, MAX_TOTAL_NOTIONAL,
                          MAX_POSITION_NET_LOSS, MAX_CANARY_NET_LOSS,
-                         MARK_STALE_S, STATUS_HALTED)
+                         MARK_STALE_S, STATUS_HALTED, _LOSS_EPS)
 from canary_exchange import (ExchangeError, ExchangeUnavailable,
                              UnknownResult, BinanceApiError)
 from canary_liquidation import (LiquidationModel,
@@ -696,6 +696,10 @@ class LiveCanary:
         # (restart'a dayanıklı kilit miras alınır, sıfırlanmaz).
         self._protection_last_ok_wall = None
         self._protection_lock_memory = False
+        # R3B (2026-12-09): fallback re-kick'inin pozisyon başına EN FAZ
+        # bir kez denenmesi (çıkış akışı başlamadan kalan SAFE_EXIT+X_NONE
+        # penceresinde her tick initiate çağrısını tekrarlamamak için)
+        self._fallback_rekick_seen = set()
         # restart güvenliği (§4.2): mutabakat BU SÜREÇ tarafından yeniden
         # kanıtlanmalı — önceki sürecin reconciled_ok değeri miras ALINMAZ
         self._set_state("reconciled_ok", 0)
@@ -4500,6 +4504,89 @@ class LiveCanary:
                 return f"SAFE_EXIT aksiyonu pos_id taşımıyor: {a!r}"[:200]
         return None
 
+    def _fallback_loss_exit_eval(self, now_ms):
+        """R3B-P0 (2026-12-09) — S6b: rm.enforce HATA verdiğinde/bozuk sonuç
+        döndürdüğünde AÇIK POZİSYONLARIN onaylı -5 zarar limiti
+        değerlendirmesi KAYBOLMASIN. rm.enforce YENİDEN ÇAĞRILMAZ (hata
+        gizlenmez/hatalı sonuç kabul edilmez); mevcut onaylı politikanın
+        PARÇALARI bağımsız değerlendirmede yeniden kullanılır:
+
+          - rm.open_positions() — defter (okunamazsa istisna → çağıran
+            kalıcı PROTECTION_EXIT_UNVERIFIED yazar; uydurma EXIT YOK)
+          - rm.position_net_loss — uPnL(mark) + komisyon + funding; mark
+            yok/stale ise None → o pozisyon için çıkış YOK (fail-closed;
+            uydurma fiyat/miktar ASLA kullanılmaz)
+          - MAX_POSITION_NET_LOSS - _LOSS_EPS eşiği (DEĞİŞMEDİ)
+          - initiate_risk_exit — idempotent çıkış: gerçek miktar borsadan
+            (positionRisk), reduceOnly MARKET, lot yuvarlama, benzersiz
+            client id, exit_status idempotency → mükerrer emir YOK
+
+        Dönen SAFE_EXIT eylemleri risk_tick'in MEVCUT tüketim döngüsüne
+        eklenir. ENTRY kilidi AÇMAZ (_protection_mark_ok ÇAĞRILMAZ), HALT
+        politikasına DOKUNMAZ (toplam -10 HALT yalnız sağlıklı enforce
+        tetikler — bilinçli sınır; giriş zaten R3 latch'iyle kilitli).
+
+        Ek kapatılan pencere: SAFE_EXIT işaretlenmiş ama çıkış akışı hiç
+        başlamamış pozisyonlar (kural-9 enforce çağrılarının dönüş değeri
+        atılır — işaretleme ile tüketim arasındaki çökme penceresi) eylem
+        yeniden tetiklenir; initiate_risk_exit idempotent olduğu için
+        çift emir ÜRETMEZ."""
+        out = []
+        unverified = []
+        for pos in self.rm.open_positions():
+            if pos["status"] == "OPEN":
+                try:
+                    loss = self.rm.position_net_loss(pos, now_ms)
+                except Exception as e:
+                    unverified.append(f"pos {pos['pos_id']}: "
+                                      f"{type(e).__name__}: {e}")
+                    continue
+                if loss is None:
+                    unverified.append(f"pos {pos['pos_id']} "
+                                      f"{pos['symbol']}: zarar hesaplanamıyor"
+                                      " (mark yok/stale)")
+                    continue
+                if not math.isfinite(loss):
+                    # NaN/inf işaretli zarar veri GÜVENİLMEZLİĞİDİR — eşik
+                    # karşılaştırması sessizce False olur, körlemesine
+                    # güvenilmez EXIT gönderilmez; kalıcı olay
+                    unverified.append(f"pos {pos['pos_id']} "
+                                      f"{pos['symbol']}: zarar değeri "
+                                      f"sonlu değil ({loss!r})")
+                    continue
+                if loss >= MAX_POSITION_NET_LOSS - _LOSS_EPS:
+                    marked = self.rm.db.execute(
+                        "UPDATE positions SET status='SAFE_EXIT' "
+                        "WHERE pos_id=? AND status='OPEN'",
+                        (pos["pos_id"],)).rowcount
+                    self.rm.db.commit()
+                    if marked:
+                        self.rm._event(
+                            "POSITION_LOSS_LIMIT",
+                            f"pos {pos['pos_id']} {pos['symbol']} net zarar "
+                            f"-{loss:.4f} → SAFE_EXIT (koruma döngüsü "
+                            "arızalı — bağımsız değerlendirme; yeni risk "
+                            "yok, güvenli çıkış uygulanır)")
+                        out.append({"pos_id": pos["pos_id"],
+                                    "action": "SAFE_EXIT",
+                                    "source": "fallback"})
+            elif pos["status"] == "SAFE_EXIT":
+                # işaret var ama çıkış akışı hiç başlamadıysa yeniden tetikle
+                # (pos_id başına bir kez — initiate_risk_exit idempotent,
+                # ancak tekrar tekrar çağırmaya gerek yok)
+                lp = self._live_pos_row(pos["pos_id"])
+                if (lp is None or lp["exit_status"] == X_NONE) and \
+                        pos["pos_id"] not in self._fallback_rekick_seen:
+                    self._fallback_rekick_seen.add(pos["pos_id"])
+                    out.append({"pos_id": pos["pos_id"], "action": "SAFE_EXIT",
+                                "source": "fallback_rekick"})
+        if unverified:
+            self.rm._event(
+                "PROTECTION_EXIT_UNVERIFIED",
+                ("; ".join(unverified))[:500] + " — veri güvenilir değil, "
+                "çıkış gönderilmedi; ENTRY kilidi sürüyor")
+        return out
+
     def operator_protection_recovery(self, operator, reason=""):
         """R3-P0: koruma giriş kilidinin TEK açma yolu — İZOLE operatör
         işlemi (canary_control/canary_runner'dan ÇAĞRILMAZ; kasıtlı olarak
@@ -4690,6 +4777,7 @@ class LiveCanary:
                                f"{type(e).__name__}: {e}")
         # 4) limit değerlendirme (SAFE_EXIT / HALT tetikleri)
         result_bad = None
+        enforce_failed = False
         try:
             actions = self.rm.enforce(now)
             # R3-P0 (2026-12-09): SONUÇ sözleşmesi — eksik/bozuk/beklenmeyen
@@ -4709,6 +4797,7 @@ class LiveCanary:
                 self._protection_mark_ok()
         except Exception as e:
             actions = [{"action": "ENFORCE_ERROR", "error": str(e)}]
+            enforce_failed = True
             # ONARIM 2026-12-08 (P0/P1 denetim F3): yutulan enforce hatası
             # risk-limit çıkışlarını (SAFE_EXIT/HALT tetikleri) süreç ayakta
             # kalırken sessizce devre dışı bırakırdı. Artık (a) her hata
@@ -4726,12 +4815,28 @@ class LiveCanary:
                 # R3-P0: sonuç bozuk → koruma değerlendirmesi TAMAMLANMADI:
                 # görünür olay + sayaç + KALICI giriş kilidi (çökme YOK)
                 actions = [{"action": "ENFORCE_ERROR", "error": result_bad}]
+                enforce_failed = True
                 try:
                     self._note_protection_loop_failure(
                         "ENFORCE_ERROR", "enforce_fail_consecutive",
                         ValueError(result_bad))
                 except Exception:
                     pass
+        # 4.1) R3B-P0 (2026-12-09) — S6b: koruma döngüsü arızalıyken AÇIK
+        # POZİSYONLARIN onaylı -5 zarar limiti değerlendirmesi kaybolmasın.
+        # Yalnızca enforce BAŞARISIZ olduğunda çalışır; rm.enforce yeniden
+        # çağrılmaz, ENTRY kilidi açılmaz, HALT politikası değişmez.
+        # Değerlendirme de yapılamıyorsa kalıcı görünür kayıt — uydurma
+        # EXIT YOK; ENTRY kilidi zaten aktif (R3 latch).
+        if enforce_failed:
+            try:
+                actions.extend(self._fallback_loss_exit_eval(now))
+            except Exception as e:
+                self.rm._event(
+                    "PROTECTION_EXIT_UNVERIFIED",
+                    f"bağımsız zarar değerlendirmesi yapılamadı: "
+                    f"{type(e).__name__}: {e} — açık pozisyonların güvenliği "
+                    "doğrulanamıyor; ENTRY kilidi sürüyor")
         cyc["risk_actions"] = actions
         for a in actions:
             if isinstance(a, dict) and a.get("action") == "SAFE_EXIT":
