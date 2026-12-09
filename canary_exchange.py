@@ -36,6 +36,12 @@ Hata sınıflandırması (§2.3 UNKNOWN sözleşmesi):
                          ile sorgu yapılır (§2.3).
   BinanceApiError      — borsa kesin reddi (kod+mesaj). -2011 ve -2021 için
                          yardımcılar: is_unknown_order() / is_immediately_trigger().
+                         GÖREV 2026-12-09 (P0): method/path nitelikleri hatanın
+                         hangi uçtan geldiğini taşır (gizli veri YOK);
+                         -2015 (kimlik/IP/izin) is_auth_permission_error()
+                         ile sınıflanır ve imzalı GET'lerde AUTH_ERROR_BACKOFF_MS
+                         geri çekilmesi tetikler (geçici ağ hatası gibi
+                         dövülMEZ — 626 RISK_TICK_ERROR olayının VPS kanıtı).
 """
 import hashlib
 import hmac
@@ -51,6 +57,19 @@ BASE_URL = "https://fapi.binance.com"
 CODE_UNKNOWN_ORDER = -2011        # cancel/fill yarışı: emir zaten yok (doldu/iptal)
 CODE_IMMEDIATELY_TRIGGER = -2021  # "Order would immediately trigger"
 CODE_TIMESTAMP_RECVWINDOW = -1021  # timestamp, recvWindow dışında (reddedildi)
+# "Invalid API-key, IP, or permissions for action" — kimlik/IP/izin; GEÇİCİ DEĞİL
+CODE_INVALID_KEY_IP_PERMS = -2015
+
+# GÖREV 2026-12-09 (P0, Aşama 2.3): -2015 sonrası imzalı GET geri çekilmesi.
+# -2015 kimlik doğrulama hatasıdır — geçici ağ hatası DEĞİLDİR; tick başına
+# tekrar denemek API'yi döver ve olay günlüğünü 626-kayıt ölçeğinde şişirir
+# (VPS kanıtı: 52 dk'da 626 RISK_TICK_ERROR). İlk -2015'ten sonra imzalı
+# OKUMALAR bu pencere boyunca ExchangeUnavailable yükseltir (mevcut
+# EU-yakalama zincirleri zaten fail-closed: feed_down / unverifiable /
+# P_PENDING / X_UNCONFIRMED). Mutating (POST/DELETE) emirler geri çekilmeden
+# ETKİLENMEZ — her intent zaten benzersiz client id ile idempotent; okuma
+# geri çekilmesi intent üretim yollarını da doğal olarak kısar.
+AUTH_ERROR_BACKOFF_MS = 60_000
 
 # AŞAMA 7 (2026-11-28) ağ dayanıklılığı sabitleri:
 #  - GET transport retry: geçici ağ/5xx hatasında sınırlı yeniden deneme.
@@ -105,11 +124,19 @@ def sanitize_exception_text(e):
 
 
 class BinanceApiError(ExchangeError):
-    """Borsa kesin reddi / API hatası (kod + mesaj)."""
+    """Borsa kesin reddi / API hatası (kod + mesaj).
 
-    def __init__(self, code, msg):
+    GÖREV 2026-12-09 (P0, Aşama 2.3): method/path nitelikleri hatanın
+    HANGİ uçtan geldiğini loglamayı mümkün kılar (yalnız uç YOLU — sorgu
+    dizgisi/imza/anahtar ASLA taşınmaz; sanitize_exception_text ilkesi).
+    İsteği yapan katman doldurur; 2 argümanlı kurulum (eski testler,
+    FakeExchange) birebir çalışmaya devam eder."""
+
+    def __init__(self, code, msg, method=None, path=None):
         self.code = code
         self.msg = msg
+        self.method = method
+        self.path = path
         super().__init__(f"BINANCE {code}: {msg}")
 
     def is_unknown_order(self):
@@ -117,6 +144,11 @@ class BinanceApiError(ExchangeError):
 
     def is_immediately_trigger(self):
         return self.code == CODE_IMMEDIATELY_TRIGGER
+
+    def is_auth_permission_error(self):
+        """-2015: kimlik/IP/izin hatası — geçici ağ hatası GİBİ TEKRAR
+        DENENMEMELİ (Aşama 2.3)."""
+        return self.code == CODE_INVALID_KEY_IP_PERMS
 
 
 class BinanceFuturesClient:
@@ -136,6 +168,10 @@ class BinanceFuturesClient:
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self._sleep = sleep or time.sleep
         self._rate_cooldown_until_ms = 0
+        # GÖREV 2026-12-09 (P0): -2015 auth-geri-çekilme penceresi (duvar
+        # saati ms). İlk -2015 sonrası imzalı GET'ler pencere boyunca
+        # ExchangeUnavailable yükseltir (bkz. AUTH_ERROR_BACKOFF_MS).
+        self._auth_error_until_ms = 0
 
     # ---- imza + tek ağ çıkışı ------------------------------------------------
     def _sign(self, params: dict) -> str:
@@ -166,6 +202,26 @@ class BinanceFuturesClient:
                 f"(429/418 sonrası geri çekilme — ban penceresinde "
                 f"istek göndermek ban'ı uzatır)")
 
+    def _check_auth_backoff(self):
+        """GÖREV 2026-12-09 (P0): -2015 sonrası imzalı GET geri çekilmesi.
+        ExchangeUnavailable yükseltir — mevcut EU-yakalama zincirleri
+        (feed_down / protection_unverifiable / P_PENDING / X_UNCONFIRMED)
+        zaten fail-closed davranır; kimlik düzelene kadar API dövülmez."""
+        remaining = self._auth_error_until_ms - self._clock_ms()
+        if remaining > 0:
+            raise ExchangeUnavailable(
+                f"auth-error backoff: {remaining}ms kaldı "
+                f"(Binance -2015 Invalid API-key/IP/permissions sonrası "
+                f"geri çekilme — kimlik/IP/izini düzeltilmeden tekrar "
+                f"deneme anlamsızdır)")
+
+    def _note_auth_error(self, e):
+        """-2015 görüldü → geri çekilme penceresini aç (imzalı istekler)."""
+        if isinstance(e, BinanceApiError) and e.is_auth_permission_error():
+            self._auth_error_until_ms = max(
+                self._auth_error_until_ms,
+                self._clock_ms() + AUTH_ERROR_BACKOFF_MS)
+
     def _request(self, http_method: str, path: str, params: Optional[dict],
                  signed: bool, mutating: bool):
         """Tek ağ çıkışı — retry politika katmanı.
@@ -182,6 +238,10 @@ class BinanceFuturesClient:
                                       signed, mutating)
         for attempt in range(1, PUBLIC_GET_RETRY_ATTEMPTS + 1):
             self._check_rate_cooldown()   # soğuma retry tüketMEZ — hemen yükselir
+            if signed:
+                # GÖREV 2026-12-09 (P0): -2015 geri çekilmesi yalnız imzalı
+                # OKUMALARA uygulanır (public uçlar anahtar kullanmaz).
+                self._check_auth_backoff()
             try:
                 return self._request_once(http_method, path, params,
                                           signed, mutating)
@@ -245,11 +305,18 @@ class BinanceFuturesClient:
                                       f"{r.status_code} non-JSON")
         if isinstance(body, dict) and "code" in body and "msg" in body \
                 and r.status_code >= 400:
-            raise BinanceApiError(body["code"], body["msg"])
+            err = BinanceApiError(body["code"], body["msg"],
+                                  method=http_method, path=path)
+            # GÖREV 2026-12-09 (P0): -2015 imzalı istekte görüldü → geri
+            # çekilme penceresi aç (mutating dahil — okuma yolları kısılır)
+            if signed:
+                self._note_auth_error(err)
+            raise err
         if r.status_code in (429, 418):
             # code/msg taşımayan rate-limit gövdesi — veri DEĞİL, hata
             raise BinanceApiError(-1003, f"HTTP {r.status_code} rate "
-                                         f"limit (cooldown'e girildi)")
+                                         f"limit (cooldown'e girildi)",
+                                  method=http_method, path=path)
         return body
 
     # ---- public -----------------------------------------------------------
