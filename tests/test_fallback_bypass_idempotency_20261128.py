@@ -394,7 +394,12 @@ class TestFinalizeCloseIdempotency(EnaFlatReconcileBase):
     # 14) iddia sonrası ikincil kayıt hatası: muhasebe ATOMİK ve tutarlı
     # (GÖREV 2026-11-28 C: X_CONFIRMED işareti artık muhasebeyle AYNI
     # transaction'da — commit-sonrası ilk adım rm.enforce; hata verirse
-    # muhasebe+işaret kalıcı kalır, çift muhasebe ÜRETİLMEZ)
+    # muhasebe+işaret kalıcı kalır, çift muhasebe ÜRETİLMEZ.
+    # R3-P0 (2026-12-09) sözleşme güncellemesi: kural-9 enforce çağrısı
+    # istisna korumalı — commit'ten SONRA istisna yükselmesi kapanış
+    # akışını düşürüyordu. Yeni sözleşme: istisna yükselmez, hata görünür
+    # not edilir (ENFORCE_ERROR + kalıcı koruma ENTRY kilidi); muhasebe
+    # tutarlılığı ve idempotency iddiaları DEĞİŞMEDİ)
     def test_failure_after_claim_leaves_accounting_consistent(self):
         pos = self._make_pos()
         ts = T_ENTRY + 3_600_000
@@ -405,10 +410,18 @@ class TestFinalizeCloseIdempotency(EnaFlatReconcileBase):
 
         self.lc.rm.enforce = boom
         try:
-            with self.assertRaises(RuntimeError):
-                self.lc._finalize_close(pos, 99.0, 0.031, ts, source="fail")
+            # R3-P0: istisna YÜKSELMEZ — kapanış tamamlanır
+            r1 = self.lc._finalize_close(pos, 99.0, 0.031, ts,
+                                         source="fail")
         finally:
             self.lc.rm.enforce = orig
+        self.assertIsNotNone(r1)
+        # hata GÖRÜNÜR not edildi + kalıcı koruma ENTRY kilidi set
+        self.assertGreaterEqual(len(self.lc.rm.db.execute(
+            "SELECT detail FROM risk_events WHERE kind='ENFORCE_ERROR'"
+        ).fetchall()), 1)
+        self.assertEqual(
+            self.lc._get_state("protection_entry_lock"), "1")
         # kapanış muhasebesi TEK atomik UPDATE'te TAM yazıldı — tutarlı
         row = self.lc.rm._pos(pos["pos_id"])
         self.assertEqual(row["status"], "CLOSED")

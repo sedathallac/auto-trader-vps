@@ -196,6 +196,15 @@ HALT_LOCKED = "CANARY_HALT_LOCKED"
 HALT_STATES = (HALT_ACTIVE, HALT_INTENT, HALT_RISK, HALT_EXITING_ALL,
                HALT_RECON, HALT_FLAT_VERIFIED, HALT_LOCKED)
 
+# R3-P0 (2026-12-09): koruma sağlığı durumları. Kabul denetimi bulgusu:
+# HALT tetiği operatör bayrağına (enforce_fail_halt_enabled) bağlı bırakılınca
+# güvenli giriş engeli de isteğe bağlı hâle geliyordu — koruma döngüsü kırıkken
+# ENTRY emri fiziksel gönderiliyordu (denetim S6a-c/S6b). Koruma sağlığı artık
+# HALT'tan BAĞIMSIZ zorunlu bir giriş kapısıdır (fail-closed).
+PROTECTION_HEALTHY = "HEALTHY"
+PROTECTION_UNHEALTHY = "PROTECTION_UNHEALTHY"
+PROTECTION_STATE_UNKNOWN = "PROTECTION_STATE_UNKNOWN"
+
 CLIENT_PREFIX = "C281"               # sahiplik kanıtı: clientOrderId öneki
 
 # emir durumları (live_orders.status)
@@ -678,6 +687,15 @@ class LiveCanary:
         # STRATEGY_CYCLE kaydına girer — iki servisin aynı kararı
         # kullandığının kanıt kaynağı)
         self._last_brain_tick = None
+        # R3-P0 (2026-12-09): koruma sağlığı — süreç-içi kanıt. Yeni süreç
+        # HİÇBİR doğrulama kanıtıyla başlamaz (fail-closed): kalıcı latch
+        # DB'den okunur, güncellik ise YALNIZ bu sürecin kendi başarılı
+        # koruma değerlendirmesiyle kazanılır. Üretim run() akışı ilk risk
+        # tick'ini döngü thread'lerinden ÖNCE atar → strateji yolu ilk
+        # doğrulamadan önce entry deneyemez. DB'deki latch DEĞİŞTİRİLMEZ
+        # (restart'a dayanıklı kilit miras alınır, sıfırlanmaz).
+        self._protection_last_ok_wall = None
+        self._protection_lock_memory = False
         # restart güvenliği (§4.2): mutabakat BU SÜREÇ tarafından yeniden
         # kanıtlanmalı — önceki sürecin reconciled_ok değeri miras ALINMAZ
         self._set_state("reconciled_ok", 0)
@@ -1693,6 +1711,14 @@ class LiveCanary:
     def _entry_blockers(self, symbol, direction, bar_ts, now_ms):
         """Giriş öncesi tüm kapılar — ret nedenleri listesi (boş = geçer)."""
         reasons = []
+        # R3-P0 (2026-12-09): koruma sağlığı — erken görünür engel (NİHAİ
+        # zorlayıcı kontrol _entry_submission_guard'da; burası brain/H1
+        # yollarının blocker GÖRMESİ içindir — retryable, karar tüketilmez).
+        pstate, preason = self._protection_health()
+        if pstate != PROTECTION_HEALTHY:
+            reasons.append(f"{pstate} ({preason}) — koruma sağlığı "
+                           "doğrulanmış değil, yeni giriş fail-closed "
+                           "(R3-P0)")
         if self.rm.status == STATUS_HALTED or \
                 self.halt_state != HALT_ACTIVE:
             reasons.append(f"HALT ({self.rm.status}/{self.halt_state})")
@@ -2017,7 +2043,13 @@ class LiveCanary:
         flock'ı ALTINDA çağrılır (try_entry kritik bölümü). Üst katmanın
         ALLOW'una güvenilmez (TOCTOU): yetki/pause/yön/HALT burada SON KEZ
         yeniden okunur. Kilit veya okuma hatası → EntryNotAuthorized
-        (emir GÖNDERİLMEZ)."""
+        (emir GÖNDERİLMEZ).
+
+        R3-P0 (2026-12-09): koruma sağlığı da burada SON KEZ doğrulanır —
+        kritik risk koruması (rm.enforce) çalışmıyorsa/sonucu bozuksa/sağlık
+        DB'den doğrulanamıyorsa yeni ENTRY emri GÖNDERİLMEZ. HALT bayrağından
+        BAĞIMSIZDIR (enforce_fail_halt_enabled=0 iken de etkin); yalnız ENTRY
+        sınıfını etkiler (REDUCE/PROTECT bağımsız kalır)."""
         auth = self._entry_auth_status()
         if not auth.authorized:
             self.rm._event("ENTRY_AUTH_BLOCKED",
@@ -2037,6 +2069,16 @@ class LiveCanary:
                 self.halt_state != HALT_ACTIVE:
             raise EntryNotAuthorized("HALT",
                                      f"{self.rm.status}/{self.halt_state}")
+        # R3-P0: NİHAİ kelam — gönderime en yakın kontrol. Diğer kapılar
+        # geçilmiş olsa bile koruma sağlığı doğrulanmadıysa emir ÇIKMAZ.
+        pstate, preason = self._protection_health()
+        if pstate != PROTECTION_HEALTHY:
+            try:
+                self.rm._event("ENTRY_PROTECTION_BLOCKED",
+                               f"{symbol} {pstate}: {preason}")
+            except Exception:
+                pass
+            raise EntryNotAuthorized(pstate, preason)
 
     def _submit_exchange_order(self, symbol, side, type_, *,
                                quantity=None, reduce_only=None,
@@ -2493,8 +2535,16 @@ class LiveCanary:
 
         AŞAMA 5.5 (R6/R13): bağımsız ENTRY yetkisi de burada YENİDEN
         okunur; PAUSE katı parser ile (bilinmeyen değer RED — R13).
+
+        R3-P0 (2026-12-09): koruma sağlığı da flock altında YENİDEN
+        okunur — HALT bayrağından bağımsız fail-closed giriş engeli.
         """
         reasons = []
+        pstate, preason = self._protection_health()
+        if pstate != PROTECTION_HEALTHY:
+            reasons.append(f"{pstate} ({preason}) — koruma sağlığı "
+                           "doğrulanmış değil, yeni giriş fail-closed "
+                           "(R3-P0)")
         p = parse_flag_strict(self._get_state(ENTRY_PAUSE_KEY))
         if p == FLAG_TRUE:
             reasons.append("ENTRY_PAUSED (operatör giriş duraklatması)")
@@ -3477,7 +3527,23 @@ class LiveCanary:
                 self._db_rollback()   # muhasebe + işaretler hep birlikte geri
                 raise
         # ---- commit SONRASI (farklı bağlantı / dış API) -------------------
-        self.rm.enforce(now_ms)  # risk azaltan kapanış (kural 9) — tek kez
+        # R3-P0 (2026-12-09): kural-9 yeniden değerlendirmesi istisna
+        # korumalı — muhasebe ZATEN commit edildi; enforce kırıkken burada
+        # patlamak kapanan pozisyonun EXIT akışını (initiate_risk_exit
+        # çağıranlarını) düşürür ve POSITION_CLOSED olayını + koruma
+        # temizliğini kaybettirir. Yeniden değerlendirme idempotent:
+        # sonraki risk tick'i toparlar (yukarıdaki docstring sözleşmesi).
+        # Hata görünür şekilde not edilir → kalıcı ENTRY kilidi set olur.
+        try:
+            self.rm.enforce(now_ms)  # risk azaltan kapanış (kural 9) — tek kez
+        except Exception as e:
+            try:
+                self._note_protection_loop_failure(
+                    "ENFORCE_ERROR", "enforce_fail_consecutive", e)
+            except Exception:
+                # sayaç yazımı da patladı — muhasebe zarar GÖRMEDİ; hata
+                # cyc/jsonl kayıtlarında zaten görünür olacak
+                pass
         self.rm._event("POSITION_CLOSED",
                        f"pos {pos['pos_id']} {pos['symbol']} realized "
                        f"{realized:.6f} exit_px {exit_px} ({source})")
@@ -4313,12 +4379,193 @@ class LiveCanary:
     # çalışır, HALT tetiği operatör onayına tabidir.
     ENFORCE_FAIL_HALT_THRESHOLD = 3
 
+    # R3-P0 (2026-12-09): koruma güncellik eşiği — DUVAR SAATİ saniyesi.
+    # risk_tick 5 sn'de bir atar; 60 sn (12 missed tick) içinde tek başarılı
+    # değerlendirme bile yoksa koruma döngüsü güncel DEĞİLDİR (sessizce ölmüş
+    # thread dahil) → PROTECTION_STATE_UNKNOWN → yeni ENTRY engellenir. Duvar
+    # saati bilinçli: FakeClock testleri saati günler ileri alabilir; koruma
+    # güncelliği üretimde GERÇEK zamanla ölçülür.
+    PROTECTION_STALE_S = 60.0
+
+    def _protection_health(self):
+        """R3-P0: TEK ve tutarlı koruma sağlığı durumu.
+
+        Dönüş: (durum, neden). Durumlar:
+          PROTECTION_HEALTHY        — koruma doğrulanmış VE güncel
+          PROTECTION_UNHEALTHY      — koruma döngüsü hatası kilidi aktif
+          PROTECTION_STATE_UNKNOWN  — sağlık doğrulanamıyor (DB okuma
+                                      hatası / geçersiz latch / bu süreçte
+                                      hiç doğrulama yok / doğrulama bayat)
+
+        Fail-closed: HEALTHY olmayan HER durum yeni ENTRY'yi engeller
+        (_entry_submission_guard / _final_entry_gate / _entry_blockers).
+        HALT bayrağından bağımsızdır. Yalnız ENTRY sınıfını etkiler —
+        REDUCE/PROTECT (çıkış/koruma) emirleri bağımsızdır (kabul C)."""
+        try:
+            latch = self._get_state("protection_entry_lock")
+        except Exception as e:
+            return (PROTECTION_STATE_UNKNOWN,
+                    f"koruma kilidi DB'den okunamadı: "
+                    f"{type(e).__name__}: {e}")
+        if latch == "1":
+            return (PROTECTION_UNHEALTHY,
+                    "koruma döngüsü hatası — kalıcı ENTRY kilidi "
+                    "(operatör kurtarması gerekir: "
+                    "operator_protection_recovery)")
+        if self._protection_lock_memory:
+            # DB latch okunamadı/0 ama süreç kilidi yerinde — bu süreçte
+            # yazım başarısız olmuş olabilir; fail-closed yönü aynı
+            return (PROTECTION_UNHEALTHY,
+                    "koruma döngüsü hatası — süreç-içi kilit (DB latch "
+                    "yazımı başarısız olmuş olabilir)")
+        if latch not in (None, "", "0"):
+            return (PROTECTION_STATE_UNKNOWN,
+                    f"koruma kilidi değeri geçersiz: {latch!r}")
+        if self._protection_last_ok_wall is None:
+            return (PROTECTION_STATE_UNKNOWN,
+                    "bu süreçte koruma sağlığı henüz doğrulanmadı "
+                    "(ilk risk tick'i / operatör kurtarması bekleniyor)")
+        age = time.time() - self._protection_last_ok_wall
+        if age > self.PROTECTION_STALE_S:
+            return (PROTECTION_STATE_UNKNOWN,
+                    f"son doğrulanmış koruma değerlendirmesi {age:.0f} sn "
+                    f"önce (tazelik eşiği {self.PROTECTION_STALE_S:.0f} sn) "
+                    "— koruma döngüsü güncel değil")
+        return (PROTECTION_HEALTHY, "")
+
+    def _protection_mark_ok(self):
+        """R3-P0: başarılı koruma değerlendirmesinin kanıtı. Süreç-içi
+        güncellik işareti (duvar saati) + gözlemlenebilirlik için DB'ye
+        son-başarılı zamanı. DB yazımı YALNIZ gözlemlenebilirliktir; başarısız
+        olursa olay yazılır — bellek işareti geçerli kalır (enforce GERÇEKTEN
+        çalıştı; kilit kararını bellek + DB latch belirler, bu alan değil).
+        Tamamen istisna-güvenlidir (çağıran try bloğunu bozmaz)."""
+        self._protection_last_ok_wall = time.time()
+        try:
+            self._set_state("protection_last_ok_wall",
+                            str(int(self._protection_last_ok_wall * 1000)))
+        except Exception as e:
+            try:
+                self.rm._event("PROTECTION_HEALTH_WRITE_ERROR",
+                               f"{type(e).__name__}: {e}")
+            except Exception:
+                pass
+
+    def _protection_lock(self, reason):
+        """R3-P0: kalıcı ENTRY kilidi (fail-closed). İLK kritik koruma
+        hatasında set edilir (3 hata beklenMEZ — sayaç yalnız ek HALT
+        politikası içindir). DB yazımı + süreç-içi bellek yedeği: DB
+        yazılamasa bile BU süreç kilitli kalır; restart sonrası DB
+        okunamıyorsa guard UNKNOWN ile engeller. Başarılı risk tick'i
+        kilidi AÇMAZ — yalnız operator_protection_recovery açar."""
+        self._protection_lock_memory = True
+        written, db_err = True, ""
+        try:
+            self._set_state("protection_entry_lock", "1")
+            self._set_state("protection_lock_reason", str(reason)[:300])
+            self._set_state("protection_lock_ts", str(self._now()))
+        except Exception as e:
+            written, db_err = False, f"{type(e).__name__}: {e}"
+        try:
+            self.rm._event(
+                "PROTECTION_ENTRY_LOCK",
+                f"{reason} — yeni ENTRY kilitlendi (kalıcı; kurtarma: "
+                f"operator_protection_recovery)"
+                + ("" if written else f" [DB YAZIMI BAŞARISIZ: {db_err}]"))
+        except Exception:
+            pass
+        self._log("live_cycles.jsonl",
+                  {"t": self._now(), "kind": "PROTECTION_ENTRY_LOCK",
+                   "reason": str(reason)[:300], "db_written": written})
+
+    @staticmethod
+    def _validate_enforce_actions(actions):
+        """R3-P0: rm.enforce SONUÇ sözleşmesi doğrulaması. Beklenen: liste;
+        elemanlar dict; her elemanda dolu bir 'action' string'i; SAFE_EXIT
+        aksiyonu pos_id taşır. Bozuk/eksik/beklenmeyen tip → neden metni
+        (None = geçerli). ESKİ DAVRANIŞ: None/liste-olmayan sonuç
+        risk_tick'i TypeError ile patlatırdı (kabul denetimi S3) — artık
+        görünür ENFORCE_ERROR + kalıcı giriş kilidi."""
+        if not isinstance(actions, list):
+            return (f"enforce sonucu liste değil: "
+                    f"{type(actions).__name__}: {actions!r}")[:200]
+        for i, a in enumerate(actions):
+            if not isinstance(a, dict):
+                return (f"enforce sonucu[{i}] dict değil: "
+                        f"{type(a).__name__}")[:200]
+            act = a.get("action")
+            if not isinstance(act, str) or not act:
+                return f"enforce sonucu[{i}] 'action' eksik: {a!r}"[:200]
+            if act == "SAFE_EXIT" and not a.get("pos_id"):
+                return f"SAFE_EXIT aksiyonu pos_id taşımıyor: {a!r}"[:200]
+        return None
+
+    def operator_protection_recovery(self, operator, reason=""):
+        """R3-P0: koruma giriş kilidinin TEK açma yolu — İZOLE operatör
+        işlemi (canary_control/canary_runner'dan ÇAĞRILMAZ; kasıtlı olarak
+        hiçbir üretim kontrolüne bağlanmadı — statik test kanıtlar).
+
+        Yalnızca koruma ŞİMDİ kanıtla çalışıyorsa açar: (1) rm.enforce
+        istisnasız, (2) sonuç sözleşmeye uygun, (3) açık pozisyonların
+        tamamı değerlendirilebilir (FAIL_CLOSED_NO_DATA yok). Doğrulama
+        GERÇEK enforce değerlendirmesidir — ürettiği SAFE_EXIT işaretleri
+        korumanın çalıştığının kanıtıdır ve risk_tick'teki gibi işlenir.
+
+        Başarılı risk tick'i kilidi OTOMATİK AÇMAZ; kurtarma bilinçli
+        operatör eylemidir ve denetim izi (PROTECTION_RECOVERY: operator/
+        reason) yazar. HALT durumu AYRI operatör sürecidir — buraya
+        DOKUNULMAZ (rm.operator_release + operator_release)."""
+        operator = str(operator or "").strip()
+        if not operator:
+            return {"recovered": False,
+                    "reason": "operatör kimliği zorunludur"}
+        try:
+            actions = self.rm.enforce(self._now())
+        except Exception as e:
+            return {"recovered": False,
+                    "reason": f"koruma hâlâ hatalı: "
+                              f"{type(e).__name__}: {e}"}
+        bad = self._validate_enforce_actions(actions)
+        if bad is not None:
+            return {"recovered": False,
+                    "reason": f"koruma sonucu geçersiz: {bad}"}
+        if any(isinstance(a, dict)
+               and a.get("action") == "FAIL_CLOSED_NO_DATA"
+               for a in actions):
+            return {"recovered": False,
+                    "reason": "açık pozisyon zararı hesaplanamıyor (mark "
+                              "yok/stale) — önce veri sağlığını düzeltin"}
+        try:
+            self._set_state("protection_entry_lock", "0")
+            self._set_state("protection_lock_reason", "")
+            for key in ("enforce_fail_consecutive",
+                        "risk_tick_fail_consecutive"):
+                self._set_state(key, "0")
+        except Exception as e:
+            # kilit temizlenemedi → bellek kilidi yerinde kalır (fail-closed)
+            return {"recovered": False,
+                    "reason": f"kilit temizlenemedi: "
+                              f"{type(e).__name__}: {e}"}
+        self._protection_lock_memory = False
+        self._protection_mark_ok()
+        self.rm._event("PROTECTION_RECOVERY",
+                       f"operatör={operator} reason={str(reason)[:200]} — "
+                       "koruma ENTRY kilidi operatör onayıyla açıldı")
+        for a in actions:
+            if isinstance(a, dict) and a.get("action") == "SAFE_EXIT":
+                self.initiate_risk_exit(a["pos_id"], "POSITION_LOSS_LIMIT")
+        return {"recovered": True, "verified_actions": actions}
+
     def _note_protection_loop_failure(self, event_kind, counter_key, err):
         """F3: koruma zinciri hatasını GÖRÜNÜR kıl + ardışık say.
         risk_events'e yazar (ENFORCE_ERROR / RISK_TICK_FAIL); operatör
         bayrağı açıksa eşik aşımında kalıcı risk HALT (fail-closed yönü).
         Sayacın KENDİSİ yazılamıyorsa istisna yükselir — çağıranlar
-        yutmalı (döngü ölmesin); hata cyc/jsonl kaydında zaten görünür."""
+        yutmalı (döngü ölmesin); hata cyc/jsonl kaydında zaten görünür.
+
+        R3-P0 (2026-12-09): her kritik koruma hatası ayrıca KALICI ENTRY
+        kilidini set eder (ilk hatada; HALT bayrağından bağımsız). Kilidi
+        yalnız operator_protection_recovery açar."""
         try:
             n = int(self._get_state(counter_key) or 0) + 1
         except (TypeError, ValueError):
@@ -4326,6 +4573,13 @@ class LiveCanary:
         self._set_state(counter_key, str(n))
         self.rm._event(event_kind,
                        f"ardışık {n}: {type(err).__name__}: {err}")
+        try:
+            self._protection_lock(f"{event_kind} ardışık {n}: "
+                                  f"{type(err).__name__}: {err}")
+        except Exception:
+            # kilit yazımı da patladı — bellek kilidi _protection_lock
+            # içinde önce set edildi; döngü ölmesin
+            pass
         flag = parse_flag_strict(
             self._get_state("enforce_fail_halt_enabled"))
         if n >= self.ENFORCE_FAIL_HALT_THRESHOLD and flag == FLAG_TRUE \
@@ -4435,14 +4689,24 @@ class LiveCanary:
                 self.rm._event("RESTING_POLICY_ERROR",
                                f"{type(e).__name__}: {e}")
         # 4) limit değerlendirme (SAFE_EXIT / HALT tetikleri)
+        result_bad = None
         try:
             actions = self.rm.enforce(now)
-            # ONARIM 2026-12-08 (F3): başarılı enforce ardışık hata
-            # sayacını sıfırlar (yalnız ART ARDA hata sayılır).
-            try:
-                self._set_state("enforce_fail_consecutive", "0")
-            except sqlite3.Error:
-                pass
+            # R3-P0 (2026-12-09): SONUÇ sözleşmesi — eksik/bozuk/beklenmeyen
+            # tipte sonuç, koruma değerlendirmesinin TAMAMLANMADIĞI anlamına
+            # gelir → aşağıda aynı fail-closed yoluna girer (eskiden None
+            # sonuç TypeError ile patlatırdı; kabul denetimi S3).
+            result_bad = self._validate_enforce_actions(actions)
+            if result_bad is None:
+                # ONARIM 2026-12-08 (F3): başarılı enforce ardışık hata
+                # sayacını sıfırlar (yalnız ART ARDA hata sayılır).
+                try:
+                    self._set_state("enforce_fail_consecutive", "0")
+                except sqlite3.Error:
+                    pass
+                # R3-P0: başarılı değerlendirme koruma güncelliğini kanıtlar
+                # (giriş KİLİDİNİ açmaz — yalnız güncellik işaretler)
+                self._protection_mark_ok()
         except Exception as e:
             actions = [{"action": "ENFORCE_ERROR", "error": str(e)}]
             # ONARIM 2026-12-08 (P0/P1 denetim F3): yutulan enforce hatası
@@ -4457,6 +4721,17 @@ class LiveCanary:
                     "ENFORCE_ERROR", "enforce_fail_consecutive", e)
             except Exception:
                 pass   # sayaç yazılamadı — döngü yaşasın; hata zaten cyc'de
+        else:
+            if result_bad is not None:
+                # R3-P0: sonuç bozuk → koruma değerlendirmesi TAMAMLANMADI:
+                # görünür olay + sayaç + KALICI giriş kilidi (çökme YOK)
+                actions = [{"action": "ENFORCE_ERROR", "error": result_bad}]
+                try:
+                    self._note_protection_loop_failure(
+                        "ENFORCE_ERROR", "enforce_fail_consecutive",
+                        ValueError(result_bad))
+                except Exception:
+                    pass
         cyc["risk_actions"] = actions
         for a in actions:
             if isinstance(a, dict) and a.get("action") == "SAFE_EXIT":

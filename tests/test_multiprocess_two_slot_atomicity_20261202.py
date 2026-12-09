@@ -129,6 +129,13 @@ def _child_worker(db_path, workdir, idx, symbol, bar_ts, notional, now_ms,
         for s in ex.symbols:
             ex.set_mark(s, 100.0)
             lc.rm.update_mark(s, 100.0, now_ms)
+        # R3-P0 (2026-12-09): üretim run() sırasının birebir izi —
+        # startup_reconcile → İLK risk_tick → ancak sonra entry. Koruma
+        # sağlığı (R3-P0) bu süreçte ilk başarılı koruma değerlendirmesiyle
+        # doğrulanır; bu fixture değişikliği testin İDDİASINI zayıltmaz
+        # (hâlâ 3 süreç 2 slot için yarışıyor; yalnızca başlangıç sözleşmesi
+        # üretimle hizalanır).
+        lc.risk_tick(now_ms)
         # bu sürecin KENDİ POST'larını ölçmek için taban çizgisi (fork
         # kopyası ebeveynin post_calls geçmişini de taşır)
         posts_baseline = len(ex.post_calls)

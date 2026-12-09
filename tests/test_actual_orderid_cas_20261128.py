@@ -269,6 +269,12 @@ class TestPostCommitDurability(ActualOrderIdBase):
     # C1) commit SONRASI rm.enforce hatası: muhasebe + X_CONFIRMED işareti
     #     kalıcı ve TUTARLI; _progress_exit kapanmış pozisyonu tekrar
     #     ilerletmez; tekrar finalize çift muhasebe ÜRETMEZ
+    #     R3-P0 (2026-12-09) sözleşme güncellemesi: kural-9 enforce çağrısı
+    #     artık istisna korumalı — commit'ten SONRA patlamak kapanış
+    #     akışını düşürüp POSITION_CLOSED olayını kaybettiriyordu. Yeni
+    #     sözleşme DAHA GÜÇLÜDÜR: istisna yükselmez, hata görünür not
+    #     edilir (ENFORCE_ERROR + kalıcı koruma ENTRY kilidi) ve eski
+    #     denetim-izi gap'i KAPANIR (olay yazılır).
     def test_enforce_failure_after_commit_state_and_marker_consistent(self):
         pos, qty, prot_cid = self._legacy_setup()
         ts = T_ENTRY + DT_CLOSE
@@ -279,10 +285,12 @@ class TestPostCommitDurability(ActualOrderIdBase):
 
         self.lc.rm.enforce = boom
         try:
-            with self.assertRaises(RuntimeError):
-                self.lc._finalize_close(pos, 97.0, 0.025, ts, source="dur")
+            # R3-P0: istisna YÜKSELMEZ — kapanış akışı tamamlanır
+            realized = self.lc._finalize_close(pos, 97.0, 0.025, ts,
+                                               source="dur")
         finally:
             self.lc.rm.enforce = orig
+        self.assertIsNotNone(realized)
         row = self.lc.rm._pos(1)
         self.assertEqual(row["status"], "CLOSED")       # muhasebe kalıcı
         self.assertAlmostEqual(row["exit_px"], 97.0, places=9)
@@ -291,9 +299,14 @@ class TestPostCommitDurability(ActualOrderIdBase):
         # toparlama işareti muhasebeyle AYNI transaction'da yazıldı
         self.assertEqual(
             self.lc._live_pos_row(1)["exit_status"], X_CONFIRMED)
-        # event enforce SONRASINDA yazılırdı → bu akışta yazılamadı
-        # (denetim-izi gap'i BİLİNEN sınırdır; muhasebe KAYBOLMADI)
-        self.assertEqual(len(self._pos_events("POSITION_CLOSED")), 0)
+        # R3-P0: denetim-izi gap'i KAPANDI — olay artık yazılır
+        self.assertEqual(len(self._pos_events("POSITION_CLOSED")), 1)
+        # hata GÖRÜNÜR not edildi + kalıcı koruma ENTRY kilidi set
+        self.assertGreaterEqual(len(self.lc.rm.db.execute(
+            "SELECT detail FROM risk_events WHERE kind='ENFORCE_ERROR'"
+        ).fetchall()), 1)
+        self.assertEqual(
+            self.lc._get_state("protection_entry_lock"), "1")
         # _progress_exit işareti görür → yarım kalan çıkış akışı TEKRAR
         # ayağa kalkmaz (istisna YOK, yeni emir POST YOK)
         posts = [dict(c) for c in self.ex.post_calls]
@@ -302,7 +315,7 @@ class TestPostCommitDurability(ActualOrderIdBase):
         # tekrar finalize → no-op
         self.assertIsNone(
             self.lc._finalize_close(pos, 50.0, 9.9, ts + 1, source="r"))
-        self.assertEqual(len(self._pos_events("POSITION_CLOSED")), 0)
+        self.assertEqual(len(self._pos_events("POSITION_CLOSED")), 1)
 
     # C2) işaret yazımı (commit ÖNCESİ) hatası → rollback: pozisyon OPEN
     #     kalır, muhasebe YOK; kanıtla temiz retry mümkün
