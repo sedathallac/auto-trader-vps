@@ -696,6 +696,11 @@ class LiveCanary:
         # (restart'a dayanıklı kilit miras alınır, sıfırlanmaz).
         self._protection_last_ok_wall = None
         self._protection_lock_memory = False
+        # GÖREV 2026-12-09 (P0, Aşama 2.2.G): drift_unverifiable latch'inin
+        # süreç-içi yedeği — DB latch yazımı SQLite lock vb. ile başarısız
+        # olursa BU süreç yine de fail-closed kalır (protection kilidiyle
+        # aynı desen). Restart sonrası DB latch okunur.
+        self._drift_unverifiable_memory = False
         # R3B (2026-12-09): fallback re-kick'inin pozisyon başına EN FAZ
         # bir kez denenmesi (çıkış akışı başlamadan kalan SAFE_EXIT+X_NONE
         # penceresinde her tick initiate çağrısını tekrarlamamak için)
@@ -976,10 +981,13 @@ class LiveCanary:
             open_orders = self.exchange.open_orders()
             try:
                 open_algos = self.exchange.open_algo_orders()
-            except ExchangeUnavailable:
+            except (ExchangeUnavailable, BinanceApiError):
                 open_algos = []
                 rec["algo_orders_unreadable"] = True
-        except ExchangeUnavailable as e:
+        except (ExchangeUnavailable, BinanceApiError) as e:
+            # GÖREV 2026-12-09 (P0, Aşama 2.2.B): imzalı GET'lerde
+            # BinanceApiError (ör. -2015) da FAIL_CLOSED — eskiden bu
+            # istisna run()'ı öldürürdü (systemd restart döngüsü).
             rec["result"] = "FAIL_CLOSED"
             rec["error"] = str(e)
             self._set_state("reconciled_ok", 0)
@@ -1712,6 +1720,42 @@ class LiveCanary:
                 f"{self.operational_max_positions}, dolu slot {occ} — "
                 + "; ".join(detail)[:180] + ")")
 
+    def _failclosed_state_reasons(self):
+        """GÖREV 2026-12-09 (P0, Aşama 2.2/3): hesap/veri bütünlüğü
+        latch'lerinin fail-closed giriş engelleri. Hem _entry_blockers
+        (brain/H1 yolları engelleri ERKEN görür — retryable) hem
+        _entry_submission_guard (NİHAİ kelam: gönderime en yakın kontrol)
+        AYNI listeyi kullanır → tek zorunlu gönderim kapısına ulaşan
+        hiçbir yol bu latch'leri atlamadan ENTRY gönderemez (S6 dersleri:
+        fiziksel POST kanıtıyla doğrulanır)."""
+        reasons = []
+        if self._get_state("feed_down_ts"):
+            reasons.append("Mark Price feed kesintide (fail-closed)")
+        if str(self._get_state("reconciled_ok") or "0") != "1":
+            reasons.append("startup mutabakatı tamam değil")
+        if str(self._get_state("unowned_position_seen") or "0") == "1":
+            reasons.append("sahipliği kanıtlanamayan pozisyon/emir var "
+                           "(yeni giriş engelli)")
+        if str(self._get_state("unowned_order_seen") or "0") == "1":
+            reasons.append("sahipliği kanıtlanamayan açık EMİR var "
+                           "(C281 öneksiz regular/algo emir — yeni giriş "
+                           "engelli)")
+        if str(self._get_state("position_state_unknown") or "0") == "1":
+            reasons.append("pozisyon durumu bilinmiyor (fail-closed)")
+        # GÖREV 2026-12-09 (P0, Aşama 2.2.G): defter↔borsa mutabakatı
+        # okunamıyorsa (positionRisk hatası — EU VE BinanceApiError) yeni
+        # giriş fail-closed. Latch yalnız BAŞARILI drift okumasıyla çözülür.
+        # Bellek yedeği: DB latch yazımı başarısız olsa da bu süreçte bloke.
+        if self._drift_unverifiable_memory or \
+                str(self._get_state("drift_unverifiable") or "0") == "1":
+            reasons.append("defter↔borsa mutabakatı okunamıyor (drift "
+                           "fail-closed)")
+        if self._get_state("feed_recovered_pending_reconcile") == "1":
+            reasons.append("feed geri döndü — mutabakat bekleniyor")
+        if str(self._get_state("protection_unverifiable") or "0") == "1":
+            reasons.append("koruma emri doğrulanamıyor (F-c fail-closed)")
+        return reasons
+
     def _entry_blockers(self, symbol, direction, bar_ts, now_ms):
         """Giriş öncesi tüm kapılar — ret nedenleri listesi (boş = geçer)."""
         reasons = []
@@ -1753,26 +1797,9 @@ class LiveCanary:
             reasons.append(f"T0 öncesi/eski sinyal (karar {bar_ts + BAR_MS} "
                            f"<= t0 {self.t0_ms}) — eski -1x8 hedefleri emir "
                            "oluşturamaz")
-        if self._get_state("feed_down_ts"):
-            reasons.append("Mark Price feed kesintide (fail-closed)")
-        if str(self._get_state("reconciled_ok") or "0") != "1":
-            reasons.append("startup mutabakatı tamam değil")
-        if str(self._get_state("unowned_position_seen") or "0") == "1":
-            reasons.append("sahipliği kanıtlanamayan pozisyon/emir var "
-                           "(yeni giriş engelli)")
-        # GÖREV 2026-11-27 §3.6: yabancı açık EMİR (C281 öneksiz
-        # regular/algo) ayrı latch — pozisyonu olmasa da sahiplik
-        # kanıtlanamayan emir yeni girişi bloklar (fail-closed).
-        if str(self._get_state("unowned_order_seen") or "0") == "1":
-            reasons.append("sahipliği kanıtlanamayan açık EMİR var "
-                           "(C281 öneksiz regular/algo emir — yeni giriş "
-                           "engelli)")
-        if str(self._get_state("position_state_unknown") or "0") == "1":
-            reasons.append("pozisyon durumu bilinmiyor (fail-closed)")
-        if self._get_state("feed_recovered_pending_reconcile") == "1":
-            reasons.append("feed geri döndü — mutabakat bekleniyor")
-        if str(self._get_state("protection_unverifiable") or "0") == "1":
-            reasons.append("koruma emri doğrulanamıyor (F-c fail-closed)")
+        # GÖREV 2026-12-09 (P0): veri bütünlüğü latch'leri ortak listeden —
+        # NİHAİ kontrol (_entry_submission_guard) AYNI listeyi kullanır.
+        reasons.extend(self._failclosed_state_reasons())
         # likidasyon kapısı (§6)
         mark = self.rm._mark(symbol, now_ms)
         ok, reason = self.liq.verify(symbol)
@@ -2083,6 +2110,24 @@ class LiveCanary:
             except Exception:
                 pass
             raise EntryNotAuthorized(pstate, preason)
+        # GÖREV 2026-12-09 (P0, Aşama 2.2/3): veri bütünlüğü latch'leri de
+        # NİHAİ kontrolde (drift / feed / mutabakat / sahiplik / koruma
+        # doğrulaması). _entry_blockers'la AYNI liste — gönderim kapısına
+        # ulaşan hiçbir yol bu latch'leri atlamadan ENTRY gönderemez.
+        # Latch okumasının kendi başarısızlığı da fail-closed (guard sözleşmesi).
+        try:
+            fc_reasons = self._failclosed_state_reasons()
+        except Exception as e:
+            raise EntryNotAuthorized(
+                "STATE_READ_ERROR", f"veri bütünlüğü latch'i okunamadı: {e}")
+        if fc_reasons:
+            try:
+                self.rm._event("ENTRY_STATE_BLOCKED",
+                               f"{symbol} {' | '.join(fc_reasons)[:300]}")
+            except Exception:
+                pass
+            raise EntryNotAuthorized(
+                "DATA_INTEGRITY", " | ".join(fc_reasons)[:300])
 
     def _submit_exchange_order(self, symbol, side, type_, *,
                                quantity=None, reduce_only=None,
@@ -3016,7 +3061,10 @@ class LiveCanary:
         # F-g: koruma yerleşiminden ÖNCE gerçek pozisyonu taze oku
         try:
             amt = self._exchange_amt(symbol)
-        except ExchangeUnavailable:
+        except (ExchangeUnavailable, BinanceApiError):
+            # GÖREV 2026-12-09 (P0, Aşama 2.2.F): -2015 ailesi de kesintiyle
+            # AYNI yolu izler — P_PENDING (sonraki tick yeniden denenir);
+            # körlemesine emir YOK, uydurma miktar YOK.
             self._update_live_pos(pos_id, protection_status=P_PENDING)
             return {"status": P_PENDING, "note": "positionRisk okunamadı"}
         if amt is None or abs(amt) < 1e-12 or direction * amt < 0:
@@ -3143,7 +3191,9 @@ class LiveCanary:
                         found = q
                 except (ExchangeUnavailable, BinanceApiError):
                     found = None
-        except ExchangeUnavailable:
+        except (ExchangeUnavailable, BinanceApiError):
+            # GÖREV 2026-12-09 (P0, Aşama 2.2.F): okuma hatası = emir YOK
+            # DEĞİL — doğrulanamıyor (fail-closed). PROTECTED sayılmaz.
             return False                    # F-c: doğrulanamıyor → PROTECTED değil
         if found is None:
             return False
@@ -3306,8 +3356,10 @@ class LiveCanary:
         pos = self.rm._pos(pos_id)
         try:
             amt = self._exchange_amt(pos["symbol"])
-        except ExchangeUnavailable as e:
-            # kesinti: flat İDDİA EDİLMEZ — bekle (§3 bağlantı kesilirse)
+        except (ExchangeUnavailable, BinanceApiError) as e:
+            # kesinti/kimlik hatası: flat İDDİA EDİLMEZ — bekle (§3 bağlantı
+            # kesilirse). GÖREV 2026-12-09 (P0): BinanceApiError da aynı
+            # fail-closed yolu izler (çıkış X_UNCONFIRMED — sonraki tick).
             self._update_live_pos(pos_id, exit_status=X_UNCONFIRMED,
                                   exit_reason=f"{reason} (feed down: {e})")
             self.rm._event("EXIT_PENDING_UNCONFIRMED",
@@ -3396,7 +3448,9 @@ class LiveCanary:
             return True                # zaten kapatıldı — üzerine yazma
         try:
             amt = self._exchange_amt(pos["symbol"])
-        except ExchangeUnavailable:
+        except (ExchangeUnavailable, BinanceApiError):
+            # GÖREV 2026-12-09 (P0): okunamayan durumda flat İDDİA EDİLMEZ
+            # (F-b) — BinanceApiError da dahil; sahte CLOSED yazımı YOK.
             self._update_live_pos(pos_id, exit_status=X_UNCONFIRMED)
             return False
         if amt is None or abs(amt) >= 1e-12:
@@ -4142,7 +4196,7 @@ class LiveCanary:
             # kesinti sonrası: taze positionRisk ile devam
             try:
                 amt = self._exchange_amt(pos["symbol"])
-            except ExchangeUnavailable:
+            except (ExchangeUnavailable, BinanceApiError):
                 return
             if amt is None:
                 return
@@ -4156,9 +4210,11 @@ class LiveCanary:
             try:
                 resp = self.exchange.query_order(pos["symbol"],
                                                  client_order_id=cid)
-            except ExchangeUnavailable:
-                return
             except BinanceApiError as e:
+                # NOT (2026-12-09 düzeltme): BinanceApiError maddesi
+                # ÖNCE gelmek zorunda — önceki genişletme (tuple içinde
+                # BinanceApiError) -2011'i de yutup 'never applied → yeni
+                # intent' kurtarma yolunu ölü kod yapıyordu.
                 if e.is_unknown_order():
                     # emir borsada HİÇ YOK (istek ulaşmamış) → intent'i kapat,
                     # positionRisk'e bak (körlemesine tekrar gönderme)
@@ -4169,12 +4225,22 @@ class LiveCanary:
                                                "note": "never applied"})
                     try:
                         amt = self._exchange_amt(pos["symbol"])
-                    except ExchangeUnavailable:
+                    except (ExchangeUnavailable, BinanceApiError):
                         return
                     if amt is not None and abs(amt) < 1e-12:
                         self._check_flat_and_finalize(pos_id)
                     else:
                         self._update_live_pos(pos_id, exit_status=X_UNCONFIRMED)
+                else:
+                    # GÖREV 2026-12-09 (P0): -2011 DIŞI BinanceApiError (ör.
+                    # -2015) — bu turda çözülemez → bekle; körlemesine
+                    # yeniden çıkış POST'u YOK. Görünür olay (aşama etiketli).
+                    self._stage_error_event(
+                        "EXIT_QUERY_API_ERROR", "progress_exit.query_order",
+                        e, symbol=pos["symbol"], pos_id=pos_id, client_id=cid,
+                        note="çıkış emri sorgulanamadı — sonraki tick")
+                return
+            except ExchangeUnavailable:
                 return
             status = resp.get("status")
             self._upsert_order(cid, "EXIT", pos["symbol"], status,
@@ -4184,7 +4250,7 @@ class LiveCanary:
                     # doldu ama hâlâ açık → kalan için YENİ intent (doğrulanmış)
                     try:
                         amt = self._exchange_amt(pos["symbol"])
-                    except ExchangeUnavailable:
+                    except (ExchangeUnavailable, BinanceApiError):
                         return
                     if amt and abs(amt) >= 1e-12:
                         self._submit_exit(pos_id, abs(amt), "partial_remainder")
@@ -4194,7 +4260,7 @@ class LiveCanary:
         # PENDING/PARTIAL: pozisyon hâlâ açık mı → kalan miktar takibi
         try:
             amt = self._exchange_amt(pos["symbol"])
-        except ExchangeUnavailable:
+        except (ExchangeUnavailable, BinanceApiError):
             return
         if amt is None:
             return
@@ -4355,7 +4421,9 @@ class LiveCanary:
                     return                  # UNKNOWN var → HALT devam eder
                 self._transition_halt(HALT_FLAT_VERIFIED,
                                       "tüm semboller flat doğrulandı")
-            except ExchangeUnavailable:
+            except (ExchangeUnavailable, BinanceApiError):
+                # GÖREV 2026-12-09 (P0): kimlik/kesinti hatası → HALT
+                # beklemeye devam eder (flat İDDİA EDİLMEZ)
                 pass                          # kesinti → beklemeye devam
             return
         if state == HALT_FLAT_VERIFIED:
@@ -4647,32 +4715,69 @@ class LiveCanary:
         """F3: koruma zinciri hatasını GÖRÜNÜR kıl + ardışık say.
         risk_events'e yazar (ENFORCE_ERROR / RISK_TICK_FAIL); operatör
         bayrağı açıksa eşik aşımında kalıcı risk HALT (fail-closed yönü).
-        Sayacın KENDİSİ yazılamıyorsa istisna yükselir — çağıranlar
-        yutmalı (döngü ölmesin); hata cyc/jsonl kaydında zaten görünür.
 
         R3-P0 (2026-12-09): her kritik koruma hatası ayrıca KALICI ENTRY
         kilidini set eder (ilk hatada; HALT bayrağından bağımsız). Kilidi
-        yalnız operator_protection_recovery açar."""
+        yalnız operator_protection_recovery açar.
+
+        GÖREV 2026-12-09 (Aşama 3.2 — sıralama onarımı): İLK kritik koruma
+        hatasında kilit, sayaç ve olay kaydından BAĞIMSIZ derhal devreye
+        girer. Eski sıralama (sayaç oku → sayaç yaz → olay yaz → kilit)
+        SQLite lock / DB yazım hatasında kilide HİÇ ulaşamıyordu ve
+        çağıranlar istisnayı yutuyordu → ilk kritik hatada giriş kilidi
+        DEVREYE GİRMEZDİ. Yeni sıralama: (1) süreç-içi bellek kilidi
+        ÖNCE (_protection_lock ilk satırında), (2) kalıcı DB latch denenir,
+        (3) sayaç/olay kayıtları AYRI korumalarla — biri patlarsa kilit
+        yerinde kalır ve eksiklik görünür olayla kayda geçer. Bu fonksiyon
+        artık HİÇBİR koşulda istisna yükseltmez (çağıran yutma sözleşmesi
+        korunur ama artık gerekmez)."""
+        # (1)+(2) KİLİT ÖNCE — sayaç/olay kaydından bağımsız. _protection_lock
+        # kendi içinde: bellek kilidi İLK satırda set, DB latch + olay + jsonl
+        # her biri ayrı try'da. Buradaki dış try savunma-derinliğidir.
+        try:
+            self._protection_lock(f"{event_kind}: {type(err).__name__}: {err}")
+        except Exception:
+            pass    # teorik olarak erişilmez; bellek kilidi zaten atıldı
+        # (3) sayaç — okuma/yazma ayrı korumalı; yazılamazsa kilit yerinde
+        n = 1
         try:
             n = int(self._get_state(counter_key) or 0) + 1
-        except (TypeError, ValueError):
-            n = 1
-        self._set_state(counter_key, str(n))
-        self.rm._event(event_kind,
-                       f"ardışık {n}: {type(err).__name__}: {err}")
+        except Exception as e:
+            # sayaç OKUNAMADI (DB hatası dahil) — 1'den başla; kilit zaten atılı
+            try:
+                self.rm._event(
+                    f"{event_kind}_COUNTER_READ_ERROR",
+                    f"{counter_key}: {type(e).__name__}: {e} — sayaç 1'den "
+                    "sayılmaya devam ediyor; ENTRY kilidi zaten aktif")
+            except Exception:
+                pass
         try:
-            self._protection_lock(f"{event_kind} ardışık {n}: "
-                                  f"{type(err).__name__}: {err}")
+            self._set_state(counter_key, str(n))
+        except Exception as e:
+            # sayaç YAZILAMADI — kilit atılmış durumda; eksiklik görünür
+            try:
+                self.rm._event(
+                    f"{event_kind}_COUNTER_WRITE_ERROR",
+                    f"{counter_key}={n}: {type(e).__name__}: {e} — sayaç "
+                    "yazılamadı; ENTRY kilidi zaten aktif")
+            except Exception:
+                pass
+        try:
+            self.rm._event(event_kind,
+                           f"ardışık {n}: {type(err).__name__}: {err}")
         except Exception:
-            # kilit yazımı da patladı — bellek kilidi _protection_lock
-            # içinde önce set edildi; döngü ölmesin
+            pass    # olay yazılamadı — hata cyc/jsonl kaydında görünür
+        # HALT bayrağı politikası (mevcut sözleşme) — okuma/yazım hatası bu
+        # zinciri de bozmasın; her adım kendi korumasında
+        try:
+            flag = parse_flag_strict(
+                self._get_state("enforce_fail_halt_enabled"))
+            if n >= self.ENFORCE_FAIL_HALT_THRESHOLD and flag == FLAG_TRUE \
+                    and self.rm.status != STATUS_HALTED:
+                self.rm._halt(f"enforce/risk_tick ardışık {n} hata "
+                              f"(operatör bayrağı enforce_fail_halt_enabled)")
+        except Exception:
             pass
-        flag = parse_flag_strict(
-            self._get_state("enforce_fail_halt_enabled"))
-        if n >= self.ENFORCE_FAIL_HALT_THRESHOLD and flag == FLAG_TRUE \
-                and self.rm.status != STATUS_HALTED:
-            self.rm._halt(f"enforce/risk_tick ardışık {n} hata "
-                          f"(operatör bayrağı enforce_fail_halt_enabled)")
         return n
 
     def _note_risk_loop_failure(self, err):
@@ -4680,6 +4785,29 @@ class LiveCanary:
         aynı sözleşme, ayrı sayaç anahtarı."""
         return self._note_protection_loop_failure(
             "RISK_TICK_FAIL", "risk_tick_fail_consecutive", err)
+
+    def _stage_error_event(self, kind, stage, err, symbol=None, pos_id=None,
+                           client_id=None, note=""):
+        """GÖREV 2026-12-09 (P0, Aşama 2.3): aşama etiketli güvenli hata
+        olayı. Alanlar: risk aşaması, endpoint (yalnız YOL — sorgu dizgisi/
+        imza/anahtar ASLA yoktur), HTTP yöntemi, hata sınıfı, Binance kodu,
+        symbol, pos_id, client id (borsanın zaten gördüğü C281 öneki —
+        gizli DEĞİL) ve bağlam notu. Hiçbir koşulda istisna yükseltmez."""
+        try:
+            code = getattr(err, "code", None)
+            path = getattr(err, "path", None)
+            method = getattr(err, "method", None)
+            detail = (f"stage={stage} err={type(err).__name__}"
+                      + (f" code={code}" if code is not None else "")
+                      + (f" endpoint={method} {path}" if path else "")
+                      + (f" symbol={symbol}" if symbol else "")
+                      + (f" pos={pos_id}" if pos_id is not None else "")
+                      + (f" cid={client_id}" if client_id else "")
+                      + (f" {note}" if note else "")
+                      + f": {err}")[:500]
+            self.rm._event(kind, detail)
+        except Exception:
+            pass
 
     def risk_tick(self, now_ms=None):
         now = now_ms or self._now()
@@ -4707,7 +4835,15 @@ class LiveCanary:
                 self.rm._event("FEED_RECOVERED", "mark akışı geri döndü — "
                                "mutabakat gerekli")
             cyc["marks_n"] = marks_n
-        except ExchangeUnavailable as e:
+        except (ExchangeUnavailable, BinanceApiError) as e:
+            # GÖREV 2026-12-09 (P0, Aşama 2.2.A): BinanceApiError da (ör.
+            # rate-limit -1003 gövdesi) mark akışını aynı fail-closed yoluna
+            # sokar — eskiden BinanceApiError tüm risk_tick'i patlatırdı
+            # (enforce/çıkış/koruma o turda atlanırdı; 626 RISK_TICK_ERROR
+            # vakasının mekanizması).
+            if isinstance(e, BinanceApiError):
+                self._stage_error_event("MARK_FEED_API_ERROR", "risk_tick.mark",
+                                        e, note="mark feed kesinti sayılır")
             if not self._get_state("feed_down_ts"):
                 self._set_state("feed_down_ts", now)
                 self.rm._event("FEED_OUTAGE", str(e))   # kalıcı olay (§9)
@@ -4722,7 +4858,14 @@ class LiveCanary:
                 self._set_state("reconciled_ok", 1)
                 self.rm._event("FEED_RECONCILED", "kesinti sonrası mutabakat "
                                "tamam")
-            except ExchangeUnavailable:
+            except (ExchangeUnavailable, BinanceApiError) as e:
+                # GÖREV 2026-12-09 (P0, Aşama 2.2.B): _position_risk_map
+                # imzalı GET — BinanceApiError (ör. -2015) da kesintiyle
+                # AYNI fail-closed yolu izler (mutabakat beklemede kalır).
+                if isinstance(e, BinanceApiError):
+                    self._stage_error_event(
+                        "RECONCILE_API_ERROR", "risk_tick.feed_reconcile", e,
+                        note="mutabakat beklemede (fail-closed)")
                 cyc["reconcile_pending"] = True
                 self._log("live_cycles.jsonl", cyc)
                 return cyc
@@ -4760,7 +4903,24 @@ class LiveCanary:
                 "'ENTRY' AND (status IN ('UNKNOWN','SUBMITTED',"
                 "'PARTIALLY_FILLED') OR (status='FILLED' AND (pos_id IS "
                 "NULL OR pos_id='')))"):
-            self._resolve_entry_order(row[0], row[1])
+            # GÖREV 2026-12-09 (P0, Aşama 2.2.C): tek emrin çözümleme
+            # hatası (borsa VEYA defter kaynaklı) risk_tick'in kalanını
+            # (enforce/çıkış/koruma) devre dışı bırakamaz — emir başına
+            # görünür olay, döngü devam eder. Borsa hataları zaten
+            # _resolve_entry_order_locked içinde sınıflanır (UNKNOWN emir
+            # körlemesine yeniden POST EDİLMEZ — §2.3).
+            try:
+                self._resolve_entry_order(row[0], row[1])
+            except (ExchangeUnavailable, BinanceApiError) as e:
+                self._stage_error_event(
+                    "ENTRY_RESOLVE_ERROR", "risk_tick.resolve_entry", e,
+                    symbol=row[1], client_id=row[0],
+                    note="askıda giriş emri bu turda çözülemedi")
+            except Exception as e:
+                self._stage_error_event(
+                    "ENTRY_RESOLVE_ERROR", "risk_tick.resolve_entry", e,
+                    symbol=row[1], client_id=row[0],
+                    note="beklenmeyen hata — sonraki tick yeniden denenir")
         # 3.7) AŞAMA 5.5 (R7): pause/revoke sonrası dolmamış giriş emri
         # politikası (~60s'de bir; varsayılan YALNIZ görünür alarm — iptal
         # bayrağı operatör kararı). Çıkış/koruma akışlarından BAĞIMSIZ ve
@@ -4846,11 +5006,29 @@ class LiveCanary:
             self._transition_halt(HALT_INTENT,
                                   f"toplam net zarar -10 ({self.rm.status})")
         if self.halt_state != HALT_ACTIVE:
-            self.run_halt_sequence()
+            try:
+                self.run_halt_sequence()
+            except (ExchangeUnavailable, BinanceApiError) as e:
+                # GÖREV 2026-12-09 (P0): HALT defter işlemlerinin borsa
+                # hatası çıkış akışlarını durdurmasın — HALT sonraki tick
+                # ilerlemeye devam eder (durum kalıcı).
+                self._stage_error_event(
+                    "HALT_SEQUENCE_ERROR", "risk_tick.halt_sequence", e,
+                    note="HALT ilerlemesi sonraki tick sürer")
             cyc["halt_state"] = self.halt_state
         # 6) çıkış akışları + koruma doğrulama + drift
+        # GÖREV 2026-12-09 (P0, Aşama 2.2.D + Aşama 4): tek pozisyonun çıkış
+        # hatası DİĞER pozisyonların risk kontrollerini devre dışı bırakmaz —
+        # pozisyon başına izolasyon + görünür olay; hatalı pozisyonun çıkış
+        # durumu kendi fail-closed durumunda (X_UNCONFIRMED vb.) kalır.
         for pos in self.rm.open_positions():
-            self._progress_exit(pos["pos_id"])
+            try:
+                self._progress_exit(pos["pos_id"])
+            except (ExchangeUnavailable, BinanceApiError) as e:
+                self._stage_error_event(
+                    "EXIT_PROGRESS_ERROR", "risk_tick.progress_exit", e,
+                    symbol=pos["symbol"], pos_id=pos["pos_id"],
+                    note="bu pozisyonun çıkışı sonraki tick yeniden denenir")
         # 6.4) GÖREV 2026-11-28 recovery: commit sonrası koruma temizliği
         # KALAN İŞLERİ (CLOSED + P_CLEANUP) — her tick idempotent taranır;
         # Binance erişilemezse pending KALIR, sonraki tick yeniden dener.
@@ -4863,7 +5041,31 @@ class LiveCanary:
         self._verify_protections(now)
         try:
             self._drift_check(now)
-        except ExchangeUnavailable:
+        except (ExchangeUnavailable, BinanceApiError) as e:
+            # GÖREV 2026-12-09 (P0, Aşama 2.2.G): BinanceApiError (imzalı
+            # positionRisk — -2015 ailesi) da drift'i doğrulanamıyor yapar;
+            # okunamayan durum ASLA 'pozisyon yok' okunmaz (F-c/F-d).
+            # Latch: kalıcı drift_unverifiable=1 → _entry_blockers fail-closed
+            # (eski davranış yalnız cyc alanı yazıyordu — blokete bağlı
+            # DEĞİLDİ; okunamayan mutabakat girişi engellemeli). Bellek
+            # yedeği ÖNCE; DB yazımı başarısız olsa da korumalı (_protection
+            # kilidiyle aynı sıralama dersi — latch yazımı patlamamalı).
+            # Olay yalnız İLK oluşumda (5 sn'lik tick başına olay yazımı —
+            # POSITION_DRIFT taşması dersi; latch her tick yeniden set
+            # edilir, gözlemlenebilirlik kısılır, güvenlik KISILMAZ).
+            first_drift_fail = not self._drift_unverifiable_memory
+            self._drift_unverifiable_memory = True
+            try:
+                self._set_state("drift_unverifiable", 1)
+            except Exception as db_err:
+                self._stage_error_event(
+                    "DRIFT_LATCH_WRITE_ERROR", "risk_tick.drift_check",
+                    db_err,
+                    note="bellek yedeği aktif — süreç yine de fail-closed")
+            if isinstance(e, BinanceApiError) and first_drift_fail:
+                self._stage_error_event(
+                    "DRIFT_API_ERROR", "risk_tick.drift_check", e,
+                    note="mutabakat okunamadı — giriş fail-closed")
             cyc["drift_unverifiable"] = True   # F-c: okunamadı → blok nedeni
         cyc["open_positions"] = len(self.rm.open_positions())
         cyc["rm_status"] = self.rm.status
@@ -4942,61 +5144,92 @@ class LiveCanary:
         (F-c: doğrulanamıyorsa YENİ GİRİŞ bloke olur; hiçbir şey iptal
         edilmez.) PENDING/UNKNOWN koruma → çöz ve doğrula; kaybolduysa →
         yeniden yerleştir (taze positionRisk okuyarak — F-g); başarısızsa
-        çıkış."""
+        çıkış.
+
+        GÖREV 2026-12-09 (P0, Aşama 2.2.E + Aşama 4): tek SEMBOLUN koruma
+        doğrulama hatası diğer pozisyonların kontrolünü devre dışı
+        bırakamaz — pozisyon başına izolasyon; borsa hatasında
+        protection_unverifiable latch'i set edilir (giriş fail-closed) ve
+        döngü devam eder."""
         if now - int(self._get_state("last_protection_check") or 0) < 30_000:
             return
         self._set_state("last_protection_check", now)
         for pos in self.rm.open_positions():
+            try:
+                self._verify_protections_one(pos, now)
+            except (ExchangeUnavailable, BinanceApiError) as e:
+                # okunamadı → latch (F-c); diğer pozisyonlar DEVAM eder
+                self._set_state("protection_unverifiable", 1)
+                self._stage_error_event(
+                    "PROTECTION_VERIFY_ERROR",
+                    "verify_protections", e, symbol=pos["symbol"],
+                    pos_id=pos["pos_id"],
+                    note="koruma doğrulanamıyor — giriş fail-closed")
+            except Exception as e:
+                # beklenmeyen hata: yine izole — latch + görünür olay
+                self._set_state("protection_unverifiable", 1)
+                self._stage_error_event(
+                    "PROTECTION_VERIFY_ERROR",
+                    "verify_protections", e, symbol=pos["symbol"],
+                    pos_id=pos["pos_id"],
+                    note="beklenmeyen hata — giriş fail-closed")
+
+    def _verify_protections_one(self, pos, now):
+        """_verify_protections'un tek pozisyonluk gövdesi (izolasyon)."""
+        lp = self._live_pos_row(pos["pos_id"])
+        if lp is None:
+            # AŞAMA 1 (P0) 2026-11-28: pozisyon deftere işlendi ama
+            # live_positions satırı yazılamadan kesilme (crash penceresi)
+            # — eskiden sessizce ATLANIYORDU (koruma hiç doğrulanmaz,
+            # alarm yok). Onar + normal akışa al; korumasızsa çıkış.
+            self._repair_missing_live_pos_row(pos["pos_id"])
             lp = self._live_pos_row(pos["pos_id"])
             if lp is None:
-                # AŞAMA 1 (P0) 2026-11-28: pozisyon deftere işlendi ama
-                # live_positions satırı yazılamadan kesilme (crash penceresi)
-                # — eskiden sessizce ATLANIYORDU (koruma hiç doğrulanmaz,
-                # alarm yok). Onar + normal akışa al; korumasızsa çıkış.
-                self._repair_missing_live_pos_row(pos["pos_id"])
-                lp = self._live_pos_row(pos["pos_id"])
-                if lp is None:
-                    continue
-            cid = lp.get("protection_client_id")
-            if lp["protection_status"] == P_PENDING and cid:
-                o = self._order_row(cid)
-                if o and o["status"] == O_REJECTED:
-                    self._update_live_pos(pos["pos_id"],
-                                          protection_status=P_FAILED)
-                    self.initiate_risk_exit(pos["pos_id"],
-                                            "PROTECTION_REJECTED")
-                    continue
-                if o and o["status"] in (O_INTENT, O_UNKNOWN, O_SUBMITTED):
-                    self._verify_protection_order(pos["pos_id"], cid)
-                    continue
-            if lp["protection_status"] != P_VERIFIED:
-                continue
+                return
+        cid = lp.get("protection_client_id")
+        if lp["protection_status"] == P_PENDING and cid:
+            o = self._order_row(cid)
+            if o and o["status"] == O_REJECTED:
+                self._update_live_pos(pos["pos_id"],
+                                      protection_status=P_FAILED)
+                self.initiate_risk_exit(pos["pos_id"],
+                                        "PROTECTION_REJECTED")
+                return
+            if o and o["status"] in (O_INTENT, O_UNKNOWN, O_SUBMITTED):
+                self._verify_protection_order(pos["pos_id"], cid)
+                return
+        if lp["protection_status"] != P_VERIFIED:
+            return
+        try:
+            still = any(o.get("clientAlgoId") == cid
+                        for o in self.exchange.open_algo_orders(
+                            symbol=pos["symbol"]))
+            self._set_state("protection_unverifiable", 0)  # okundu → çöz
+        except (ExchangeUnavailable, BinanceApiError) as e:
+            self._set_state("protection_unverifiable", 1)  # F-c
+            self._stage_error_event(
+                "PROTECTION_VERIFY_ERROR", "verify_protections.open_algos",
+                e, symbol=pos["symbol"], pos_id=pos["pos_id"],
+                note="koruma doğrulanamıyor — giriş fail-closed")
+            return
+        if not still:
+            # tetiklenmiş olabilir → pozisyon durumu
             try:
-                still = any(o.get("clientAlgoId") == cid
-                            for o in self.exchange.open_algo_orders(
-                                symbol=pos["symbol"]))
-                self._set_state("protection_unverifiable", 0)  # okundu → çöz
-            except ExchangeUnavailable:
-                self._set_state("protection_unverifiable", 1)  # F-c
-                continue
-            if not still:
-                # tetiklenmiş olabilir → pozisyon durumu
-                try:
-                    amt = self._exchange_amt(pos["symbol"])
-                except ExchangeUnavailable:
-                    continue
-                if amt is None or abs(amt) < 1e-12:
-                    self._update_live_pos(pos["pos_id"],
-                                          protection_status=P_TRIGGERED)
-                    self._check_flat_and_finalize(pos["pos_id"])
-                else:
-                    # koruma kaybolmuş ama pozisyon açık → YENİDEN yerleştir
-                    self._update_live_pos(pos["pos_id"],
-                                          protection_status=P_PENDING)
-                    res = self._place_protection(pos["pos_id"], now)
-                    if res.get("status") == P_FAILED:
-                        self.initiate_risk_exit(pos["pos_id"],
-                                                "PROTECTION_LOST")
+                amt = self._exchange_amt(pos["symbol"])
+            except (ExchangeUnavailable, BinanceApiError):
+                return
+            if amt is None or abs(amt) < 1e-12:
+                self._update_live_pos(pos["pos_id"],
+                                      protection_status=P_TRIGGERED)
+                self._check_flat_and_finalize(pos["pos_id"])
+            else:
+                # koruma kaybolmuş ama pozisyon açık → YENİDEN yerleştir
+                self._update_live_pos(pos["pos_id"],
+                                      protection_status=P_PENDING)
+                res = self._place_protection(pos["pos_id"], now)
+                if res.get("status") == P_FAILED:
+                    self.initiate_risk_exit(pos["pos_id"],
+                                            "PROTECTION_LOST")
 
     def _drift_check(self, now):
         """Defter ↔ borsa pozisyon tutarlılığı (F-c/F-d: okunamayan durum
@@ -5044,6 +5277,19 @@ class LiveCanary:
             # temiz durumda latch'i çöz (aksi halde giriş sonsuza dek bloke
             # kalırdı); yalnız bu tick'in kanıtıyla sıfırlanır
             self._set_state("unowned_position_seen", 0)
+        # GÖREV 2026-12-09 (P0): drift okundu (pr_map başarılı) — okunamama
+        # latch'i ancak BU kanıtla çözülür (fail-closed çözülme yok). Yalnız
+        # latch'liyken yaz (tick başına gereksiz DB yazımı olmasın); bellek
+        # yedeği her durumda temizlenir (kanıt bu süreçte görüldü).
+        self._drift_unverifiable_memory = False
+        if str(self._get_state("drift_unverifiable") or "0") != "0":
+            try:
+                self._set_state("drift_unverifiable", 0)
+            except Exception as db_err:
+                self._stage_error_event(
+                    "DRIFT_LATCH_WRITE_ERROR", "drift_check.clear", db_err,
+                    note="latch DB'de 1 kalabilir — sonraki tick yeniden "
+                         "çözmeye çalışır")
         return drift
 
     # =========================================================================
@@ -5988,7 +6234,21 @@ class LiveCanary:
         """İki thread: risk loop strategy loop'u BEKLEMEZ. Başlangıçta
         önce risk + mutabakat (§4.2 restart sırası)."""
         self.acquire_worker_lock()
-        self.startup_reconcile()
+        # GÖREV 2026-12-09 (P0, Aşama 2.2.B): startup mutabakatı borsa
+        # hatasıyla çökerse FAIL_CLOSED kaydıyla döner; buradaki koruma
+        # BEKLENMEYEN hatalar (defter/DB) içindir — reconciled_ok=0 kalır
+        # (constructor'da sıfırlanır) → giriş bloklu, risk döngüsü yaşar.
+        try:
+            self.startup_reconcile()
+        except Exception as e:
+            self._stage_error_event(
+                "RECONCILE_CRASH", "run.startup_reconcile", e,
+                note="mutabakat beklenmeyen hatayla çöktü — reconciled_ok=0, "
+                     "giriş fail-closed")
+            try:
+                self._set_state("reconciled_ok", 0)
+            except Exception:
+                pass
         # ilk risk tick'ini beklemeden at (process start: ÖNCE risk)
         try:
             self.risk_tick()
