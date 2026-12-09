@@ -91,6 +91,19 @@ class FakeExchange:
         self._seq = 1000
         # senaryo kontrolleri
         self.outage = False
+        # GÖREV 2026-12-09 (P0 testleri): BinanceApiError enjeksiyonu —
+        # outage'tan FARKLI senaryo: ağ yok DEĞİL, borsa KESİN REDDEDİYOR.
+        # api_error: (code, msg) → TÜM imzalı GET'lerde yükselir (-2015
+        # üretim olayının birebir taklidi: geçersiz anahtar TÜM imzalı
+        # uçları reddeder). public_api_error: (code, msg) → yalnız
+        # premium_index'te (mark feed) yükselir.
+        self.api_error = None
+        self.public_api_error = None
+        # Mutating emir reddi: order_api_error → new_order (regular emir),
+        # algo_api_error → new_algo_order (koruma emri). (code, msg) veya
+        # None. Emir HİÇ uygulanmaz — borsa KESİN ret yanıtı döndü.
+        self.order_api_error = None
+        self.algo_api_error = None
         self.auto_trigger = False
         self.timeout_client_ids = set()     # UYGULA + UnknownResult
         self.no_apply_timeouts = set()      # UYGULAMA + UnknownResult
@@ -133,6 +146,14 @@ class FakeExchange:
         self.incomes.append({"symbol": symbol, "income": str(income),
                              "time": int(ts), "incomeType": income_type})
 
+    def _signed_api_error(self):
+        """GÖREV 2026-12-09 (P0): api_error kumandası etkinse taze
+        BinanceApiError yükseltir (aynı örnek tekrar raise edilmez —
+        traceback birikmesin)."""
+        if self.api_error is not None:
+            code, msg = self.api_error
+            raise BinanceApiError(code, msg)
+
     def _next_id(self):
         self._seq += 1
         return self._seq
@@ -170,6 +191,9 @@ class FakeExchange:
     def premium_index(self):
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
+        if self.public_api_error is not None:
+            code, msg = self.public_api_error
+            raise BinanceApiError(code, msg)
         self._check_triggers()
         return [{"symbol": s, "markPrice": str(self.mark_px[s]),
                  "time": self.mark_ts[s],
@@ -205,6 +229,7 @@ class FakeExchange:
 
     # ---- imzalı GET ---------------------------------------------------------
     def position_risk(self):
+        self._signed_api_error()
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
         out = []
@@ -224,6 +249,7 @@ class FakeExchange:
         return out
 
     def open_orders(self, symbol=None):
+        self._signed_api_error()
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
         return [dict(o) for o in self.orders.values()
@@ -231,6 +257,7 @@ class FakeExchange:
                 and (symbol is None or o["symbol"] == symbol)]
 
     def open_algo_orders(self, symbol=None):
+        self._signed_api_error()
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
         return [dict(a) for a in self.algos.values()
@@ -247,6 +274,7 @@ class FakeExchange:
         return None
 
     def query_order(self, symbol, order_id=None, client_order_id=None):
+        self._signed_api_error()
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
         o = self._find_order(symbol, order_id, client_order_id)
@@ -258,6 +286,7 @@ class FakeExchange:
         return dict(o)
 
     def query_algo_order(self, symbol=None, algo_id=None, client_algo_id=None):
+        self._signed_api_error()
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
         for a in self.algos.values():
@@ -269,11 +298,13 @@ class FakeExchange:
         raise BinanceApiError(-2011, "Unknown algo order sent.")
 
     def leverage_brackets(self):
+        self._signed_api_error()
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
         return [dict(r) for r in self.brackets_raw]
 
     def position_mode(self):
+        self._signed_api_error()
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
         return dict(self.position_mode_resp)
@@ -283,6 +314,7 @@ class FakeExchange:
                 "takerCommissionRate": str(self.commission_rate)}
 
     def user_trades(self, symbol, start_ms=None, limit=100):
+        self._signed_api_error()
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
         return [dict(t) for t in self.trades
@@ -290,6 +322,7 @@ class FakeExchange:
                 and (start_ms is None or int(t["time"]) >= start_ms)]
 
     def income(self, symbol=None, income_type=None, start_ms=None, limit=100):
+        self._signed_api_error()
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
         return [dict(r) for r in self.incomes
@@ -314,6 +347,11 @@ class FakeExchange:
             # istek HİÇ ulaşmadı: emir yok, pozisyon DEĞİŞMEDİ, sonuç bilinmiyor
             raise UnknownResult("POST", "/fapi/v1/order", client_order_id,
                                 RuntimeError("timeout, not applied"))
+        # GÖREV 2026-12-09 (P0 testleri): emir KESİN reddi (ör. -2015) —
+        # emir HİÇ uygulanmaz (UnknownResult DEĞİL: borsa yanıtı geldi).
+        if self.order_api_error is not None:
+            code, msg = self.order_api_error
+            raise BinanceApiError(code, msg)
         qty = float(quantity)
         f = self.filters.get(symbol, {})
         min_qty = float(f.get("minQty", 0))
@@ -397,6 +435,10 @@ class FakeExchange:
             # istek HİÇ ulaşmadı: algo emri yok, sonuç bilinmiyor
             raise UnknownResult("POST", "/fapi/v1/algoOrder", client_algo_id,
                                 RuntimeError("timeout, not applied"))
+        # GÖREV 2026-12-09 (P0 testleri): algo emri KESİN reddi (ör. -2015)
+        if self.algo_api_error is not None:
+            code, msg = self.algo_api_error
+            raise BinanceApiError(code, msg)
         if close_position and (quantity is not None or reduce_only):
             raise BinanceApiError(-1106, "Parameter conflict: closePosition "
                                          "cannot combine quantity/reduceOnly.")
