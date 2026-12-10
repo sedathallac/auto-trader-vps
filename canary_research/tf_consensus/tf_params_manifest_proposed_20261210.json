@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "status": "PROPOSED",
+  "params": {
+    "15m": {"lookback_bars": 288, "halflife_bars": 672, "min_bars": 289},
+    "1h": {"lookback_bars": 336, "halflife_bars": 168, "min_bars": 337},
+    "4h": {"lookback_bars": 180, "halflife_bars": 42, "min_bars": 181}
+  },
+  "provenance": {
+    "selected_by": "calibrate_tf_consensus_20261210.py (walk-forward)",
+    "selection_rule": "entry_filter train net Sharpe max, >=25 islem, esitlikte net getiri -> kucuk L15 -> kucuk L1h",
+    "splits": {"train": "<=2023-12-31", "val": "2024", "oos": "2025-01-01..2026-12-10"},
+    "data": "Binance fapi/v1/klines public; 8 donmus sembol; 2022-01-01..2026-12-10; 1.818.572 bar",
+    "selected_stats": {
+      "entry_filter_train_sharpe": 0.465,
+      "entry_filter_val_sharpe": 0.708,
+      "entry_filter_oos_sharpe": 0.318,
+      "baseline_4h_only_train_sharpe": 0.302,
+      "baseline_4h_only_val_sharpe": 0.374,
+      "baseline_4h_only_oos_sharpe": 0.122,
+      "oos_ann_ret_ci95": [-0.5996, 0.983]
+    },
+    "labels": [
+      "EDGE_NOT_PROVEN: OOS bootstrap %95 CI sifiri iceriyor",
+      "SYMMETRIC_VARIANT_NEGATIVE: konsensusu zamanlama olarak kullanan varyant 64/64 ciftte negatif — kapı ENTRY-filtresi olarak kalmalı (EXIT kapısız)"
+    ],
+    "halflife_note": "lookback'ler kalibrasyondan; halflife degerleri donmus H1 olcek ailesinden (42x4h = 7 gun duvar saati esdegeri: 15m=672, 1h=168 bar)",
+    "activation": "OPERATOR_ONAYI_GEREKLIDIR — uretimde /var/lib/futures-canary/tf_params_manifest.json yoluna kopyalanır (CANARY_TF_PARAMS_MANIFEST ile override)"
+  }
+}

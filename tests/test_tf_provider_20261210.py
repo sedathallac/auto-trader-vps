@@ -496,5 +496,32 @@ class RunnerWiringTests(unittest.TestCase):
         self.assertEqual(path, "/yok/manifest.json")
 
 
+class ProposedManifestTests(unittest.TestCase):
+    """Teslim edilen PROPOSED manifest şeması (üretim aktivasyonu =
+    operatör kararı; şema bozulması testte YAKALANMALI)."""
+
+    PATH = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "canary_research", "tf_consensus",
+        "tf_params_manifest_proposed_20261210.json")
+
+    def test_proposed_manifest_loads(self):
+        p = load_tf_params(self.PATH)
+        self.assertEqual(p[TF_15M]["lookback_bars"], 288)
+        self.assertEqual(p[TF_1H]["lookback_bars"], 336)
+        self.assertEqual(p[TF_4H]["lookback_bars"], 180,
+                         "4h lookback DONMUS (H1) — kalibrasyona kapalı")
+        for tf in (TF_15M, TF_1H, TF_4H):
+            self.assertGreaterEqual(p[tf]["min_bars"],
+                                    p[tf]["lookback_bars"] + 1)
+
+    def test_proposed_manifest_status_is_proposed(self):
+        """Aktivasyon operatör onayına kilitli — teslimat FROZEN
+        olamaz (edge KANITLANMADI)."""
+        with open(self.PATH) as f:
+            m = json.load(f)
+        self.assertEqual(m["status"], "PROPOSED")
+        self.assertIn("EDGE_NOT_PROVEN", json.dumps(m))
+
+
 if __name__ == "__main__":
     unittest.main()
