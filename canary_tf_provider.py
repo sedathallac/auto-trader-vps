@@ -35,6 +35,7 @@ tek çekimle beslenir.
 EMRİ YOKTUR; ağ yalnız enjekte edilen klines_fn üzerinden (üretimde
 BinanceFuturesClient.klines — public GET; testte FakeExchange).
 """
+import hashlib
 import json
 import math
 import os
@@ -50,6 +51,14 @@ from canary_tf_gate import (TF_15M, TF_1H, TF_4H, INTERVAL_MS,
 # walk-forward/OOS kalibrasyonu tarafından dondurulur; manifest
 # eksik/bozuk/sürüm uyuşmaz → sağlayıcı ÇALIŞMAZ (fail-closed —
 # varsayılan/uydurma parametreyle sinyal ÜRETİLMEZ).
+#
+# P0-C (2026-12-10) BÜTÜNLÜK KAPISI: aktivasyon aracı (deploy/
+# install_tf_manifest.py) üretim manifestine provenance.activation.
+# params_sha256 yazar — parametre bloğunun KANONİK JSON sha256'i. Bu
+# alan VARSA load_tf_params yeniden hesaplayıp karşılaştırır; uyuşmazlık
+# TfParamsError (manifest sonradan DEĞİŞTİRİLMİŞ → sağlayıcı kurulmaz →
+# REQUIRED TF kapısı ENTRY'leri fail-closed bloklar). Alan yoksa (ör.
+# doğrudan araştırma çıktısı) yapısal doğrulama tek başına geçerli.
 TF_PARAMS_MANIFEST_VERSION = 1
 
 
@@ -57,11 +66,18 @@ class TfParamsError(Exception):
     """Manifest eksik/bozuk/sürüm uyuşmazlığı — sağlayıcı kurulamaz."""
 
 
+def canonical_params_sha256(params):
+    """Parametre bloğunun kanonik sha256'i (kurulum aracıyla AYNI şekil)."""
+    canon = json.dumps(params, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
 def load_tf_params(manifest_path):
     """Kalibre edilmiş TF parametre manifestini KATI doğrulamayla yükler.
 
     Dönen: {"15m": {lookback_bars, halflife_bars, min_bars}, ...}
-    Herhangi bir sapma TfParamsError (fail-closed)."""
+    Herhangi bir sapma TfParamsError (fail-closed).
+    provenance.activation.params_sha256 VARSA bütünlük de doğrulanır."""
     if not manifest_path or not os.path.exists(manifest_path):
         raise TfParamsError(f"TF parametre manifesti YOK: {manifest_path!r}")
     try:
@@ -99,6 +115,20 @@ def load_tf_params(manifest_path):
                 f"{tf}.min_bars ({mn}) lookback+1 ({lb + 1}) altında olamaz")
         out[tf] = {"lookback_bars": lb, "halflife_bars": hl,
                    "min_bars": mn}
+    # P0-C bütünlük kapısı: aktivasyon sırasında mühürlenmiş params hash'i
+    # (yoksa atlanır — araştırma çıktıları hash taşımaz; yapısal doğrulama
+    # her durumda yukarıda yapıldı). Uyuşmazlık = kurulumdan sonra oynama.
+    try:
+        sealed = (((m.get("provenance") or {}).get("activation") or {})
+                  .get("params_sha256"))
+    except AttributeError:
+        sealed = None
+    if sealed is not None:
+        actual = canonical_params_sha256(out)
+        if actual != sealed:
+            raise TfParamsError(
+                f"params hash uyuşmazlığı: mühürlü {str(sealed)[:12]} != "
+                f"dosyadaki {actual[:12]} — manifest bozulmuş/değiştirilmiş")
     return out
 
 
