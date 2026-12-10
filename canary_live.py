@@ -88,6 +88,9 @@ from canary_stop_risk import (contract_tolerance_usdt,
                               position_stop_budget, protection_usable_budget,
                               stop_applicable, stop_loss_estimate,
                               stop_trigger_price)
+from canary_tf_gate import (evaluate_triple_direction, verdict_block_summary,
+                            tf_gate_token_key, TF_GATE_REQUIRED,
+                            TF_GATE_OFF, TF_GATE_TOKEN_TTL_MS)
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -598,7 +601,9 @@ class LiveCanary:
                  signal_source=SIGNAL_SOURCE_H1,
                  brain_source: Optional[BrainDecisionSource] = None,
                  operational_max_positions=None,
-                 sizing_params: Optional[DynamicSizingParams] = None):
+                 sizing_params: Optional[DynamicSizingParams] = None,
+                 tf_gate_mode=TF_GATE_REQUIRED,
+                 tf_evidence_provider=None):
         self.db_path = str(db_path)
         self.dir = Path(log_dir or os.path.dirname(self.db_path))
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -646,6 +651,22 @@ class LiveCanary:
             raise ValueError("BRAIN_PRIMARY modu brain_source ister "
                              "(BrainDecisionSource)")
         self.brain_source = brain_source
+        # GÖREV 2026-12-10 (P1, Aşama 5): 15m+1h+4h ÜÇLÜ ORTAK YÖN KURALI.
+        # REQUIRED (varsayılan — üretim kurulumu): üç TF de aynı karar
+        # döngüsünde aynı yönü söylemeden ENTRY emri FİZİKSEL olarak çıkamaz
+        # (talimat §5). Kapıyı kapatma bayrağı YOKTUR (§5.5 "eski H1-only
+        # yolu... bypass edemez"); OFF yalnız test fabrikasındadır
+        # (make_canary — eski suit senaryoları; üretim kurulumu
+        # canary_runner LiveCanary'ı bu parametresiz kurar → REQUIRED).
+        # tf_evidence_provider: (symbol, direction, now_ms, cycle_id,
+        # cutoff) → {"15m": kanıt, "1h": ..., "4h": ...} sağlayıcısı.
+        # Sağlayıcı YOK / hata / kanıt YOK → fail-closed RET (üfleme değil
+        # KANIT beklenir). Sağlayıcı bağlama kararı (hangi sinyal tanımı,
+        # hangi parametreler) Aşama 6 / Brain V2 kalibrasyonundadır.
+        if tf_gate_mode not in (TF_GATE_REQUIRED, TF_GATE_OFF):
+            raise ValueError(f"bilinmeyen tf_gate_mode: {tf_gate_mode!r}")
+        self.tf_gate_mode = tf_gate_mode
+        self.tf_evidence_provider = tf_evidence_provider
         # GÖREV 2026-12-01 + DÜZELTME 2026-12-02: operasyonel giriş sınırı
         # (operatör talimatı: maksimum 2 eşzamanlı açık pozisyon). None →
         # modül sabiti OPERATIONAL_MAX_OPEN_POSITIONS (=2). Üretim
@@ -1734,6 +1755,45 @@ class LiveCanary:
                 f"{self.operational_max_positions}, dolu slot {occ} — "
                 + "; ".join(detail)[:180] + ")")
 
+    def _tf_gate_required(self):
+        """Aşama 5: üçlü yön kapısı bu kurulumda ZORUNLU mu?"""
+        return self.tf_gate_mode == TF_GATE_REQUIRED
+
+    def _tf_gate_verdict(self, symbol, direction, now_ms,
+                         decision_cycle_id, decision_cutoff,
+                         evidence=None):
+        """Aşama 5 (P1): 15m+1h+4h üçlü ortak yön değerlendirmesi.
+
+        REQUIRED modda: kanıt (evidence) parametreyle verilmişse onu,
+        yoksa tf_evidence_provider'dan alınanı değerlendirir. Sağlayıcı
+        YOK / sağlayıcı hatası / kanıt YOK → fail-closed RET (ret üflemek
+        değil KANIT beklemek). OFF modda None döner (yalnız test
+        fabrikası — üretim kurulumu REQUIRED'dır).
+
+        Dönen değer canary_tf_gate.evaluate_triple_direction sözleşmesi:
+        {ok, reasons, audit} — audit ENTRY kaydına aynen yazılır (§5.5
+        denetim izi)."""
+        if not self._tf_gate_required():
+            return None
+        if evidence is None and self.tf_evidence_provider is not None:
+            try:
+                evidence = self.tf_evidence_provider(
+                    symbol, direction, now_ms, decision_cycle_id,
+                    decision_cutoff)
+            except Exception as e:
+                try:
+                    self.rm._event(
+                        "TF_GATE_PROVIDER_ERROR",
+                        f"{symbol} {type(e).__name__}: {e}"[:300]
+                        + " — kanıt alınamadı, fail-closed RET")
+                except Exception:
+                    pass
+                evidence = None
+        return evaluate_triple_direction(
+            evidence_by_tf=evidence, symbol=symbol, direction=direction,
+            now_ms=now_ms, decision_cycle_id=decision_cycle_id,
+            decision_cutoff=decision_cutoff)
+
     def _failclosed_state_reasons(self):
         """GÖREV 2026-12-09 (P0, Aşama 2.2/3): hesap/veri bütünlüğü
         latch'lerinin fail-closed giriş engelleri. Hem _entry_blockers
@@ -2142,6 +2202,38 @@ class LiveCanary:
                 pass
             raise EntryNotAuthorized(
                 "DATA_INTEGRITY", " | ".join(fc_reasons)[:300])
+        # AŞAMA 5 (P1) 2026-12-10: üçlü yön jetonu — REQUIRED modda ENTRY
+        # sınıfı emir, try_entry kritik bölümünde yazılmış TAZE ve YÖN
+        # UYUMLU jeton ister. Jeton yok/eski/yön uyuşmaz → emir ÇIKMAZ.
+        # Bu, gönderim kapısına ulaşan HİÇBİR yolun (eski H1-only / legacy
+        # / fallback / gelecek kod yolları dahil) üçlü kanıtsız ENTRY
+        # gönderememesinin FİZİKSEL garantidir (§5.5 bypass yasağı).
+        if self._tf_gate_required():
+            tok = self._get_state(tf_gate_token_key(symbol))
+            tok_ok = False
+            if tok:
+                parts = str(tok).split("|")
+                if len(parts) == 3:
+                    try:
+                        tok_dir = int(parts[0])
+                        tok_ts = int(parts[2])
+                        tok_ok = (tok_dir == direction and
+                                  tok_ts + TF_GATE_TOKEN_TTL_MS >=
+                                  self._now())
+                    except (TypeError, ValueError):
+                        tok_ok = False
+            if not tok_ok:
+                try:
+                    self.rm._event(
+                        "ENTRY_TF_GATE_BLOCKED",
+                        f"{symbol} yön {direction}: üçlü yön jetonu yok/eski/"
+                        f"uyuşmaz ({tok!r}) — 15m+1h+4h kanıtsız ENTRY ÇIKMAZ")
+                except Exception:
+                    pass
+                raise EntryNotAuthorized(
+                    "TF_GATE",
+                    "üçlü yön (15m+1h+4h) kanıt jetonu geçersiz — "
+                    "ENTRY gönderilmez")
 
     def _submit_exchange_order(self, symbol, side, type_, *,
                                quantity=None, reduce_only=None,
@@ -2234,7 +2326,8 @@ class LiveCanary:
 
     def try_entry(self, symbol, direction, ref_px, bar_ts, now_ms=None,
                   qv=None, signal_px=None, decision_id=None, notional=None,
-                  stop_pct=None):
+                  stop_pct=None, decision_cycle_id=None,
+                  decision_cutoff=None, tf_evidence=None):
         """Tam giriş zinciri (§5 adım 1-9). ref_px = İCRA ANI fiyatı
         (BLOK31: strateji yolu bookTicker ask/bid getirir; eski bar açılışı
         ASLA kullanılmaz); signal_px = sinyal barı kapanışı (sapma kaydı).
@@ -2251,7 +2344,14 @@ class LiveCanary:
         execution değerlendirmesine izlenebilirlik). notional: beyin önerisi
         (suggested_notional) — SADECE politika tavanına kadar kabul edilir;
         nihai boyut _sizing (borsa filtreleri) + rm.check_order (CROSS risk
-        kapısı) tarafından belirlenir (AI önerisi doğrudan emir DEĞİLDİR)."""
+        kapısı) tarafından belirlenir (AI önerisi doğrudan emir DEĞİLDİR).
+
+        AŞAMA 5 (P1) 2026-12-10: decision_cycle_id/decision_cutoff — bu
+        girişin karar döngüsü kimliği/kanıt toplama anı (strategy_tick
+        üretir, üçlü yön kapısı bu ikisi üzerinden değerlendirir; §5.5).
+        tf_evidence: çağıranın (beyin/karar katmanı) döngü başında
+        topladığı üçlü TF kanıtı — verilmezse tf_evidence_provider
+        aranır. Üçlü uyumsuzluk/kanıt yokluğu → RET (geri alınabilir)."""
         now_ms = now_ms or self._now()
         rec = {"t": now_ms, "kind": "LIVE_ENTRY_ATTEMPT", "symbol": symbol,
                "direction": direction, "bar_ts": bar_ts, "ref_px": ref_px,
@@ -2327,6 +2427,48 @@ class LiveCanary:
             self.rm._event("ENTRY_BLOCKED",
                            f"{symbol} {' | '.join(blockers)[:300]}")
             return out
+        # AŞAMA 5 (P1) 2026-12-10: 15m+1h+4h ÜÇLÜ ORTAK YÖN KAPISI.
+        # REQUIRED modda kanıt (çağırandan VEYA sağlayıcıdan) değerlendirilir;
+        # uyumsuzluk/eksik/stale/bozuk → RET (geri alınabilir — sonraki
+        # döngüde yeni kanıtla yeniden değerlendirilir). Karar kaydı tam TF
+        # kanıtını taşır (§5.5 denetim izi); NİHAİ kapı kritik bölümde
+        # AYNI kanıt üzerinde yeniden değerlendirir (kanıt karar döngüsünün
+        # kesitidir — yeniden FETCH edilmez, TOCTOU kapalı) + jeton yazar
+        # (_entry_submission_guard).
+        tf_ev = tf_evidence
+        if tf_ev is None and self._tf_gate_required() and \
+                self.tf_evidence_provider is not None:
+            try:
+                tf_ev = self.tf_evidence_provider(
+                    symbol, direction, now_ms, decision_cycle_id,
+                    decision_cutoff)
+            except Exception as e:
+                try:
+                    self.rm._event(
+                        "TF_GATE_PROVIDER_ERROR",
+                        f"{symbol} {type(e).__name__}: {e}"[:300]
+                        + " — kanıt alınamadı, fail-closed RET")
+                except Exception:
+                    pass
+                tf_ev = None
+        tf_verdict = self._tf_gate_verdict(
+            symbol, direction, now_ms, decision_cycle_id, decision_cutoff,
+            evidence=tf_ev)
+        if tf_verdict is not None:
+            rec["tf_gate"] = {
+                "ok": tf_verdict["ok"],
+                "reasons": tf_verdict["reasons"],
+                "audit": tf_verdict["audit"]}
+            if not tf_verdict["ok"]:
+                self._brain_sig_write(decision_id, BD_RETRYABLE_BLOCK,
+                                      now_ms)
+                rec["result"] = "BLOCKED"
+                rec["blockers"] = tf_verdict["reasons"]
+                self._log("live_orders.jsonl", rec)
+                self.rm._event(
+                    "ENTRY_BLOCKED",
+                    f"{symbol} {verdict_block_summary(tf_verdict)[:300]}")
+                return out
         # BRAIN_PRIMARY: beyin önerilen notional yalnız politika tavanına
         # KADAR kabul edilir (AI önerisi doğrudan emir haline GETİRİLMEZ —
         # görev §2); hiçbir durumda operatör 100 USDT hard cap'ini aşamaz.
@@ -2439,7 +2581,10 @@ class LiveCanary:
             # GÖNDERİLMEZ (fail-closed).
             try:
                 with entry_gate(self.db_path, timeout_s=30.0):
-                    gate_blockers = self._final_entry_gate(direction)
+                    gate_blockers = self._final_entry_gate(
+                        direction, symbol=symbol, tf_evidence=tf_ev,
+                        decision_cycle_id=decision_cycle_id,
+                        decision_cutoff=decision_cutoff, now_ms=now_ms)
                     self._gate_vec_add(rec, GATE_FINAL,
                                        GATE_RED if gate_blockers
                                        else GATE_PASS,
@@ -2458,6 +2603,16 @@ class LiveCanary:
                             "ENTRY_BLOCKED",
                             f"{symbol} {' | '.join(gate_blockers)[:300]}")
                         return out
+                    # AŞAMA 5 (P1): üçlü yön jetonu — NİHAİ gönderim kapısı
+                    # (_entry_submission_guard) ENTRY sınıfı emirde bu
+                    # jetonu ister. Jeton YALNIZ kapı altındaki tam
+                    # değerlendirme geçtikten sonra yazılır; sembol+yön
+                    # kapsamlı ve TTL sınırlıdır (yarış kapalı, başka
+                    # sembol/yön için kullanılamaz).
+                    if self._tf_gate_required():
+                        self._set_state(
+                            tf_gate_token_key(symbol),
+                            f"{direction}|{decision_cycle_id}|{now_ms}")
                     try:
                         # atomik risk kapısı (canary_risk kural 10)
                         self.rm.check_order(symbol, direction,
@@ -2578,7 +2733,9 @@ class LiveCanary:
         self._log("live_orders.jsonl", rec)
         return out
 
-    def _final_entry_gate(self, direction=0):
+    def _final_entry_gate(self, direction=0, symbol=None, tf_evidence=None,
+                          decision_cycle_id=None, decision_cutoff=None,
+                          now_ms=None):
         """Kapı kilidi ALTINDA son kabul kontrolü (BLOK30 §4). PAUSE durumu
         bu sürecin DB bağlantısından YENİDEN okunur — erken _entry_blockers
         kontrolünden sonra değişmiş olabilir. HALT da yeniden doğrulanır.
@@ -2601,6 +2758,13 @@ class LiveCanary:
 
         R3-P0 (2026-12-09): koruma sağlığı da flock altında YENİDEN
         okunur — HALT bayrağından bağımsız fail-closed giriş engeli.
+
+        AŞAMA 5 (P1) 2026-12-10: 15m+1h+4h üçlü yön kanıtı da burada
+        YENİDEN değerlendirilir (saf fonksiyon — ağ YOK; kanıt karar
+        döngüsünün kesiti olduğundan yeniden FETCH edilmez, aynı kanıt
+        üzerindeki değerlendirme TOCTOU kapalı olacak şekilde tekrar
+        çalışır). REQUIRED modda üçlü uyumsuzluk → ret; geçerse jeton
+        try_entry kritik bölümünde yazılır.
         """
         reasons = []
         pstate, preason = self._protection_health()
@@ -2628,6 +2792,17 @@ class LiveCanary:
         if not auth.authorized:
             reasons.append(f"ENTRY_AUTH ({auth.code}: {auth.detail}) — "
                            "bağımsız giriş yetkisi YOK")
+        # AŞAMA 5 (P1): üçlü yön yeniden değerlendirmesi (kapı altı).
+        if self._tf_gate_required():
+            tfv = evaluate_triple_direction(
+                evidence_by_tf=tf_evidence, symbol=symbol or "",
+                direction=direction,
+                now_ms=now_ms if now_ms is not None else self._now(),
+                decision_cycle_id=decision_cycle_id,
+                decision_cutoff=decision_cutoff)
+            if not tfv["ok"]:
+                reasons.append(
+                    f"TF_GATE ({verdict_block_summary(tfv)})")
         return reasons
 
     # ---- fill doğrulama (GÖREV 2026-11-27 kusur 1 — ENA vakası) -----------
@@ -5399,8 +5574,13 @@ class LiveCanary:
                 -(score if isinstance(score, (int, float)) else 0.0),
                 dec.decision_id)
 
-    def _brain_tick(self, now_ms):
-        """Bir strateji döngüsünde beyin adaylarını değerlendirir."""
+    def _brain_tick(self, now_ms, decision_cycle_id=None,
+                    decision_cutoff=None):
+        """Bir strateji döngüsünde beyin adaylarını değerlendirir.
+
+        AŞAMA 5 (P1): decision_cycle_id/decision_cutoff — bu strateji
+        döngüsünün kimliği/kesiti; üçlü yön kapısı adayları bu ikisi
+        üzerinden değerlendirir (§5.4: üç TF aynı döngü kesitinde)."""
         fresh = self.brain_source.fresh_candidates(now_ms)
         tick = {"t": now_ms, "kind": "BRAIN_TICK",
                 "signal_source": SIGNAL_SOURCE_BRAIN,
@@ -5434,7 +5614,9 @@ class LiveCanary:
                 "note": "eksik metrikli adaylar sıranın SONUNA alındı "
                         "(değerlendirildi, öncelik verilmedi)"})
         for dec in ordered:
-            recs = self._apply_brain_decision(dec, now_ms)
+            recs = self._apply_brain_decision(dec, now_ms,
+                                              decision_cycle_id,
+                                              decision_cutoff)
             out.extend(recs)
             tick["evaluated"].append({
                 "decision_id": dec.decision_id, "symbol": dec.symbol,
@@ -5444,9 +5626,12 @@ class LiveCanary:
         self._log("live_orders.jsonl", tick)
         return out
 
-    def _apply_brain_decision(self, dec, now_ms):
+    def _apply_brain_decision(self, dec, now_ms, decision_cycle_id=None,
+                              decision_cutoff=None):
         """Tek beyin adayını giriş zincirine taşır (dedup → boyut doğrulama
-        → taze fiyat → sapma kapısı → try_entry)."""
+        → taze fiyat → sapma kapısı → try_entry).
+
+        AŞAMA 5 (P1): döngü kimliği/kesiti üçlü yön kapısına taşınır."""
         # AŞAMA 3 (P1): karar barının açılışı — kimlik alanı + T0 kapısı
         # bu değer üzerinden kurulur (değerlendirme anı dec.ts DEĞİL;
         # doğrudan kurulumlarda alan yoksa ts'den türetilir)
@@ -5593,7 +5778,9 @@ class LiveCanary:
                               notional=dec.suggested_notional,
                               stop_pct=(float(dec.stop_distance_pct)
                                         if dec.stop_distance_pct
-                                        is not None else None))
+                                        is not None else None),
+                              decision_cycle_id=decision_cycle_id,
+                              decision_cutoff=decision_cutoff)
         # try_entry sonucu BRAIN_DECISION kaydına da bağlanır (denetim
         # izi: beyin kaydı → execution değerlendirmesi tek kayıtta görünür)
         rec["result"] = recs[0].get("result")
@@ -5650,20 +5837,29 @@ class LiveCanary:
 
     def strategy_tick(self, now_ms=None, klines_by_sym=None):
         now = now_ms or self._now()
+        # AŞAMA 5 (P1) 2026-12-10: bu strateji döngüsünün KARAR KİMLİĞİ ve
+        # KESİTİ (cutoff). Üçlü yön kapısı (15m+1h+4h) her adayı bu ikisi
+        # üzerinden değerlendirir (§5.4: üç TF aynı karar döngüsünde; kanıt
+        # döngü başında toplanır, taşıma/birleştirme RED). Kimlik mevcut
+        # strategy_cycle_seq sayaç üzerine kurulur (SC{n}) — tek karar
+        # kimliği zinciri korunur (§5.5).
+        _cycle_seq = int(self._get_state("strategy_cycle_seq") or 0) + 1
+        decision_cycle_id = f"SC{_cycle_seq}"
+        decision_cutoff = now
         # GÖREV §1/§4 (2026-11-26): BRAIN_PRIMARY modunda giriş adayları
         # YALNIZ yeni beyinden gelir — eski 8 sembollük H1 strateji döngüsü
         # (kline çekimi + flip/quality değerlendirmesi) ÇALIŞMAZ, dolayısıyla
         # eski strateji bağımsız emir AÇAMAZ. Risk döngüsü, çıkışlar, koruma
         # doğrulaması, HALT/PAUSE ve mutabakat aynen sürer (risk_tick).
         if self.signal_source == SIGNAL_SOURCE_BRAIN:
-            out = self._brain_tick(now)
+            out = self._brain_tick(now, decision_cycle_id, decision_cutoff)
             # GÖREV 2026-11-27 ENGEL 1: RISK_AND_H1 onayında mevcut H1
             # hedef-yön çıkışı beyin pozisyonları için de çalışır (yukarıda
             # _brain_h1_target_exit_tick). H1 GİRİŞ yolları inert kalır.
             if str(self._get_state(BRAIN_EXIT_POLICY_KEY) or "") == \
                     BRAIN_EXIT_POLICY_RISK_AND_H1:
                 self._brain_h1_target_exit_tick(now)
-            seq = int(self._get_state("strategy_cycle_seq") or 0) + 1
+            seq = _cycle_seq
             self._set_state("strategy_cycle_seq", seq)
             self._log("strategy_cycles.jsonl",
                       {"t": now, "kind": "STRATEGY_CYCLE", "cycle_id": seq,
@@ -5727,7 +5923,9 @@ class LiveCanary:
                             "önce çıkış + flat doğrulaması, sonra yeni yön")
                     continue
                 recs = self.try_entry(symbol, direction, ref_px, bar_ts,
-                                      now, qv, signal_px=signal_px)
+                                      now, qv, signal_px=signal_px,
+                                      decision_cycle_id=decision_cycle_id,
+                                      decision_cutoff=decision_cutoff)
                 out.extend(recs)
                 if states.get(symbol) is not None:
                     res = recs[0].get("result")
@@ -5787,7 +5985,7 @@ class LiveCanary:
         # sembol bazlı durum ayrık kayda geçer (thread'in bu kaydı yazması
         # döngünün çalıştığının kendisidir). BLOK31.1 §8: döngü-düzeyi
         # kapı durumları (PAUSE/HALT/risk/mutabakat/feed) da kayıtta.
-        seq = int(self._get_state("strategy_cycle_seq") or 0) + 1
+        seq = _cycle_seq
         self._set_state("strategy_cycle_seq", seq)
         self._log("strategy_cycles.jsonl",
                   {"t": now, "kind": "STRATEGY_CYCLE", "cycle_id": seq,

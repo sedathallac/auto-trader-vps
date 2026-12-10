@@ -524,7 +524,8 @@ class FakeClock:
 
 def make_canary(tmpdir, ex=None, t0=T0, verified_liq=True, symbols=None,
                 entry_policy=None, signal_source=None, brain_source=None,
-                operational_max_positions=None):
+                operational_max_positions=None, tf_gate_mode="OFF",
+                tf_evidence_provider=None):
     """Doğrulanmış likidasyon modeli + gerçek filtrelerle LiveCanary.
 
     BLOK32: entry_policy varsayılanı FLIP_ONLY'dur — BLOK30/31/31.1 legacy
@@ -533,7 +534,13 @@ def make_canary(tmpdir, ex=None, t0=T0, verified_liq=True, symbols=None,
 
     GÖREV (2026-11-26): signal_source/brain_source verilirse BRAIN_PRIMARY
     modunda LiveCanary kurulur (test_brain_primary.py); verilmezse davranış
-    öncekiyle BİREBİR aynıdır (H1_LOCAL)."""
+    öncekiyle BİREBİR aynıdır (H1_LOCAL).
+
+    AŞAMA 5 (2026-12-10): tf_gate_mode varsayılanı 'OFF'dur — YALNIZ TEST
+    FABRİKASI (üretim kurulumu canary_runner, LiveCanary'ın kendi
+    varsayılanı REQUIRED ile kurar; kapatma bayrağı üretimde YOKTUR).
+    Üçlü yön kapısı senaryoları tf_gate_mode='REQUIRED' ister
+    (tests/test_tf_gate_integration_20261210.py)."""
     import os
 
     from canary_live import LiveCanary, SIGNAL_SOURCE_H1
@@ -560,6 +567,9 @@ def make_canary(tmpdir, ex=None, t0=T0, verified_liq=True, symbols=None,
         # OPERATIONAL_MAX_OPEN_POSITIONS=2'ye düşer (operasyonel cap'in
         # kendisi tests/test_operational_two_position_cap_20261202.py'de).
         kw["operational_max_positions"] = operational_max_positions
+    kw["tf_gate_mode"] = tf_gate_mode
+    if tf_evidence_provider is not None:
+        kw["tf_evidence_provider"] = tf_evidence_provider
     lc = LiveCanary(db, ex, symbols=symbols or ex.symbols, t0_ms=t0,
                     filters=ex.filters, liq_model=liq,
                     clock_ms=ex._clock, log_dir=str(tmpdir),

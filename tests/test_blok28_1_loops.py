@@ -142,10 +142,17 @@ class LoopTests(unittest.TestCase):
         # kalır (yön canlı giriş kilidi yalnız QUALITY politikasında
         # uygulanır; bu testin FILLED beklentisi yön anahtarı gerektirmez)
         from canary_quality import ENTRY_POLICY_FLIP_ONLY
+        # AŞAMA 5 (2026-12-10): bu test RESTART sırasını (mutabakat →
+        # risk → giriş) ölçer, üçlü yön kapısını DEĞİL — kapı katmanı
+        # TF_GATE_REQUIRED varsayılanıyla test_tf_gate_integration_
+        # 20261210.py'de AYRICA kanıtlanır. Bu yüzden fabrika varsayılanı
+        # gibi OFF (üretim canary_runner'da REQUIRED ile kurulur).
+        from canary_tf_gate import TF_GATE_OFF
         lc2 = LiveCanary(self.lc.db_path, self.ex, symbols=self.ex.symbols,
                          t0_ms=T0, filters=self.ex.filters, liq_model=liq,
                          clock_ms=self.ex._clock, log_dir=self.tmp.name,
-                         entry_policy=ENTRY_POLICY_FLIP_ONLY)
+                         entry_policy=ENTRY_POLICY_FLIP_ONLY,
+                         tf_gate_mode=TF_GATE_OFF)
         grant_entry_auth(lc2)
         # mutabakat YOK → giriş engelli
         out = lc2.try_entry("SOLUSDT", 1, 100.0, T0 + 2 * BAR,

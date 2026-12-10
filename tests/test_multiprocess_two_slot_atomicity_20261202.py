@@ -85,10 +85,17 @@ def _make_child_canary(db_path, log_dir, ex):
         brackets_by_symbol=parse_leverage_brackets(ex.brackets_raw),
         margin_modes=ex.margin_modes, leverages=ex.leverages,
         position_mode=POSITION_MODE_ONEWAY, wallet_usdt=ex.wallet)
+    # AŞAMA 5 (2026-12-10): bu test flock altında cap=2 SLOT
+    # ATOMİKLİĞİNİ ölçer, üçlü yön kapısını DEĞİL — TF kapısı katmanı
+    # TF_GATE_REQUIRED varsayılanıyla test_tf_gate_integration_
+    # 20261210.py'de AYRICA kanıtlanır. Bu yüzden kapı burada OFF
+    # (test fabrikası varsayanı; üretim canary_runner'da REQUIRED).
+    from canary_tf_gate import TF_GATE_OFF
     lc = LiveCanary(db_path, ex, symbols=ex.symbols, t0_ms=T0,
                     filters=ex.filters, liq_model=liq,
                     clock_ms=ex._clock, log_dir=log_dir,
-                    entry_policy=cq.ENTRY_POLICY_FLIP_ONLY)
+                    entry_policy=cq.ENTRY_POLICY_FLIP_ONLY,
+                    tf_gate_mode=TF_GATE_OFF)
     # AŞAMA 5.5 R2 (C1 teşhis #9-#11, kapanış düzeltmesi): grant
     # süreç-ÖRNEĞİNE bağlıdır ve entry_auth_state TABLOSU SİNGLETON'dur
     # (tek satır — grant_entry_auth DELETE+INSERT yazar). Üç çocuk her
