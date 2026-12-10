@@ -53,3 +53,6 @@ tmp*_c3_mod.py
 
 # CI gate runtime output (kanıt kopyası ~/canary-realdata altında tutulur)
 artifacts/
+
+# TF kalibrasyon verisi (repo disina cikarilamaz boyut — 2026-12-10)
+tf-calibration-20261210/

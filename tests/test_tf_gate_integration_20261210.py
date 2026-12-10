@@ -108,15 +108,17 @@ class TFGateIntegrationTests(unittest.TestCase):
         self.assertEqual(self._entry_posts(), [])
 
     def test_required_triple_match_fills_and_writes_token(self):
-        """LLL + LONG adayı → FILLED; POST kanıtı + jeton yazımı +
+        """LLL + LONG adayı → FILLED; POST kanıtı + jeton TÜKETİMİ (v2:
+        tek kullanım — başarılı gönderimden sonra jeton KALMAZ) +
         §5.5 kanıt zinciri (audit TF başına anlık görüntü taşır)."""
         ev = tf3(1, 1, 1, "SC1", self._cutoff())
         rec = self._try("ETHUSDT", 1, T0 + 4 * 3600_000, evidence=ev)
         self.assertEqual(rec["result"], "FILLED")
         self.assertEqual(len(self._entry_posts()), 1)
-        # jeton: yön|döngü|zaman — sembol kapsamlı
+        # v2 (§4.5): jeton gönderim anında ATOMİK tüketilir — başarılı
+        # POST sonrası sembolde jeton KALMAMALIDIR (kalıcı yetki yok)
         tok = self.lc._get_state(tf_gate_token_key("ETHUSDT"))
-        self.assertEqual(tok, f"1|SC1|{self.clock()}")
+        self.assertFalse(tok, f"jeton tüketilmeli, kalan: {tok!r}")
         # §5.5: karar kaydı TAM TF kanıtı taşır
         audit = rec["tf_gate"]["audit"]
         self.assertEqual(audit["symbol"], "ETHUSDT")
@@ -261,16 +263,25 @@ class TFGateIntegrationTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, "TF_GATE")
 
     def test_guard_valid_token_passes(self):
-        """Taze + yön uyumlu jeton → gönderim kapısı POST'a İZİN verir
-        (kapı yalnız jetonu değil; jeton VARken yanlışlıkla tamir
-        edilmemiş olmalı — pozitif yol kanıtı)."""
-        ev = tf3(1, 1, 1, "SC1", self._cutoff())
-        self.assertEqual(
-            self._try("ETHUSDT", 1, T0 + 4 * 3600_000, evidence=ev)[
-                "result"], "FILLED")
+        """v2 (§4.5): taze + yön+döngü+intent uyumlu jeton → gönderim
+        kapısı POST'a İZİN VERİR ve jetonu TÜKETİR. Jeton ancak
+        _mint_tf_gate_token ile (yön+döngü+cutoff+cid bağlı) üretilir;
+        aynı cid ile ikinci gönderim jeton TÜKETİLDİĞİ için RED olur."""
+        from canary_tf_gate import make_tf_gate_token_value
+        cid = "C281E99"
+        self.lc._mint_tf_gate_token("ETHUSDT", 1, "SC1", self._cutoff(),
+                                    cid, self.clock())
         n_before = len(self._entry_posts())
-        self._direct_submit("BUY")                 # istisna YOK
+        self.lc._submit_exchange_order("ETHUSDT", "BUY", "MARKET",
+                                       quantity=0.5,
+                                       client_order_id=cid)   # istisna YOK
         self.assertEqual(len(self._entry_posts()), n_before + 1)
+        # jeton tüketildi → AYNI cid ile ikinci POST ÇIKAMAZ
+        with self.assertRaises(EntryNotAuthorized) as cm:
+            self.lc._submit_exchange_order("ETHUSDT", "BUY", "MARKET",
+                                           quantity=0.5,
+                                           client_order_id=cid)
+        self.assertEqual(cm.exception.code, "TF_GATE")
 
     # ---- mod sözleşmesi -----------------------------------------------------
 

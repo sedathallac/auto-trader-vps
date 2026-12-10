@@ -90,7 +90,9 @@ from canary_stop_risk import (contract_tolerance_usdt,
                               stop_trigger_price)
 from canary_tf_gate import (evaluate_triple_direction, verdict_block_summary,
                             tf_gate_token_key, TF_GATE_REQUIRED,
-                            TF_GATE_OFF, TF_GATE_TOKEN_TTL_MS)
+                            TF_GATE_OFF, TF_GATE_TOKEN_TTL_MS,
+                            make_tf_gate_token_value, tf_gate_token_verdict,
+                            TF_GATE_CURRENT_CYCLE_KEY)
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -1759,6 +1761,36 @@ class LiveCanary:
         """Aşama 5: üçlü yön kapısı bu kurulumda ZORUNLU mu?"""
         return self.tf_gate_mode == TF_GATE_REQUIRED
 
+    def _mint_tf_gate_token(self, symbol, direction, decision_cycle_id,
+                            decision_cutoff, client_id, now_ms):
+        """§4.5 (kalan işler): v2 NİHAİ kapı jetonu basar.
+
+        Yalnız try_entry kritik bölümünde, BÜTÜN kapılar geçtikten ve
+        intent client id sahiplenildikten SONRA çağrılır. Jeton sembol
+        (depolama anahtarı) + yön + karar döngüsü + cutoff + mint anı +
+        ENTRY intent client id'ye bağlıdır; guard hepsini doğrular ve
+        jetonu TEK KULLANIM tüketir (compare-and-delete). Aktif döngü
+        anahtarı da burada güncellenir — guard'ın çapraz kontrolü için
+        (eski döngünün jetonu yeni döngüye taşınamaz)."""
+        val = make_tf_gate_token_value(direction, decision_cycle_id,
+                                       decision_cutoff, now_ms, client_id)
+        self._set_state(tf_gate_token_key(symbol), val)
+        self._set_state(TF_GATE_CURRENT_CYCLE_KEY, decision_cycle_id)
+
+    def _consume_tf_gate_token(self, symbol, token_value):
+        """§4.5: jetonu ATOMİK tek kullanım tüketir (compare-and-delete).
+
+        DELETE ... WHERE key=? AND value=? rowcount==1 → jeton BU değerle
+        mevcuttu ve ŞİMDİ tüketildi. rowcount==0 → başka bir gönderim
+        aynı jetonu ZATEN tüketmiş (yarış) → ret. Bu, aynı jetonla ikinci
+        ENTRY POST'unu fiziksel olarak imkânsız kılar."""
+        with self._lock:
+            cur = self._db_execute(
+                "DELETE FROM live_state WHERE key=? AND value=?",
+                (tf_gate_token_key(symbol), str(token_value)))
+            self._db_commit()
+            return getattr(cur, "rowcount", 0) == 1
+
     def _tf_gate_verdict(self, symbol, direction, now_ms,
                          decision_cycle_id, decision_cutoff,
                          evidence=None):
@@ -2143,12 +2175,17 @@ class LiveCanary:
                     {"gate": g, "result": GATE_SKIPPED,
                      "raw": None, "reason": "yukarı akış RED — ulaşılmadı"})
 
-    def _entry_submission_guard(self, symbol, direction):
+    def _entry_submission_guard(self, symbol, direction,
+                                client_order_id=None):
         """R3/R4: ENTRY sınıfı emir için ZORUNLU geçiş — entry-gate
         flock'ı ALTINDA çağrılır (try_entry kritik bölümü). Üst katmanın
         ALLOW'una güvenilmez (TOCTOU): yetki/pause/yön/HALT burada SON KEZ
         yeniden okunur. Kilit veya okuma hatası → EntryNotAuthorized
         (emir GÖNDERİLMEZ).
+
+        §4.5 (kalan işler): client_order_id — jetonun intent kapsamı;
+        ENTRY sınıfı emirlerin client id'si zorunlu olarak taşınır ve
+        v2 tf-gate jetonu BU intent'e bağlı doğrulanır.
 
         R3-P0 (2026-12-09): koruma sağlığı da burada SON KEZ doğrulanır —
         kritik risk koruması (rm.enforce) çalışmıyorsa/sonucu bozuksa/sağlık
@@ -2202,38 +2239,45 @@ class LiveCanary:
                 pass
             raise EntryNotAuthorized(
                 "DATA_INTEGRITY", " | ".join(fc_reasons)[:300])
-        # AŞAMA 5 (P1) 2026-12-10: üçlü yön jetonu — REQUIRED modda ENTRY
-        # sınıfı emir, try_entry kritik bölümünde yazılmış TAZE ve YÖN
-        # UYUMLU jeton ister. Jeton yok/eski/yön uyuşmaz → emir ÇIKMAZ.
-        # Bu, gönderim kapısına ulaşan HİÇBİR yolun (eski H1-only / legacy
-        # / fallback / gelecek kod yolları dahil) üçlü kanıtsız ENTRY
-        # gönderememesinin FİZİKSEL garantidir (§5.5 bypass yasağı).
+        # AŞAMA 5 (P1) 2026-12-10 + §4.5 (kalan işler): üçlü yön jetonu v2 —
+        # REQUIRED modda ENTRY sınıfı emir, try_entry kritik bölümünde
+        # basilmiş, TAZE, YÖN+DÖNGÜ+INTENT kapsamlı ve HENÜZ TÜKETİLMEMİŞ
+        # jeton ister. Jeton yok/bozuk/eski/yön-döngü-intent uyuşmaz /
+        # zaten tüketilmiş → emir ÇIKMAZ. Bu, gönderim kapısına ulaşan
+        # HİÇBİR yolun (eski H1-only / legacy / fallback / gelecek kod
+        # yolları dahil) üçlü kanıtsız ENTRY gönderememesinin FİZİKSEL
+        # garantidir (§5.5 bypass yasağı). Tüketim compare-and-delete ile
+        # ATOMİKTİR: aynı jetonla ikinci ENTRY POST mümkün değildir.
         if self._tf_gate_required():
-            tok = self._get_state(tf_gate_token_key(symbol))
-            tok_ok = False
-            if tok:
-                parts = str(tok).split("|")
-                if len(parts) == 3:
-                    try:
-                        tok_dir = int(parts[0])
-                        tok_ts = int(parts[2])
-                        tok_ok = (tok_dir == direction and
-                                  tok_ts + TF_GATE_TOKEN_TTL_MS >=
-                                  self._now())
-                    except (TypeError, ValueError):
-                        tok_ok = False
+            try:
+                tok = self._get_state(tf_gate_token_key(symbol))
+                cur_cycle = self._get_state(TF_GATE_CURRENT_CYCLE_KEY)
+            except Exception as e:
+                raise EntryNotAuthorized(
+                    "STATE_READ_ERROR",
+                    f"tf-gate jetonu/döngü durumu okunamadı: {e}")
+            tok_ok, tok_reason = tf_gate_token_verdict(
+                tok, direction=direction,
+                client_order_id=client_order_id, now_ms=self._now(),
+                current_cycle_id=cur_cycle)
+            if tok_ok:
+                tok_ok = self._consume_tf_gate_token(symbol, tok)
+                if not tok_ok:
+                    tok_reason = ("jeton zaten tüketildi (compare-and-delete "
+                                  "rowcount=0) — tek kullanım sözleşmesi")
             if not tok_ok:
                 try:
                     self.rm._event(
                         "ENTRY_TF_GATE_BLOCKED",
-                        f"{symbol} yön {direction}: üçlü yön jetonu yok/eski/"
-                        f"uyuşmaz ({tok!r}) — 15m+1h+4h kanıtsız ENTRY ÇIKMAZ")
+                        f"{symbol} yön {direction} cid {client_order_id!r}: "
+                        f"üçlü yön jetonu reddi ({tok_reason}) — "
+                        "15m+1h+4h kanıtsız ENTRY ÇIKMAZ")
                 except Exception:
                     pass
                 raise EntryNotAuthorized(
                     "TF_GATE",
-                    "üçlü yön (15m+1h+4h) kanıt jetonu geçersiz — "
-                    "ENTRY gönderilmez")
+                    f"üçlü yön (15m+1h+4h) kanıt jetonu geçersiz — "
+                    f"{tok_reason}")
 
     def _submit_exchange_order(self, symbol, side, type_, *,
                                quantity=None, reduce_only=None,
@@ -2259,7 +2303,8 @@ class LiveCanary:
             # one-way: reduce-only OLMAYAN BUY→LONG / SELL→SHORT pozisyon
             # yönü kabul edilir (ters geçme = ENTRY — R4/R5)
             self._entry_submission_guard(symbol,
-                                         1 if side == "BUY" else -1)
+                                         1 if side == "BUY" else -1,
+                                         client_order_id=client_order_id)
         if trigger_price is not None or close_position is not None \
                 or client_algo_id is not None:
             return self.exchange.new_algo_order(
@@ -2603,16 +2648,10 @@ class LiveCanary:
                             "ENTRY_BLOCKED",
                             f"{symbol} {' | '.join(gate_blockers)[:300]}")
                         return out
-                    # AŞAMA 5 (P1): üçlü yön jetonu — NİHAİ gönderim kapısı
-                    # (_entry_submission_guard) ENTRY sınıfı emirde bu
-                    # jetonu ister. Jeton YALNIZ kapı altındaki tam
-                    # değerlendirme geçtikten sonra yazılır; sembol+yön
-                    # kapsamlı ve TTL sınırlıdır (yarış kapalı, başka
-                    # sembol/yön için kullanılamaz).
-                    if self._tf_gate_required():
-                        self._set_state(
-                            tf_gate_token_key(symbol),
-                            f"{direction}|{decision_cycle_id}|{now_ms}")
+                    # AŞAMA 5 (P1) + §4.5: v2 üçlü yön jetonu AŞAĞIDA,
+                    # intent client id sahiplenildikten SONRA basilir
+                    # (eski konum risk kapısı reddinde YETKİ BIRAKIYORDU —
+                    # jeton intent'e bağlı DEĞİLDİ ve tüketilmiyordu).
                     try:
                         # atomik risk kapısı (canary_risk kural 10)
                         self.rm.check_order(symbol, direction,
@@ -2650,6 +2689,17 @@ class LiveCanary:
                     # AŞAMA 3: INTENT deftere yazıldı → karar KALICI olarak
                     # ayrıldı (cid sahiplendi; mükerrer POST önlenir)
                     self._brain_sig_write(decision_id, BD_RESERVED_INTENT)
+                    # §4.5 (kalan işler): v2 üçlü yön jetonu — intent
+                    # sahiplenildikten HEMEN SONRA, gönderimden HEMEN ÖNCE
+                    # basilir (arada yalnızca gönderim kapısı var). Jeton
+                    # yön+döngü+cutoff+mint+BU cid'ye bağlı; guard
+                    # doğrulayıp ATOMİK tüketir. Yetki geçidi reddederse
+                    # (aşağıdaki except) jeton geri silinir — kalıcı yetki
+                    # BIRAKMAZ.
+                    if self._tf_gate_required():
+                        self._mint_tf_gate_token(
+                            symbol, direction, decision_cycle_id,
+                            decision_cutoff, cid, now_ms)
                     try:
                         # AŞAMA 5.5 (R3/R4): TEK zorunlu gönderim kapısı —
                         # ENTRY sınıfı burada yetki/pause/yön/HALT'ı SON
@@ -2661,6 +2711,15 @@ class LiveCanary:
                     except EntryNotAuthorized as e:
                         # R3: geçiş RED → rezervasyon GERİ ALINIR (INTENT
                         # satırı REJECTED; pending taramasına girmez)
+                        # §4.5: jeton guard tarafından tüketilmemiş olabilir
+                        # (reddin nedeni jetonun kendisiyse) → kalıntı yetki
+                        # BIRAKMAZ; silme hatası TT'L sınırlıdır (cid de
+                        # REJECTED olur — intent sahipliği kapanır).
+                        if self._tf_gate_required():
+                            try:
+                                self._set_state(tf_gate_token_key(symbol), "")
+                            except Exception:
+                                pass
                         self._upsert_order(
                             cid, "ENTRY", symbol, O_REJECTED,
                             result={"code": "ENTRY_NOT_AUTHORIZED",
@@ -5846,6 +5905,10 @@ class LiveCanary:
         _cycle_seq = int(self._get_state("strategy_cycle_seq") or 0) + 1
         decision_cycle_id = f"SC{_cycle_seq}"
         decision_cutoff = now
+        # §4.5 (kalan işler): aktif karar döngüsü kalıcı anahtara yazılır —
+        # NİHAİ kapı jetonunun döngü çapraz kontrolü (eski döngünün jetonu
+        # yeni döngüye TAŞINAMAZ; try_entry jeton basarken de güncellenir).
+        self._set_state(TF_GATE_CURRENT_CYCLE_KEY, decision_cycle_id)
         # GÖREV §1/§4 (2026-11-26): BRAIN_PRIMARY modunda giriş adayları
         # YALNIZ yeni beyinden gelir — eski 8 sembollük H1 strateji döngüsü
         # (kline çekimi + flip/quality değerlendirmesi) ÇALIŞMAZ, dolayısıyla

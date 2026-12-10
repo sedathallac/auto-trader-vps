@@ -66,7 +66,7 @@ TF_GATE_OFF = "OFF"
 
 # NİHAİ gönderim kapısında (_entry_submission_guard) üçlü-yön jetonunun
 # tazelik penceresi: jeton try_entry kritik bölümünde yazılır, gönderim
-# anından itibaren bu pencere içinde geçerlidir (yarış kapalı; sembol+yön
+# anından itibaren bu pencere içinde geçerlidir (yarış kapılı; sembol+yön
 # kapsamlı — başka sembol/yön için kullanılamaz).
 TF_GATE_TOKEN_TTL_MS = 120_000
 
@@ -74,6 +74,122 @@ TF_GATE_TOKEN_TTL_MS = 120_000
 def tf_gate_token_key(symbol):
     """NİHAİ kapı jetonunun live_state anahtarı."""
     return f"tfgate:{symbol}"
+
+
+# ---- NİHAİ kapı jetonu v2 (kalan-işler talimatı §4.5) -------------------------
+# v1 (yön|döngü|zaman) jetonunun KANITLANMIŞ açıkları:
+#   - guard decision_cycle_id parçasını KARŞILAŞTIRMIYORDU (yalnız yön+TTL)
+#   - jeton TEK KULLANIM DEĞİLDİ — aynı jetonla TTL içinde ikinci ENTRY
+#     POST fiziksel olarak mümkündü
+#   - jeton intent/client id kapsamına bağlı DEĞİLDİ — başka bir kod
+#     yolu kalıntı jetonla POST çıkarabilirdi
+# v2 sözleşmesi: jeton SEMBOL (depolama anahtarı) + YÖN + KARAR DÖNGÜSÜ
+# kimliği + decision_cutoff + MINT ANI + ENTRY İNTENT client id'ye bağlı;
+# guard TÜMÜNÜ doğrular ve jetonu KOŞULLU SILME (compare-and-delete) ile
+# ATOMİK olarak tüketir — aynı jetonla ikinci POST mümkün DEĞİLDİR.
+# Biçim: "v2|{yön}|{döngü}|{cutoff_ms}|{mint_ms}|{client_id}"
+TF_GATE_TOKEN_VERSION = "v2"
+
+
+def make_tf_gate_token_value(direction, decision_cycle_id, decision_cutoff,
+                             minted_ms, client_id):
+    """v2 jeton değeri üretir (yalnız try_entry kritik bölümü çağırır).
+
+    Bütün alanlar ZORUNLU: döngü kimliği/intent bağı olmayan jeton
+    üretilemez (fail-closed)."""
+    if not decision_cycle_id:
+        raise ValueError("tf-gate jetonu: decision_cycle_id ZORUNLU")
+    if not client_id:
+        raise ValueError("tf-gate jetonu: ENTRY intent client id ZORUNLU")
+    if not _finite(decision_cutoff) or not _finite(minted_ms):
+        raise ValueError("tf-gate jetonu: cutoff/mint ts sayısal olmalı")
+    if direction not in (TF_DIRECTION_LONG, TF_DIRECTION_SHORT):
+        raise ValueError(f"tf-gate jetonu: geçersiz yön {direction!r}")
+    return (f"{TF_GATE_TOKEN_VERSION}|{int(direction)}|"
+            f"{decision_cycle_id}|{int(decision_cutoff)}|{int(minted_ms)}|"
+            f"{client_id}")
+
+
+def parse_tf_gate_token(value):
+    """v2 jetonunu KATI biçimde çözümler; hertsiz bozuklukta None.
+
+    Eski v1 biçimi (3 alan) bilinçli olarak RED edilir — karşılama
+    yapılmaz (yükseltme anında eski jeton geçersizdir)."""
+    if not value or not isinstance(value, str):
+        return None
+    parts = value.split("|")
+    if len(parts) != 6 or parts[0] != TF_GATE_TOKEN_VERSION:
+        return None
+    try:
+        direction = int(parts[1])
+        cutoff = int(parts[3])
+        minted = int(parts[4])
+    except (TypeError, ValueError):
+        return None
+    cycle = parts[2]
+    client_id = parts[5]
+    if not cycle or not client_id:
+        return None
+    return {"direction": direction, "decision_cycle_id": cycle,
+            "decision_cutoff": cutoff, "minted_ms": minted,
+            "client_id": client_id}
+
+
+# guard'ın döngü çapraz kontrolü için live_state anahtarı: strategy_tick
+# her döngüde ve try_entry jeton basarken günceller; guard jetonun
+# döngüsünün AKTİF döngüyle eşleşmesini ister (eski döngünün jetonu yeni
+# döngüye TAŞINAMAZ).
+TF_GATE_CURRENT_CYCLE_KEY = "decision_cycle_current"
+
+
+def tf_gate_token_verdict(tok_value, *, direction, client_order_id, now_ms,
+                          current_cycle_id,
+                          ttl_ms=TF_GATE_TOKEN_TTL_MS,
+                          max_cycle_age_ms=DEFAULT_MAX_CYCLE_AGE_MS):
+    """v2 jetonunun NİHAİ kapı doğrulaması — (ok, neden) döner.
+
+    Zorunlu kontroller (hepsi ayrı ret nedeni):
+      1. biçim: katı v2 çözümleme (v1/bozuk → ret)
+      2. yön: jeton yönü gönderilen emir yönüyle birebir
+      3. intent: jeton client id'si gönderilen emrin client id'siyle
+         birebir (farklı/eksik intent → ret — jeton başka amaçla
+         KULLANILAMAZ)
+      4. döngü: jeton döngüsü AKTİF döngüyle birebir (eksik aktif döngü
+         bilgisi de ret — fail-closed)
+      5. cutoff: gelecek cutoff ret; kanıt yaşı max_cycle_age aşarsa ret
+      6. mint: gelecek timestamp ret; TTL aşımı ret
+    NOT: tüketim (tek kullanım) bu fonksiyonun DEĞİL, çağıranın atomik
+    compare-and-delete'idir (canary_live._consume_tf_gate_token)."""
+    tok = parse_tf_gate_token(tok_value)
+    if tok is None:
+        return False, "jeton biçimi geçersiz (v2 değil/bozuk)"
+    if tok["direction"] != direction:
+        return False, (f"jeton yönü {direction_name(tok['direction'])} ≠ "
+                       f"emir yönü {direction_name(direction)}")
+    if not client_order_id or tok["client_id"] != client_order_id:
+        return False, (f"jeton intent kapsamı uyuşmuyor "
+                       f"({tok['client_id']!r} ≠ {client_order_id!r})")
+    if not current_cycle_id:
+        return False, "aktif karar döngüsü bilinmiyor (fail-closed)"
+    if tok["decision_cycle_id"] != current_cycle_id:
+        return False, (f"jeton döngüsü {tok['decision_cycle_id']!r} ≠ aktif "
+                       f"döngü {current_cycle_id!r} — eski döngü kanıtı "
+                       "taşınamaz")
+    if not _finite(now_ms):
+        return False, "now sayısal değil"
+    if tok["decision_cutoff"] > now_ms:
+        return False, (f"jeton cutoff'u gelecekte "
+                       f"({tok['decision_cutoff']} > {now_ms})")
+    if now_ms - tok["decision_cutoff"] > max_cycle_age_ms:
+        return False, (f"jeton kanıtı {now_ms - tok['decision_cutoff']} ms "
+                       f"yaşlı (izin {max_cycle_age_ms})")
+    if tok["minted_ms"] > now_ms:
+        return False, (f"jeton mint ts gelecekte ({tok['minted_ms']} > "
+                       f"{now_ms})")
+    if now_ms - tok["minted_ms"] > ttl_ms:
+        return False, (f"jeton TTL aşımı ({now_ms - tok['minted_ms']} ms > "
+                       f"{ttl_ms})")
+    return True, ""
 
 
 # ---- ret neden önekleri (TFG_ = TF gate) -------------------------------------
