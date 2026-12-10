@@ -4908,11 +4908,20 @@ class LiveCanary:
                                       f"sonlu değil ({loss!r})")
                     continue
                 if loss >= MAX_POSITION_NET_LOSS - _LOSS_EPS:
-                    marked = self.rm.db.execute(
-                        "UPDATE positions SET status='SAFE_EXIT' "
-                        "WHERE pos_id=? AND status='OPEN'",
-                        (pos["pos_id"],)).rowcount
-                    self.rm.db.commit()
+                    # rm._lock ALTINDA yaz: rm.db PAYLAŞILAN tek bağlantıdır
+                    # (check_same_thread=False); canary_risk'teki her erişim
+                    # bu RLock ile serileştirilir. Kilitsiz UPDATE+commit başka
+                    # bir tick'in aktif ifadesiyle aynı bağlantıda çakışıp
+                    # anında "database is locked" (SQLITE_BUSY — aynı-bağlantı
+                    # çakışmasında busy-handler çalışMAZ) üretirdi; R3B-16
+                    # yarış sözleşmesi ("yarışta istisna OLMAMALI") bunu yasaklar.
+                    # RLock + çağrıcı kilitsiz → kilitlenme riski yok.
+                    with self.rm._lock:
+                        marked = self.rm.db.execute(
+                            "UPDATE positions SET status='SAFE_EXIT' "
+                            "WHERE pos_id=? AND status='OPEN'",
+                            (pos["pos_id"],)).rowcount
+                        self.rm.db.commit()
                     if marked:
                         self.rm._event(
                             "POSITION_LOSS_LIMIT",
