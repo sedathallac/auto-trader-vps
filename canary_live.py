@@ -1185,6 +1185,8 @@ class LiveCanary:
         def _incomplete(reason, **kw):
             out["reason"] = reason
             out.update(kw)
+            # Başarısız hiçbir recovery sonucu SUCCESS olarak raporlanamaz.
+            out["recovered"] = False
             # §4 senaryo 7: positionRisk BAŞARILI ama tam mutabakat
             # BAŞARISIZ → reconciled_ok 1 OLMAZ. startup'un `ok`'ı
             # SIZE_MISMATCH'i kapsamıyordu — burada açıkça kapatılır.
@@ -1297,7 +1299,6 @@ class LiveCanary:
             return _incomplete("latch:" + ",".join(bad), **latches)
 
         # --- TÜM kontroller geçti: güvenli yazım sırası (§3.C) ---
-        out["recovered"] = True
         try:
             self._set_state("reconciled_ok", 1)
             self._set_state("feed_recovered_pending_reconcile", 0)
@@ -1307,9 +1308,10 @@ class LiveCanary:
                                     note="recovery latch çözülemedi — "
                                          "fail-closed kalınır")
             return _incomplete("latch_write_error", error=str(e))
-        # en son bellek yedeği (bu satıra kadarki her ara durumda en az
-        # bir bloker aktifti)
+        # En son bellek yedeği temizlenir. Bu adıma kadar recovery başarılı
+        # olarak raporlanmaz.
         self._feed_pending_reconcile_memory = False
+        out["recovered"] = True
         self._feed_recovery_last_sig = None
         self.rm._event("FEED_RECONCILED", "kesinti sonrası TAM mutabakat "
                        "tamam (9 kontrol)")

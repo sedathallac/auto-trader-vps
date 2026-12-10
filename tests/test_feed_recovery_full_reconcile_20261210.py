@@ -344,6 +344,72 @@ class FeedRecoveryReconcileTests(unittest.TestCase):
         self.assertEqual(out["result"], "FILLED")
         self.assertEqual(len(_entry_posts(self.ex, base)), 1)
 
+    # ---- (9b) son state yazımı hatası → başarı raporlanamaz ---------------
+
+    def test_s9b_pending_clear_write_failure_is_not_reported_success(self):
+        """reconciled_ok=1 yazımı başarılı fakat pending=0 yazımı başarısız:
+        recovered False kalmalı; ENTRY fiziksel POST sıfır olmalı."""
+        self._open()
+        self._outage_tick()
+
+        orig_set = self.lc._set_state
+        reconciled_one_written = False
+        pending_clear_failed = False
+
+        def broken_set(key, value):
+            nonlocal reconciled_one_written, pending_clear_failed
+
+            if key == "reconciled_ok" and str(value) == "1":
+                result = orig_set(key, value)
+                reconciled_one_written = True
+                return result
+
+            if key == "feed_recovered_pending_reconcile" and str(value) == "0":
+                self.assertTrue(
+                    reconciled_one_written,
+                    "pending temizlenmeden önce reconciled_ok=1 yazılmış olmalı")
+                pending_clear_failed = True
+                raise sqlite3.OperationalError(
+                    "disk I/O error: pending clear injection")
+
+            return orig_set(key, value)
+
+        self.lc._set_state = broken_set
+        base = len(self.ex.post_calls)
+
+        cyc = self._recovery_tick()
+
+        self.assertTrue(reconciled_one_written)
+        self.assertTrue(pending_clear_failed)
+
+        self.assertEqual(cyc.get("feed_reconcile"), "latch_write_error")
+        self.assertTrue(cyc.get("reconcile_pending"))
+        self.assertEqual(self.lc._get_state("reconciled_ok"), "0")
+        self.assertEqual(
+            self.lc._get_state("feed_recovered_pending_reconcile"), "1")
+        self.assertTrue(self.lc._feed_pending_reconcile_memory)
+
+        self.assertEqual(len(self._events(
+            "FEED_RECONCILE_LATCH_WRITE_ERROR")) >= 1, True)
+
+        # Kapasite müsait olsa da fiziksel ENTRY POST kesinlikle sıfır.
+        self._assert_blocked(base)
+
+        # DB yazımı düzeldi: sonraki tam recovery başarılı olmalı.
+        self.lc._set_state = orig_set
+        cyc2 = self._recovery_tick()
+
+        self.assertEqual(cyc2.get("feed_reconcile"), "OK")
+        self.assertFalse(cyc2.get("reconcile_pending"))
+        self.assertEqual(
+            self.lc._get_state("feed_recovered_pending_reconcile"), "0")
+        self.assertEqual(self.lc._get_state("reconciled_ok"), "1")
+        self.assertFalse(self.lc._feed_pending_reconcile_memory)
+
+        out = self._try_entry(bar_ofs=4)
+        self.assertEqual(out["result"], "FILLED")
+        self.assertEqual(len(_entry_posts(self.ex, base)), 1)
+
     # ---- (10)+(11) eşzamanlılık: barrier'da beklerken fiziksel POST SIFIR ---
 
     def test_s10_concurrent_entry_during_recovery_zero_physical_posts(self):
