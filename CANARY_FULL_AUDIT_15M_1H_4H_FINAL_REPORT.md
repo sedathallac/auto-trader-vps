@@ -303,6 +303,11 @@ test_signal_count_only (hepsi 20261207). Tek kalan 1 xfailed bu aileden
    sonraki araştırma.
 4. Aşama 7 not-modeled: partial fill/reject/UNKNOWN, fonlama işareti.
 5. E14 guard testleri guard'lı koşucu dışında kasıtlı atlanır (90 skip).
+   **Kabul denetimi güncellemesi (2026-12-10):** orijinal guard betiği
+   bu makinede olmadığından sadık YEREL replika
+   (`/tmp/e14-guard-replica/guard/sitecustomize.py` — audit-hook +
+   işaret mirası + anahtar temizliği) kuruldu ve 90 test + 61 subtest
+   TAM KOŞULDU: **0 failed** (bkz. §23).
 6. test_c6/test_c3/test_fixes kalıtımsal dosyaları bu makinede koşulamaz
    (kapsamları ana pakette güncel karşılıklarıyla mevcut).
 7. auto_trader.py (Hummingbot) canary kapıları dışında ayrı bot —
@@ -353,6 +358,31 @@ test_signal_count_only (hepsi 20261207). Tek kalan 1 xfailed bu aileden
    gizli-tarama bulgusu hâlâ operatör kararında.
 
 ---
+
+## 23. Bağımsız kabul denetimi sonucu (2026-12-10) — TESLİM ONAYLANDI
+
+Bu rapor teslim edildikten sonra, "nihai eksik kapatma ve bağımsız
+kabul denetimi" talimatıyla her iddia kaynak kod/test/commit üzerinden
+AYRI CA doğrulandı (ayrıntı: `CANARY_ACCEPTANCE_AUDIT_20261210.md`).
+Hiçbir VERIFIED yalnız özet rapora dayanmadı; tamamlanmış işler
+yeniden yazılmadı. Dört sonuç, talimatin ölçütüyle ayrı etiketlendi:
+
+| # | Konu | Etiket |
+|---|---|---|
+| 1 | P0 risk/pozisyon güvenliği | **VERIFIED** (P0-5..P0-13 satır bazında; test_r3b_16 kusuru pre-fix commit'te bağımsız üretildi 1/30, düzeltme sonrası 0/100) |
+| 2 | 15m+1h+4h gerçek Brain üretimi | **VERIFIED** (sağlayıcı gerçek `ex.klines`'a bağlı; jeton; fail-closed; mock/boş sağlayıcı YOK) |
+| 3 | Tüm evren kaliteye göre seçim | **VERIFIED (mekanizma)** — kalite OOS kanıtına tabi, 4. madde |
+| 4 | Kârlılığın OOS istatistiksel kanıtı | **NO EVIDENCE** — CI sıfırı içeriyor → **STRATEGY_NO_GO KORUNUR** |
+
+Ek doğrulamalar: (a) Aşama 7 deneyi RNG_SEED=20261210 ile yeniden
+koşuldu → sonuç JSON'u **byte-özdeş** (deterministik; iki ara-düzeltme
+kodda mevcut); (b) 90 E14 guard testi sadık yerel guard replikası
+altında TAM KOŞULDU (0 failed). İki belge tutarsızlığı bulundu ve
+açıkça raporlandı: talimatın atıf yaptığı görev dosyası diskte hiç
+var olmadı (talimat metni oturum girdisiydi; baseline kayıt altında
+tutuyor) ve Stage 5 checkpoint'i jeton test sayısını 22 yazarken
+dosyada 18 test var (fark entegrasyon kapsamının yanlış yazımı;
+kapsam kaybı yok).
 
 ## Nihai değerlendirme
 
