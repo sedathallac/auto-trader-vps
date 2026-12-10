@@ -734,6 +734,19 @@ class LiveCanary:
         # olursa BU süreç yine de fail-closed kalır (protection kilidiyle
         # aynı desen). Restart sonrası DB latch okunur.
         self._drift_unverifiable_memory = False
+        # GÖREV 2026-12-10 (P0, feed recovery §3.A/§3.C): feed kesintisi
+        # sonrası TAM mutabakat pending latch'inin süreç-içi yedeği
+        # (drift kilidiyle aynı desen). İLK kesinti tespitinde ÖNCE bu
+        # yazılır; temizleyen TEK yol _feed_recovery_reconcile'ın TÜM
+        # kontrolleri geçmesidir (feed geri dönünce kendiliğinden AÇILMAZ).
+        # DB latch yazımı SQLite hatasıyla başarısız olsa da bu süreç
+        # girişi fail-closed tutar (restart sonrası DB latch okunur).
+        self._feed_pending_reconcile_memory = False
+        # uzun süren çözülemez recovery'de olay selini önle (POSITION_DRIFT
+        # 17.280 satır/gün dersi): FEED_RECONCILE_PENDING yalnız imza
+        # değişince veya 10 dakikada bir yazılır
+        self._feed_recovery_last_sig = None
+        self._feed_recovery_last_event_ts = 0
         # R3B (2026-12-09): fallback re-kick'inin pozisyon başına EN FAZ
         # bir kez denenmesi (çıkış akışı başlamadan kalan SAFE_EXIT+X_NONE
         # penceresinde her tick initiate çağrısını tekrarlamamak için)
@@ -1006,7 +1019,14 @@ class LiveCanary:
     # =========================================================================
     # STARTUP MUTABAKATI (§4.2: restart → önce mutabakat, en son girişler)
     # =========================================================================
-    def startup_reconcile(self):
+    def startup_reconcile(self, emit_event=True):
+        """Borsa ↔ defter TAM mutabakatı. GÖREV 2026-12-10 (P0, feed
+        recovery §3.B): emit_event=False yalnızca _feed_recovery_reconcile
+        içi yeniden çağrıda kullanılır — risk_tick 5 sn kadansıyla
+        startup_reconcile'ı çağırınca STARTUP_RECONCILE/RECONCILE_FAILED
+        olay seli üretiyordu (POSITION_DRIFT 17.280 satır/gün dersi);
+        recovery kendi imza-tabanlı FEED_RECONCILE_PENDING olayını yazar.
+        Mutabakat KAPSAMI ve latch davranışı parametreden ETKİLENMEZ."""
         now = self._now()
         rec = {"t": now, "kind": "STARTUP_RECONCILE"}
         try:
@@ -1023,9 +1043,13 @@ class LiveCanary:
             # istisna run()'ı öldürürdü (systemd restart döngüsü).
             rec["result"] = "FAIL_CLOSED"
             rec["error"] = str(e)
+            # GÖREV 2026-12-10 (feed recovery): hata kodunu da taşı —
+            # recovery katmanı RECONCILE_API_ERROR olayında raporlar
+            rec["error_code"] = getattr(e, "code", None)
             self._set_state("reconciled_ok", 0)
-            self._log("live_cycles.jsonl", rec)
-            self.rm._event("RECONCILE_FAILED", str(e))
+            if emit_event:
+                self._log("live_cycles.jsonl", rec)
+                self.rm._event("RECONCILE_FAILED", str(e))
             return rec
 
         our_cids = {o.get("clientOrderId") for o in open_orders
@@ -1120,9 +1144,176 @@ class LiveCanary:
                     "unowned_orders": unowned_ord,
                     "position_state_unknown": state_unknown,
                     "our_open_orders": sorted(our_cids | our_algos)})
-        self._log("live_cycles.jsonl", rec)
-        self.rm._event("STARTUP_RECONCILE", json.dumps(rec, default=str)[:400])
+        if emit_event:
+            self._log("live_cycles.jsonl", rec)
+            self.rm._event("STARTUP_RECONCILE",
+                           json.dumps(rec, default=str)[:400])
         return rec
+
+    def _feed_recovery_reconcile(self, now):
+        """GÖREV 2026-12-10 (P0, feed recovery §3.B): feed kesintisi
+        sonrası TAM mutabakat — startup_reconcile sözleşmesiyle TUTARLI.
+        Eski kusur: tek başarılı positionRisk okuması (karşılaştırma/defter/
+        koruma doğrulaması YOK) reconciled_ok=1 + pending=0 yazıyordu.
+
+        9 kontrol (§3.B):
+        (1) Binance'teki tüm sıfır olmayan pozisyonlar sahiplikle
+        (2) yerel açık pozisyonlar borsada mevcut
+        (3) yön + miktar karşılaştırması (SIZE_MISMATCH dahil)
+        (4) eksik/fazla/sahipsiz/miktar uyuşmayan pozisyonlar
+        (5) normal açık emirlerin sahipliği
+        (6) algo koruma emirlerinin okunabilirliği + sahipliği
+        (7) askıda ENTRY intent/unknown emirlerin çözümü
+        (8) tüm açık pozisyonların gerçek SL korumalarının doğrulanması
+            (kadans sıfırlanır ve _verify_protections ZORLA çalışır —
+            bayat last_protection_check kanıt DEĞİLDİR)
+        (9) F-c global protection latch dahil TÜM fail-closed
+            latch'lerinin kapalı olması
+        (1-6) startup_reconcile gövdesi; (7) sonraki ek sorgu; (8-9)
+        aşağıda. Okunamayan/eksik/uyuşmayan/UNKNOWN/PENDING herhangi bir
+        bileşen → recovery TAMAMLANMIŞ SAYILMAZ.
+
+        Başarıda güvenli yazım sırası (§3.C — yarış penceresi YOK):
+        reconciled_ok=1 ÖNCE (tek başına açmaz), sonra pending=0, en son
+        süreç-içi bellek yedeği False. Nihai kapı
+        (_failclosed_state_reasons → _entry_submission_guard) İKİ durumu
+        DA okur → her ara durumda en az bir bloker aktif. DB yazım hatası
+        → kalan bloker fail-closed tutar (§4 senaryo 9).
+        """
+        out = {"t": now, "kind": "FEED_RECONCILE", "recovered": False}
+
+        def _incomplete(reason, **kw):
+            out["reason"] = reason
+            out.update(kw)
+            # §4 senaryo 7: positionRisk BAŞARILI ama tam mutabakat
+            # BAŞARISIZ → reconciled_ok 1 OLMAZ. startup'un `ok`'ı
+            # SIZE_MISMATCH'i kapsamıyordu — burada açıkça kapatılır.
+            try:
+                self._set_state("reconciled_ok", 0)
+            except sqlite3.Error as e:
+                self._stage_error_event(
+                    "FEED_RECONCILE_LATCH_WRITE_ERROR",
+                    "risk_tick.feed_reconcile", e,
+                    note="reconciled_ok=0 yazılamadı — bellek yedeği "
+                         "ve pending latch bloke tutar")
+            # olay seli önle (POSITION_DRIFT 17.280 satır/gün dersi):
+            # FEED_RECONCILE_PENDING yalnız imza değişince veya 10
+            # dakikada bir — neden döngüsü cyc["feed_reconcile"] üzerinden
+            # her tick görünür kalır
+            if self._feed_recovery_last_sig != reason or \
+                    now - (self._feed_recovery_last_event_ts or 0) \
+                    >= 600_000:
+                self._feed_recovery_last_sig = reason
+                self._feed_recovery_last_event_ts = now
+                self.rm._event("FEED_RECONCILE_PENDING",
+                               json.dumps(out, default=str)[:400])
+            return out
+
+        # --- kontroller (1)-(6): startup_reconcile gövdesi ---
+        try:
+            rec = self.startup_reconcile(emit_event=False)
+        except Exception as e:            # noqa: BLE001 — fail-closed backstop
+            # startup kendi API hatalarını yakalar; buraya yalnız beklenmeyen
+            # (DB vb.) hatalar düşer — fail-closed
+            self._stage_error_event("FEED_RECONCILE_ERROR",
+                                    "risk_tick.feed_reconcile", e,
+                                    note="mutabakat çalıştırılamadı")
+            return _incomplete(f"reconcile_exception:{type(e).__name__}",
+                               error=str(e))
+        if rec.get("result") == "FAIL_CLOSED":
+            code = rec.get("error_code")
+            if code is not None:
+                # C4 sözleşmesi: RECONCILE_API_ERROR aşama+kod etiketli
+                self._stage_error_event(
+                    "RECONCILE_API_ERROR", "risk_tick.feed_reconcile",
+                    BinanceApiError(code, rec.get("error") or ""),
+                    note="mutabakat beklemede (fail-closed)")
+            else:
+                self.rm._event(
+                    "RECONCILE_FAILED",
+                    f"stage=risk_tick.feed_reconcile: "
+                    f"{rec.get('error', '')} — mutabakat beklemede "
+                    "(fail-closed)")
+            return _incomplete(f"api_error:{code}", error_code=code)
+        if rec.get("result") != "OK":
+            return _incomplete(
+                "flags:unowned_pos={}|state_unknown={}|size_mismatch={}"
+                "|unowned_ord={}|algo_unreadable={}".format(
+                    bool(rec.get("unowned_positions")),
+                    bool(rec.get("position_state_unknown")),
+                    bool(rec.get("drift")),
+                    bool(rec.get("unowned_orders")),
+                    bool(rec.get("algo_orders_unreadable"))),
+                startup="FLAGS")
+
+        # --- kontrol (7): askıda ENTRY intent/unknown emir kalmadı ---
+        pend = self._db_fetchall(
+            "SELECT client_id FROM live_orders WHERE kind='ENTRY' AND ("
+            "status IN ('INTENT','SUBMITTED','UNKNOWN','PARTIALLY_FILLED') "
+            "OR (status='FILLED' AND (pos_id IS NULL OR pos_id='')))")
+        if pend:
+            return _incomplete("entry_orders_pending",
+                               pending=[r[0] for r in pend])
+
+        # --- kontroller (2)-(4) taze kanıtla LATCH ÇÖZÜMÜ: _drift_check
+        #     drift_unverifiable / unowned_position_seen latch'lerini
+        #     YALNIZ kendi başarılı okumasıyla açar. Önceki turun (recovery
+        #     başarısızken tick devam etti — §3.D) bayat latch'i
+        #     recovery'yi bir tur geciktiriyordu; burada taze kanıt
+        #     üretilir. Okunamama → recovery tamamlanmamış sayılır.
+        try:
+            self._drift_check(now)
+        except (ExchangeUnavailable, BinanceApiError) as e:
+            # positionRisk okunamıyor — startup da okuyamamış olmalıydı;
+            # savunma yolu (tick'in kendi drift bölümü latch'i atar)
+            self._stage_error_event("DRIFT_API_ERROR",
+                                    "risk_tick.feed_reconcile", e,
+                                    note="recovery sırasında drift "
+                                         "okunamadı — beklemede kalır")
+            return _incomplete(f"drift_unreadable:{type(e).__name__}")
+        except sqlite3.Error as e:
+            return _incomplete("drift_write_error", error=str(e))
+
+        # --- kontrol (8): açık pozisyonların SL koruması gerçekten
+        #     doğrulanmış mı — kadansı sıfırla, taramayı ZORLA çalıştır
+        #     (F-c _verify_protections tur-sonu toplu latch kararı verir)
+        try:
+            self._set_state("last_protection_check", 0)
+            self._verify_protections(now)
+        except sqlite3.Error as e:
+            return _incomplete("protection_verify_write_error",
+                               error=str(e))
+
+        # --- kontrol (9): TÜM fail-closed latch'leri kapalı mı
+        #     (F-c global protection latch dahil) ---
+        latches = {k: str(self._get_state(k) or "0")
+                   for k in ("unowned_position_seen", "unowned_order_seen",
+                             "position_state_unknown", "drift_unverifiable",
+                             "protection_unverifiable")}
+        bad = sorted(k for k, v in latches.items() if v == "1")
+        if self._drift_unverifiable_memory:
+            bad.append("drift_unverifiable_memory")
+        if bad:
+            return _incomplete("latch:" + ",".join(bad), **latches)
+
+        # --- TÜM kontroller geçti: güvenli yazım sırası (§3.C) ---
+        out["recovered"] = True
+        try:
+            self._set_state("reconciled_ok", 1)
+            self._set_state("feed_recovered_pending_reconcile", 0)
+        except sqlite3.Error as e:
+            self._stage_error_event("FEED_RECONCILE_LATCH_WRITE_ERROR",
+                                    "risk_tick.feed_reconcile", e,
+                                    note="recovery latch çözülemedi — "
+                                         "fail-closed kalınır")
+            return _incomplete("latch_write_error", error=str(e))
+        # en son bellek yedeği (bu satıra kadarki her ara durumda en az
+        # bir bloker aktifti)
+        self._feed_pending_reconcile_memory = False
+        self._feed_recovery_last_sig = None
+        self.rm._event("FEED_RECONCILED", "kesinti sonrası TAM mutabakat "
+                       "tamam (9 kontrol)")
+        return out
 
     def _resolve_unexpected_flat(self, pos, pr_map):
         """Defter açık, borsa flat: nihai durumu emirlerden/trade'lerden çöz.
@@ -1879,8 +2070,16 @@ class LiveCanary:
                 str(self._get_state("drift_unverifiable") or "0") == "1":
             reasons.append("defter↔borsa mutabakatı okunamıyor (drift "
                            "fail-closed)")
-        if self._get_state("feed_recovered_pending_reconcile") == "1":
-            reasons.append("feed geri döndü — mutabakat bekleniyor")
+        # GÖREV 2026-12-10 (P0, feed recovery §3.A/§3.C): kesinti
+        # sonrası TAM mutabakat pending latch'i — DB anahtarı VE süreç-içi
+        # bellek yedeği birlikte kontrol edilir (drift kilidiyle aynı
+        # desen): DB latch yazımı SQLite hatasıyla başarısız olsa da süreç
+        # girişi fail-closed tutar. "mutabakat bekleniyor" alt-dizisi
+        # mevcut test sözleşmelerini korur.
+        if self._feed_pending_reconcile_memory or \
+                self._get_state("feed_recovered_pending_reconcile") == "1":
+            reasons.append("feed kesintisi/geri dönüşü — tam mutabakat "
+                           "bekleniyor (fail-closed)")
         if str(self._get_state("protection_unverifiable") or "0") == "1":
             reasons.append("koruma emri doğrulanamıyor (F-c fail-closed)")
         return reasons
@@ -5124,10 +5323,20 @@ class LiveCanary:
                                         int(r["time"]))
                     marks_n += 1
             if self._get_state("feed_down_ts"):
-                self._set_state("feed_down_ts", "")          # temizle
-                self._set_state("feed_recovered_pending_reconcile", 1)
+                # GÖREV 2026-12-10 (feed recovery §3.C): bellek yedeği ÖNCE
+                # yazılır — aşağıdaki DB latch yazımı patlarsa da süreç
+                # tam mutabakat tamamlanana dek girişi bloke eder.
+                self._feed_pending_reconcile_memory = True
+                try:
+                    self._set_state("feed_down_ts", "")      # temizle
+                    self._set_state("feed_recovered_pending_reconcile", 1)
+                except sqlite3.Error as latch_err:
+                    self._stage_error_event(
+                        "FEED_RECOVER_LATCH_WRITE_ERROR", "risk_tick.mark_feed",
+                        latch_err, note="feed_down_ts kalıcı — girişler "
+                                        "fail-closed kalır")
                 self.rm._event("FEED_RECOVERED", "mark akışı geri döndü — "
-                               "mutabakat gerekli")
+                               "tam mutabakat gerekli")
             cyc["marks_n"] = marks_n
         except (ExchangeUnavailable, BinanceApiError) as e:
             # GÖREV 2026-12-09 (P0, Aşama 2.2.A): BinanceApiError da (ör.
@@ -5138,31 +5347,59 @@ class LiveCanary:
             if isinstance(e, BinanceApiError):
                 self._stage_error_event("MARK_FEED_API_ERROR", "risk_tick.mark",
                                         e, note="mark feed kesinti sayılır")
+            # GÖREV 2026-12-10 (P0, feed recovery §3.A): İLK kesinti
+            # tespitinde eski reconciled_ok=1 geçersizdir — mutabakat
+            # kanıtı kesintiden ÖNCE edinildi, sonrasında olabilirdi her
+            # şey. Bellek yedeği ÖNCE, sonra DB latch'leri; yazım
+            # hatasında süreç yine de fail-closed kalır. Her kesinti
+            # tick'inde idempotent yazılır (restart sırasında feed down
+            # olan durumda constructor'ın sıfırladığı pending'i de
+            # yeniden kurar → feed dönünce recovery kaçırılmaz).
+            self._feed_pending_reconcile_memory = True
+            try:
+                self._set_state("reconciled_ok", 0)
+                self._set_state("feed_recovered_pending_reconcile", 1)
+            except sqlite3.Error as latch_err:
+                self._stage_error_event(
+                    "FEED_OUTAGE_LATCH_WRITE_ERROR", "risk_tick.mark_feed",
+                    latch_err, note="bellek yedeği girişi bloke tutar")
             if not self._get_state("feed_down_ts"):
                 self._set_state("feed_down_ts", now)
                 self.rm._event("FEED_OUTAGE", str(e))   # kalıcı olay (§9)
             cyc["feed_down"] = True
             self._log("live_cycles.jsonl", cyc)
             return cyc                     # fail-closed: hesap yok, iptal yok
-        # 2) feed geri döndüyse ÖNCE mutabakat (§5: normalleşmeden risk yok)
-        if self._get_state("feed_recovered_pending_reconcile") == "1":
+        # 2) feed geri döndüyse ÖNCE TAM mutabakat (§5: normalleşmeden risk
+        #    yok). GÖREV 2026-12-10 (P0, feed recovery §3.B/§3.C): eskiden
+        #    TEK başarılı positionRisk okuması tam mutabakat SAYILIYORDU
+        #    (karşılaştırma/defter/koruma doğrulaması YOKTU) ve API
+        #    hatasında erken dönüş enforce/çıkış/korumayı atlıyordu. Artık
+        #    _feed_recovery_reconcile startup_reconcile ile tutarlı 9
+        #    kontrol çalıştırır; latch DB'de VE süreç belleğinde tutulur
+        #    (güvenli yazım sırası: reconciled_ok=1 → pending=0 → bellek
+        #    False — nihai kapı ikisini de okur, geçiş yarışı YOK).
+        if self._get_state("feed_recovered_pending_reconcile") == "1" or \
+                self._feed_pending_reconcile_memory:
             try:
-                pr_map = self._position_risk_map()
-                self._set_state("feed_recovered_pending_reconcile", 0)
-                self._set_state("reconciled_ok", 1)
-                self.rm._event("FEED_RECONCILED", "kesinti sonrası mutabakat "
-                               "tamam")
-            except (ExchangeUnavailable, BinanceApiError) as e:
-                # GÖREV 2026-12-09 (P0, Aşama 2.2.B): _position_risk_map
-                # imzalı GET — BinanceApiError (ör. -2015) da kesintiyle
-                # AYNI fail-closed yolu izler (mutabakat beklemede kalır).
-                if isinstance(e, BinanceApiError):
-                    self._stage_error_event(
-                        "RECONCILE_API_ERROR", "risk_tick.feed_reconcile", e,
-                        note="mutabakat beklemede (fail-closed)")
+                rec = self._feed_recovery_reconcile(now)
+            except Exception as e:        # noqa: BLE001 — fail-closed backstop
+                # beklenmeyen hata — recovery tamamlanmamış sayılır;
+                # bellek yedeği + DB latch girişi bloke tutar
+                self._stage_error_event("FEED_RECONCILE_ERROR",
+                                        "risk_tick.feed_reconcile", e,
+                                        note="tam mutabakat bu turda "
+                                             "tamamlanmadı")
+                cyc["feed_reconcile"] = "ERROR"
                 cyc["reconcile_pending"] = True
-                self._log("live_cycles.jsonl", cyc)
-                return cyc
+            else:
+                cyc["feed_reconcile"] = ("OK" if rec.get("recovered")
+                                         else str(rec.get("reason",
+                                                          "PENDING")))
+                if not rec.get("recovered"):
+                    cyc["reconcile_pending"] = True
+            # §3.D: recovery tamamlanamadıysa erken dönüş YOK — risk_tick'in
+            # kalanı (enforce/SAFE_EXIT/koruma/çıkış) ÇALIŞMAYA DEVAM EDER;
+            # ENTRY bloke ≠ REDUCE/PROTECT/SAFE_EXIT engelleme.
         # 3) funding mutabakatı (gerçek income kayıtları — ~60s'de bir)
         if now - int(self._get_state("last_funding_sync") or 0) > 60_000:
             self._sync_funding(now)
