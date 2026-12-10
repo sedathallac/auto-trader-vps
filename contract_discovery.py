@@ -235,6 +235,37 @@ def format_report(res, max_lines=None):
     return "\n".join(lines)
 
 
+def parse_symbol_filters(exchange_info, symbols):
+    """exchangeInfo'dan sembol süzgeçleri (saf — ağ YOK).
+
+    Girdi: /fapi/v1/exchangeInfo yanıtı (dict; 'symbols') + istenen sembol
+    listesi. Dönen: {symbol: {tickSize, stepSize, minQty, minNotional,
+    quantityPrecision, pricePrecision}} — PRICE_FILTER/LOT_SIZE'ı eksik
+    veya listede olmayan sembol DAHİL EDİLMEZ (çağıran fail-closed eler).
+
+    BÖLÜM 2 (P0, 2026-12-10): canary_runner kurulumu ve canary_live evren
+    yenilemesi AYNI ayrıştırıcıyı kullanır (iki ayrı kopyanın sürüklenme
+    riski yok)."""
+    wanted = set(symbols)
+    filters = {}
+    for s in (exchange_info or {}).get("symbols", []):
+        if s.get("symbol") not in wanted:
+            continue
+        f = {x["filterType"]: x for x in s.get("filters", [])}
+        if "PRICE_FILTER" not in f or "LOT_SIZE" not in f:
+            continue
+        filters[s["symbol"]] = {
+            "tickSize": f["PRICE_FILTER"]["tickSize"],
+            "stepSize": f["LOT_SIZE"]["stepSize"],
+            "minQty": f["LOT_SIZE"]["minQty"],
+            "minNotional": str(
+                f.get("MIN_NOTIONAL", {}).get("notional", "0")),
+            "quantityPrecision": str(s.get("quantityPrecision", 8)),
+            "pricePrecision": str(s.get("pricePrecision", 8)),
+        }
+    return filters
+
+
 def fetch_exchange_infos(fapi_url=DEFAULT_FAPI_URL,
                          dapi_url=DEFAULT_DAPI_URL, timeout=20.0):
     """Salt-okunur public exchangeInfo GET'leri (imza/emir YOK).

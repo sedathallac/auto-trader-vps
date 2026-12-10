@@ -51,7 +51,7 @@ from canary_account_risk_gate import AccountRiskGate
 from canary_brain_adapter import (BrainDecisionSource,
                                   SIGNAL_SOURCE_BRAIN, DEFAULT_MAX_AGE_MS)
 from canary_brain import eligible_symbols, MODEL_VERSION
-from contract_discovery import discover_contracts
+from contract_discovery import discover_contracts, parse_symbol_filters
 
 
 def _cfg_log(log, name, why):
@@ -166,26 +166,11 @@ def _build_universe(ex):
 def _build_filters(ex, symbols):
     """Evren sembolleri için gerçek exchangeInfo filtreleri (public GET).
     Evren dışı sembol süzgesi YOK — beyin evreninin tamamı işlenebilir;
-    hiçbir uygun sembol eski 8 sembol listesi nedeniyle dışarıda KALMAZ."""
+    hiçbir uygun sembol eski 8 sembol listesi nedeniyle dışarıda KALMAZ.
+    BÖLÜM 2 (2026-12-10): ayrıştırma contract_discovery.parse_symbol_filters
+    üzerinden — canary_live evren yenilemesiyle AYNI kod."""
     info = ex.exchange_info()
-    wanted = set(symbols)
-    filters = {}
-    for s in info.get("symbols", []):
-        if s.get("symbol") not in wanted:
-            continue
-        f = {x["filterType"]: x for x in s.get("filters", [])}
-        if "PRICE_FILTER" not in f or "LOT_SIZE" not in f:
-            continue
-        filters[s["symbol"]] = {
-            "tickSize": f["PRICE_FILTER"]["tickSize"],
-            "stepSize": f["LOT_SIZE"]["stepSize"],
-            "minQty": f["LOT_SIZE"]["minQty"],
-            "minNotional": str(
-                f.get("MIN_NOTIONAL", {}).get("notional", "0")),
-            "quantityPrecision": str(s.get("quantityPrecision", 8)),
-            "pricePrecision": str(s.get("pricePrecision", 8)),
-        }
-    return filters
+    return parse_symbol_filters(info, symbols)
 
 
 def _build_liq_model(ex):

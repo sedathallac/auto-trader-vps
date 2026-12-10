@@ -165,6 +165,23 @@ class H1SignalEngine:
                              f"H1 universe {self.symbols}")
         return self._st[symbol]
 
+    def ensure_symbols(self, symbols):
+        """BÖLÜM 2 (P0, 2026-12-10): canlı evren yenilemesi için motoru
+        yalnız BÜYÜT — yeni keşfedilen sembollere varsayılan (soğuk) durum
+        açar; mevcut sembollerin durumuna ASLA DOKUNMAZ (restart/sıfırlama
+        yok — warmup/kalite geçmişi korunur). Dönen: yeni eklenen semboller."""
+        added = []
+        for s in symbols:
+            if s not in self._st:
+                self._st[s] = {"var": None, "prev_close": None, "dir": 0,
+                               "pend": 0, "pend_vol": 0.0,
+                               "pend_bar_ts": None, "pend_price": None,
+                               "closes": [], "n": 0,
+                               "target_notional": None}
+                self.symbols.append(s)
+                added.append(s)
+        return added
+
     # ---- reads ----------------------------------------------------------
     def direction(self, symbol) -> int:
         return self._state(symbol)["dir"]

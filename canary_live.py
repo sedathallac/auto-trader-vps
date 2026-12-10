@@ -62,10 +62,13 @@ from canary_risk import (RiskManager, OrderRejected, MAX_OPEN_POSITIONS,
 from canary_exchange import (ExchangeError, ExchangeUnavailable,
                              UnknownResult, BinanceApiError)
 from canary_liquidation import (LiquidationModel,
-                                LIQUIDATION_RISK_UNVERIFIED)
+                                LIQUIDATION_RISK_UNVERIFIED,
+                                parse_leverage_brackets)
 from h1_adapter import H1SignalEngine
 from canary_brain import (TAKER_FEE_PCT, CALIBRATION_8SYM,
-                          calibration_confidence, roundtrip_cost_pct)
+                          calibration_confidence, roundtrip_cost_pct,
+                          eligible_symbols)
+from contract_discovery import discover_contracts, parse_symbol_filters
 from canary_brain_adapter import (SIGNAL_SOURCE_H1, SIGNAL_SOURCE_BRAIN,
                                   BrainDecisionSource,
                                   decision_bar_open_ts_for)
@@ -266,6 +269,22 @@ OPERATIONAL_MAX_OPEN_POSITIONS = 2
 # risk katmanı hard cap'ı) bundan BAĞIMSIZ olarak korunur — bu sabit
 # yalnız döngü-içi yeni giriş hızını sınırlar.
 MAX_NEW_ENTRIES_PER_CYCLE = 1
+
+# BÖLÜM 2 (P0, 2026-12-10): CANLI evren periyodik yenileme aralığı.
+# Kurulum anındaki keşiften SONRA yeni listelenen kontratlar da evrene
+# girebilsin (restart beklemeden). Yenileme: exchangeInfo keşfi → yeni
+# sembollerin süzgeçleri + likidasyon girdileri → self.symbols/filters/
+# liq ATOMİK yeniden bağlanır (dict/list yeniden bağlama — risk thread'i
+# okurken yarı-güncelleme görmez). Fail-closed: keşif/hesap verisi
+# alınamazsa MEVCUT evren KORUNUR (UNIVERSE_REFRESH_FAILED olayı; eski 8
+# sembole dönüş YOK — evren yalnız KÜÇÜLMEZ/büyür, asla boşalmaz).
+# Alt sınır 15 dk: 2 vCPU VPS'te kontrolsüz keşif sıklığı YOK (exchangeInfo
+# ağırlığı 1; positionRisk/leverageBracket imzalı salt-okunur GET'ler).
+UNIVERSE_REFRESH_MIN_INTERVAL_MS = 15 * 60 * 1000
+UNIVERSE_REFRESH_INTERVAL_MS = max(
+    int(os.environ.get("CANARY_UNIVERSE_REFRESH_MS",
+                       str(4 * 60 * 60 * 1000))),
+    UNIVERSE_REFRESH_MIN_INTERVAL_MS)
 
 # operasyonel slot için "kapanışı TAMAMLANMIŞ" sayılan koruma durumları:
 # P_CANCELED (temizlik doğrulandı), P_TRIGGERED (stop tetiklendi — bağlı
@@ -633,6 +652,15 @@ class LiveCanary:
         self.t0_ms = int(t0_ms) if t0_ms is not None else 0
         self.filters = filters or {}       # {symbol: {tickSize, stepSize,...}}
         self.liq = liq_model or LiquidationModel()   # boş → UNVERIFIED
+        # BÖLÜM 2 (P0, 2026-12-10): GİRİŞ yetki evreni + yenileme zamanı.
+        # _universe_entry_symbols: güncel keşifte TRADING olan semboller —
+        # yeni GİRİŞ yalnız buradan (delist edilen sembolün AÇIK POZİSYONU
+        # risk yönetiminde kalır ama yeni giriş alamaz). Kurulumda evrenin
+        # kendisiyle başlar; refresh_universe güncel keşifle değiştirir.
+        # _universe_last_refresh_ms: yenileme zamanlayıcısı (None → ilk
+        # strategy_tick'te denenir).
+        self._universe_entry_symbols = set(self.symbols)
+        self._universe_last_refresh_ms = None
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self.rm = RiskManager(self.db_path)
         self.db = sqlite3.connect(self.db_path, check_same_thread=False,
@@ -2130,6 +2158,15 @@ class LiveCanary:
         # GÖREV 2026-12-09 (P0): veri bütünlüğü latch'leri ortak listeden —
         # NİHAİ kontrol (_entry_submission_guard) AYNI listeyi kullanır.
         reasons.extend(self._failclosed_state_reasons())
+        # BÖLÜM 2 (P0, 2026-12-10): güncel keşif evreni kapısı — delist
+        # edilen / yeniden listelenmeyen sembole yeni giriş YOK (fail-closed).
+        # Açık pozisyon yönetimi bu kapıdan BAĞIMSIZ sürer (çıkış/SL/koruma);
+        # NİHAİ zorlayıcı kontrol _entry_submission_guard'da da vardır.
+        if symbol not in self._universe_entry_symbols:
+            reasons.append(
+                f"UNIVERSE_SYMBOL_NOT_TRADABLE: {symbol} güncel keşif "
+                "evreninde değil (delist/askıda) — yeni giriş fail-closed "
+                "(BÖLÜM 2; açık pozisyon varsa çıkış/risk yönetimi SÜRER)")
         # likidasyon kapısı (§6)
         mark = self.rm._mark(symbol, now_ms)
         ok, reason = self.liq.verify(symbol)
@@ -2435,6 +2472,23 @@ class LiveCanary:
                 self.halt_state != HALT_ACTIVE:
             raise EntryNotAuthorized("HALT",
                                      f"{self.rm.status}/{self.halt_state}")
+        # BÖLÜM 2 (P0, 2026-12-10): NİHAİ delist kapısı — sembol güncel
+        # keşif evreninde değilse (delist/askıda) ENTRY emri ÇIKMAZ.
+        # _entry_blockers'la AYNI sözleşme; gönderim kapısına ulaşan hiçbir
+        # yol (eski sinyal, bloker-atlayan yarış, gelecek kod yolu) delist
+        # sembole ENTRY gönderemez. Yalnız ENTRY sınıfı — açık pozisyonun
+        # ÇIKIŞ/REDUCE/PROTECT akışı bağımsız kalır.
+        if symbol not in self._universe_entry_symbols:
+            try:
+                self.rm._event(
+                    "ENTRY_UNIVERSE_BLOCKED",
+                    f"{symbol} güncel keşif evreninde değil (delist/askıda)")
+            except Exception:
+                pass
+            raise EntryNotAuthorized(
+                "UNIVERSE_SYMBOL_NOT_TRADABLE",
+                f"{symbol} güncel keşif evreninde değil (delist/askıda) — "
+                "NİHAİ kapı (BÖLÜM 2)")
         # R3-P0: NİHAİ kelam — gönderime en yakın kontrol. Diğer kapılar
         # geçilmiş olsa bile koruma sağlığı doğrulanmadıysa emir ÇIKMAZ.
         pstate, preason = self._protection_health()
@@ -5304,6 +5358,127 @@ class LiveCanary:
         except Exception:
             pass
 
+    # ---- BÖLÜM 2 (P0, 2026-12-10): canlı evren periyodik yenileme ---------
+
+    def _maybe_refresh_universe(self, now_ms):
+        """Evren yenileme zamanlayıcısı (strategy_tick başında çağrılır).
+
+        UNIVERSE_REFRESH_INTERVAL_MS'de bir kez dener. Hata/boş keşif
+        durumunda mevcut evren KORUNUR (fail-closed) ve bir sonraki
+        aralığa kadar yeniden denenmez — 2 vCPU VPS'te hata döngüsü /
+        kontrolsüz keşif sıklığı YOK."""
+        if self._universe_last_refresh_ms is not None and \
+                now_ms - self._universe_last_refresh_ms < \
+                UNIVERSE_REFRESH_INTERVAL_MS:
+            return
+        self._universe_last_refresh_ms = now_ms
+        try:
+            self.refresh_universe(now_ms)
+        except Exception as e:                     # noqa: BLE001 — fail-closed
+            self._stage_error_event(
+                "UNIVERSE_REFRESH_FAILED", "universe_refresh", e,
+                note="mevcut evren KORUNUR — evren değişmez, eski 8 "
+                     "sembole dönüş yok (fail-closed)")
+
+    def refresh_universe(self, now_ms=None):
+        """Canlı evreni yeniden keşfeder ve ATOMİK yeniden bağlar (BÖLÜM 2).
+
+        canary_runner kurulumuyla AYNI hat: exchangeInfo →
+        contract_discovery.discover_contracts → canary_brain.eligible_symbols
+        → contract_discovery.parse_symbol_filters; likidasyon girdileri
+        leverageBracket + positionRisk'ten tazelenir (yeni sembollerde
+        liq.verify/evaluate buna muhtaçtır).
+
+        ATOMİKLİK: tüm yeni koleksiyonlar HAZIRLANIR ve yalnız en sonda
+        rebinding ile bağlanır (self.symbols/filters/liq/engine/
+        _universe_entry_symbols) — risk thread'i okurken yarı-güncellenmiş
+        koleksiyon GÖREMEZ.
+
+        AÇIK POZİSYON KORUMASI: pozisyonlu sembol evrenden ASLA çıkarılmaz
+        (delist olsa bile uPnL/SAFE_EXIT/koruma izlemesi sürer; eski
+        süzgeçleri korunur — çıkış emirleri tick/step yuvarlaması kaybetmez).
+        Yeni GİRİŞ yalnız güncel keşif evreninden (_universe_entry_symbols;
+        _entry_blockers + _entry_submission_guard delist kapısı).
+
+        Fail-closed: keşif boşsa / borsa çağrıları patlarsa istisna
+        yükselir → çağıran mevcut evreni korur. Dönen: özet dict."""
+        now = now_ms or self._now()
+        info = self.exchange.exchange_info()
+        res = discover_contracts(fapi_info=info, dapi_info=None)
+        discovered = eligible_symbols(res)
+        if not discovered:
+            raise ValueError(
+                "discovery boş döndü — evren YENİLENMEZ (fail-closed; "
+                "mevcut evren korunur)")
+        discovered_set = set(discovered)
+        new_filters = parse_symbol_filters(info, discovered)
+        # likidasyon girdileri (yeni semboller için verify/evaluate gerekli;
+        # imzalı salt-okunur GET'ler — canary_runner kurulumuyla aynı)
+        lb = parse_leverage_brackets(self.exchange.leverage_brackets())
+        margin_modes, leverages = {}, {}
+        for r in self.exchange.position_risk():
+            sym = r.get("symbol")
+            if not sym:
+                continue
+            margin_modes[sym] = str(r.get("marginType", "")).lower()
+            try:
+                leverages[sym] = int(r.get("leverage", 0))
+            except (TypeError, ValueError):
+                pass
+        with self._lock:
+            prev_set = set(self.symbols)
+            prev_entry = set(self._universe_entry_symbols)
+            open_syms = {p["symbol"] for p in self.rm.open_positions()}
+            # evren: güncel keşif ∪ açık-pozisyonlu semboller (asla düşmez)
+            new_symbols = sorted(discovered_set | open_syms)
+            # süzgeçler: keşif sembolleri taze; evren-dışı POZİSYONLU sembol
+            # eski süzgeçlerini korur (çıkış yuvarlaması) — yeni girişi zaten
+            # delist kapısı bloklar
+            merged_filters = dict(new_filters)
+            for s in sorted(open_syms - discovered_set):
+                if s in self.filters:
+                    merged_filters[s] = self.filters[s]
+            new_liq = LiquidationModel(
+                brackets_by_symbol={**self.liq.brackets, **lb},
+                margin_modes={**self.liq.margin_modes, **margin_modes},
+                leverages={**self.liq.leverages, **leverages},
+                position_mode=self.liq.position_mode,
+                wallet_usdt=self.liq.wallet_usdt,
+                other_positions_upnl=self.liq.other_upnl)
+            # motor: yalnız BÜYÜT (mevcut sembol durumu asla sıfırlanmaz)
+            engine_added = self.engine.ensure_symbols(new_symbols)
+            # ATOMİK rebinding — hepsi tek kilit bölümünde, hazırlanan
+            # koleksiyonlarla (yarı-güncelleme penceresi yok)
+            self.symbols = new_symbols
+            self.filters = merged_filters
+            self.liq = new_liq
+            self._universe_entry_symbols = discovered_set
+            # hesap-seviyesi risk kapısının bracket kopyası da tazelensin
+            # (varsa — kurulumda liq.brackets'ten kopyalanmıştı)
+            gate = getattr(self.rm, "account_gate", None)
+            if gate is not None:
+                gate.brackets_by_symbol = {**gate.brackets_by_symbol, **lb}
+            added = sorted(discovered_set - prev_set)
+            removed_entries = sorted(prev_entry - discovered_set)
+            retained = sorted(open_syms - discovered_set)
+        summary = {"t": now, "kind": "UNIVERSE_REFRESHED",
+                   "discovered_symbols": len(discovered_set),
+                   "entry_universe_symbols": len(discovered_set),
+                   "universe_symbols": len(new_symbols),
+                   "added": added,
+                   "removed_from_entry": removed_entries,
+                   "retained_open_position_symbols": retained,
+                   "engine_state_added": engine_added,
+                   "interval_ms": UNIVERSE_REFRESH_INTERVAL_MS}
+        self._log("live_orders.jsonl", summary)
+        self.rm._event(
+            "UNIVERSE_REFRESHED",
+            f"evren yenilendi: {len(discovered_set)} keşif sembolü / "
+            f"{len(new_symbols)} evren sembolü (+{len(added)} yeni, "
+            f"{len(removed_entries)} girişten düştü, {len(retained)} "
+            "pozisyonlu sembol korundu)")
+        return summary
+
     def risk_tick(self, now_ms=None):
         now = now_ms or self._now()
         cyc = {"t": now, "kind": "RISK_TICK",
@@ -6264,6 +6439,12 @@ class LiveCanary:
 
     def strategy_tick(self, now_ms=None, klines_by_sym=None):
         now = now_ms or self._now()
+        # BÖLÜM 2 (P0, 2026-12-10): canlı evren periyodik yenilemesi —
+        # gerçek exchangeInfo keşfiyle yeni listelenen kontratlar evrene
+        # girer, delist/askıda olanlar GİRİŞ evreninden düşer (açık
+        # pozisyonlu semboller her durumda korunur). Keşif hatası → mevcut
+        # evren korunur (fail-closed; UNIVERSE_REFRESH_FAILED olay kaydı).
+        self._maybe_refresh_universe(now)
         # AŞAMA 5 (P1) 2026-12-10: bu strateji döngüsünün KARAR KİMLİĞİ ve
         # KESİTİ (cutoff). Üçlü yön kapısı (15m+1h+4h) her adayı bu ikisi
         # üzerinden değerlendirir (§5.4: üç TF aynı karar döngüsünde; kanıt
