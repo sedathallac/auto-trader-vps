@@ -1821,6 +1821,19 @@ class LiveCanary:
                 except Exception:
                     pass
                 evidence = None
+            if evidence is None:
+                # sağlayıcı sessiz None (seri reddi/veri yok) — istisna
+                # gibi GÖRÜNÜR olmalı (operatör tanıklığı; fail-closed
+                #RET zaten uygulanır)
+                try:
+                    detail = getattr(self.tf_evidence_provider,
+                                     "last_error", None) or "kanıt yok"
+                    self.rm._event(
+                        "TF_GATE_PROVIDER_ERROR",
+                        f"{symbol} sağlayıcı kanıt ÜRETMEDİ: "
+                        f"{str(detail)[:280]} — fail-closed RET")
+                except Exception:
+                    pass
         return evaluate_triple_direction(
             evidence_by_tf=evidence, symbol=symbol, direction=direction,
             now_ms=now_ms, decision_cycle_id=decision_cycle_id,
@@ -2496,6 +2509,20 @@ class LiveCanary:
                 except Exception:
                     pass
                 tf_ev = None
+        if tf_ev is None and self._tf_gate_required() and \
+                self.tf_evidence_provider is not None and \
+                tf_evidence is None:
+            # sağlayıcı çağrıldı ama kanıt ÜRETİLEMEDİ (seri reddi/veri
+            # yok) — sessiz fail YOK: kalıcı olay (§4.2 görünürlük)
+            try:
+                detail = getattr(self.tf_evidence_provider,
+                                 "last_error", None) or "kanıt yok"
+                self.rm._event(
+                    "TF_GATE_PROVIDER_ERROR",
+                    f"{symbol} sağlayıcı kanıt ÜRETEMEDİ: "
+                    f"{str(detail)[:280]} — fail-closed RET")
+            except Exception:
+                pass
         tf_verdict = self._tf_gate_verdict(
             symbol, direction, now_ms, decision_cycle_id, decision_cutoff,
             evidence=tf_ev)

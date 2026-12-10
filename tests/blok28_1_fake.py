@@ -122,6 +122,10 @@ class FakeExchange:
         self.premium_funding_rate = {s: 0.0001 for s in self.symbols}
         self.post_calls = []                # tüm mutasyon çağrı kaydı
         self.kline_data = {}                # symbol → klines
+        # TF sağlayıcı testleri: (symbol, interval) → Binance biçimli
+        # kline satırları [open_ts, o, h, l, c, v, close_ts, ...]
+        # (boşsa kline_data'ya geri düşer — eski davranış korunur)
+        self.kline_data_tf = {}
         self.book_ticker_fail = set()       # sembol bazlı bookTicker hatası
         self.book_ticker_time = {}          # symbol → time override (stale)
         self.book_spread = 0.0002           # bid/ask spread payı
@@ -205,6 +209,9 @@ class FakeExchange:
     def klines(self, symbol, interval="4h", limit=410):
         if self.outage:
             raise ExchangeUnavailable("simulated network outage")
+        rows = self.kline_data_tf.get((symbol, interval))
+        if rows is not None:
+            return list(rows[-int(limit):] if limit else rows)
         return list(self.kline_data.get(symbol, []))
 
     def book_ticker(self, symbol):

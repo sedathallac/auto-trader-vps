@@ -222,6 +222,26 @@ def _build_liq_model(ex):
                  "margin_modes": margin_modes, "leverages": leverages}
 
 
+def _build_tf_provider(ex):
+    """AŞAMA 5 (§4.2 kural 8): ÜRETİM TF kanıt sağlayıcısını kurar.
+
+    Parametreler KALİBRE EDİLMİŞ manifestten gelir (CANARY_TF_PARAMS_MANIFEST
+    env; kodda lookback/halflife İCAT EDİLMEZ). Manifest yok/bozuksa
+    sağlayıcı BAĞLANMAZ → (None, neden) döner; REQUIRED TF kapısı zaten
+    fail-closed ENTRY bloklar (kural 9: sessiz çalışma YOK — neden
+    operatör olay kaydında görünür).
+
+    Dönen: (provider | None, neden | None, manifest_yolu)"""
+    from canary_tf_provider import TfEvidenceProvider, TfParamsError
+    manifest = os.environ.get(
+        "CANARY_TF_PARAMS_MANIFEST",
+        "/var/lib/futures-canary/tf_params_manifest.json")
+    try:
+        return TfEvidenceProvider(ex.klines, manifest), None, manifest
+    except TfParamsError as e:
+        return None, f"{e}", manifest
+
+
 def main():
     db_path = os.environ.get("CANARY_DB",
                              "/var/lib/futures-canary/canary_live.db")
@@ -261,9 +281,34 @@ def main():
                                       str(DEFAULT_MAX_AGE_MS))),
         expected_model_version=MODEL_VERSION)
 
+    # AŞAMA 5 (§4.2): üçlü TF kapısını GERÇEK veri hattına bağla —
+    # sağlayıcı kurulumu (manifest yok → None + neden; REQUIRED kapı
+    # fail-closed ENTRY bloklar, sessiz çalışma YOK)
+    tf_provider, tf_provider_reason, tf_manifest = _build_tf_provider(ex)
+
     lc = LiveCanary(db_path, ex, symbols=universe, t0_ms=t0,
                     filters=filters, liq_model=liq, log_dir=log_dir,
-                    signal_source=SIGNAL_SOURCE_BRAIN, brain_source=brain)
+                    signal_source=SIGNAL_SOURCE_BRAIN, brain_source=brain,
+                    tf_evidence_provider=tf_provider)
+    if tf_provider is not None:
+        lc._log("live_orders.jsonl", {
+            "t": int(time.time() * 1000),
+            "kind": "TF_PROVIDER_ATTACHED",
+            "manifest": tf_manifest,
+            "params": tf_provider.params,
+            "note": "uclu TF kapisi GERCEK 15m/1h/4h kline hattina "
+                    "bagli (kanit saglayici uretim konfigurasyonunda)"})
+    else:
+        lc._log("live_orders.jsonl", {
+            "t": int(time.time() * 1000),
+            "kind": "TF_PROVIDER_NOT_CONFIGURED",
+            "manifest": tf_manifest,
+            "reason": tf_provider_reason,
+            "note": "TF kanit saglayicisi KURULAMADI — REQUIRED TF kapisi "
+                    "tum yeni ENTRY'leri fail-closed BLOKLAR (sessiz "
+                    "calisma YOK; talimat §4.2 kural 9)"})
+        print(f"TF_PROVIDER_NOT_CONFIGURED: {tf_provider_reason} — "
+              "TF kapısı yeni ENTRY'leri bloklar", file=sys.stderr)
 
     # AŞAMA 5.3: dinamik boyutlama operatör parametreleri — YALNIZ env'den;
     # hiçbiri ayarlı DEĞİLSE sizing_params=None (sizing_mode=DYNAMIC_RISK
