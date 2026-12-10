@@ -5444,15 +5444,28 @@ class LiveCanary:
         doğrulama hatası diğer pozisyonların kontrolünü devre dışı
         bırakamaz — pozisyon başına izolasyon; borsa hatasında
         protection_unverifiable latch'i set edilir (giriş fail-closed) ve
-        döngü devam eder."""
+        döngü devam eder.
+
+        GÖREV F-c (2026-12-10) — GLOBAL latch sözleşmesi: latch tek bir
+        pozisyonun BAŞARILI sorgusuyla TEMİZLENMEZ. Temizleme YALNIZCA
+        aynı doğrulama turunda TÜM açık pozisyonların beklenen aktif
+        Binance koruma emirleri doğrulandığında olur; herhangi bir
+        pozisyon başarısız/eksik/UNKNOWN/PENDING ise fail-closed KALIR
+        (pozisyon sıralamasından BAĞIMSIZ). rm.enforce başarısı Binance
+        koruma doğrulamasının yerine GEÇMEZ — bu latch'i temizleyen tek
+        yol bu döngüdür. Açık pozisyon yoksa engel yoktur (boş evren
+        doğrulanmış sayılır; kapanış sonrası kalıcı takılan kilit önlenir)."""
         if now - int(self._get_state("last_protection_check") or 0) < 30_000:
             return
         self._set_state("last_protection_check", now)
+        all_verified = True
         for pos in self.rm.open_positions():
             try:
-                self._verify_protections_one(pos, now)
+                if not self._verify_protections_one(pos, now):
+                    all_verified = False
             except (ExchangeUnavailable, BinanceApiError) as e:
                 # okunamadı → latch (F-c); diğer pozisyonlar DEVAM eder
+                all_verified = False
                 self._set_state("protection_unverifiable", 1)
                 self._stage_error_event(
                     "PROTECTION_VERIFY_ERROR",
@@ -5461,15 +5474,33 @@ class LiveCanary:
                     note="koruma doğrulanamıyor — giriş fail-closed")
             except Exception as e:
                 # beklenmeyen hata: yine izole — latch + görünür olay
+                all_verified = False
                 self._set_state("protection_unverifiable", 1)
                 self._stage_error_event(
                     "PROTECTION_VERIFY_ERROR",
                     "verify_protections", e, symbol=pos["symbol"],
                     pos_id=pos["pos_id"],
                     note="beklenmeyen hata — giriş fail-closed")
+        # F-c global kararı: turun SONUNDA, TÜM pozisyonların sonucuna
+        # göre. Hata yollarındaki anında latch=1 yazımları fail-closed
+        # acele yazımıdır; buradaki toplu yazım NİHAİ değerdir (aynı
+        # yönde idempotent). all_verified=True iken bu yazım başarısız
+        # olursa latch 1 kalır — güvenli (fail-closed) yön.
+        self._set_state("protection_unverifiable",
+                        0 if all_verified else 1)
 
     def _verify_protections_one(self, pos, now):
-        """_verify_protections'un tek pozisyonluk gövdesi (izolasyon)."""
+        """_verify_protections'un tek pozisyonluk gövdesi (izolasyon).
+
+        GÖREV F-c (2026-12-10): dönüş değeri BU TURDA pozisyonun korumasının
+        Binance'te doğrulanıp doğrulanmadığıdır — True YALNIZCA beklenen
+        koruma emrinin açık algo listesinde (aktif) bulunduğu turda.
+        Başarısız/eksik/UNKNOWN/PENDING/yeniden yerleşim yolları False
+        döner; protection_unverifiable latch'ine KARAR VERMEZ (topluluk
+        kararı _verify_protections'un sonunda, TÜM pozisyonlar üzerinden).
+        Eski kusur: başarılı tek sorgu latch'i anında 0 yapıyordu — başka
+        bir pozisyon doğrulanamamış olsa bile (sıralamaya bağlı güvenlik
+        deliği)."""
         lp = self._live_pos_row(pos["pos_id"])
         if lp is None:
             # AŞAMA 1 (P0) 2026-11-28: pozisyon deftere işlendi ama
@@ -5479,7 +5510,7 @@ class LiveCanary:
             self._repair_missing_live_pos_row(pos["pos_id"])
             lp = self._live_pos_row(pos["pos_id"])
             if lp is None:
-                return
+                return False       # satır yok → doğrulanamaz (eksik)
         cid = lp.get("protection_client_id")
         if lp["protection_status"] == P_PENDING and cid:
             o = self._order_row(cid)
@@ -5488,30 +5519,30 @@ class LiveCanary:
                                       protection_status=P_FAILED)
                 self.initiate_risk_exit(pos["pos_id"],
                                         "PROTECTION_REJECTED")
-                return
+                return False       # reddedildi → bu turda doğrulanmış değil
             if o and o["status"] in (O_INTENT, O_UNKNOWN, O_SUBMITTED):
-                self._verify_protection_order(pos["pos_id"], cid)
-                return
+                # tam sözleşme doğrulaması (alan-birebir + stop sözleşmesi)
+                return bool(self._verify_protection_order(pos["pos_id"],
+                                                          cid))
         if lp["protection_status"] != P_VERIFIED:
-            return
+            return False           # PENDING/UNKNOWN/... → doğrulanmış değil
         try:
             still = any(o.get("clientAlgoId") == cid
                         for o in self.exchange.open_algo_orders(
                             symbol=pos["symbol"]))
-            self._set_state("protection_unverifiable", 0)  # okundu → çöz
         except (ExchangeUnavailable, BinanceApiError) as e:
-            self._set_state("protection_unverifiable", 1)  # F-c
+            self._set_state("protection_unverifiable", 1)  # F-c (acele)
             self._stage_error_event(
                 "PROTECTION_VERIFY_ERROR", "verify_protections.open_algos",
                 e, symbol=pos["symbol"], pos_id=pos["pos_id"],
                 note="koruma doğrulanamıyor — giriş fail-closed")
-            return
+            return False
         if not still:
             # tetiklenmiş olabilir → pozisyon durumu
             try:
                 amt = self._exchange_amt(pos["symbol"])
             except (ExchangeUnavailable, BinanceApiError):
-                return
+                return False
             if amt is None or abs(amt) < 1e-12:
                 self._update_live_pos(pos["pos_id"],
                                       protection_status=P_TRIGGERED)
@@ -5524,6 +5555,11 @@ class LiveCanary:
                 if res.get("status") == P_FAILED:
                     self.initiate_risk_exit(pos["pos_id"],
                                             "PROTECTION_LOST")
+            # sorgu başarılı ama beklenen koruma listede YOK → bu turda
+            # doğrulanmış DEĞİL (fail-closed; yeniden yerleşim PENDING
+            # olur, ancak sonraki turda doğrulanabilir)
+            return False
+        return True
 
     def _drift_check(self, now):
         """Defter ↔ borsa pozisyon tutarlılığı (F-c/F-d: okunamayan durum

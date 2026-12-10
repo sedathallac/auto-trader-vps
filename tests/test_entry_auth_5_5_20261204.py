@@ -825,6 +825,19 @@ class TestExitIndependence(LiveBase):
                          "koruma yetkisiz de yeniden yerleşmeli")
         self.assertIn(lp["protection_client_id"], self.ex.algos,
                       "koruma emri borsada yeniden kayıtlı olmalı")
+        # GÖREV F-c (2026-12-10): beklenen koruma listede YOKKEN yapılan
+        # sorgu latch'i temizlemez (fail-closed) — yeniden yerleşen
+        # koruma ancak SONRAKİ doğrulama turunda onaylanır. O turu bekle:
+        # koruma artık açık algo listesinde → tüm pozisyonlar doğrulandı →
+        # latch çözülür (eski kodda ikinci giriş, kayıp-koruma sorgusunun
+        # latch'i HATALI temizlemesine yaslanıyordu — F-c kusuruydu).
+        self.clock.advance(61_000)            # 30 sn doğrulama kadansını aş
+        self.ex.set_mark(SYM, 100.0)          # mark taze (30 sn eşik altı)
+        self.lc.rm.update_mark(SYM, 100.0, self.clock())
+        self.lc._verify_protections(self.clock())
+        self.assertEqual(self.lc._get_state("protection_unverifiable"),
+                         "0", "yeniden yerleşen koruma sonraki turda "
+                         "onaylanınca latch çözülmeli")
         # REDUCE — pozisyonu kapat
         self.lc._submit_exit(pos["pos_id"], pos["units"], "E3_REDUCE")
         self.assertEqual(self.lc.rm._pos(pos["pos_id"])["status"], "CLOSED")
