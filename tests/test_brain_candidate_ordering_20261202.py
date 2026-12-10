@@ -14,11 +14,16 @@ Yeni sözleşme (_brain_candidate_order_key):
 DEĞİŞMEYENLER (kabul koşulları):
   - decision_id = idempotency anahtarı (brainsig:) — sıralama anahtarı
     kimlikle KARIŞTIRILMAZ; tüketim/kalıcılık mekanizması aynı;
-  - sabit Top-N YOK — bütün adaylar değerlendirilir, sınırı risk
-    kapısı koyar;
   - OPERATIONAL_MAX_OPEN_POSITIONS=2 + entry-gate atomikliği;
   - sıralama bir TAHMİN GÜCÜ iddiası DEĞİLDİR (§3: IC CI'ları sıfırı
     kapsıyor) — yalnızca keyfi alfabetik öncelik kaldırıldı.
+
+AŞAMA 6 GÜNCELLEMESİ (2026-12-10, kalan-işler talimatı §5): karar
+döngüsü başına YENİ giriş bütçesi 1'dir (MAX_NEW_ENTRIES_PER_CYCLE) —
+EN İYİ aday gönderildiğinde aynı döngünün kalan adayları
+CYCLE_ENTRY_BUDGET_SPENT ile sonraki döngüye ertelenir (atılmaz;
+brainsig yazılmaz → taze döngüde yeniden değerlendirilir). Eski "aynı
+döngüde iki geçerli aday dolar" sözleşmesi bilinçli DEĞİŞTİRİLDİ.
 
 Tüm testler sentetik FakeExchange + geçici dizinlerde (ağ/gerçek emir YOK).
 """
@@ -154,23 +159,36 @@ class TestCandidateOrdering(OrderingBase):
 
     def test_01_alphabetical_priority_ends(self):
         """Kabul 1: alfabetik sıra yürütme hakkı KAZANDIRMAZ. 3 geçerli
-        aday, 2 slot: işleniş sırası [MMM, ZZZ, AAA] — slotları EN İYİ
-        İKİ aday alır (eski davranışta alfabetik ilk ikisi [AAA, MMM]
-        alırdı)."""
+        aday: işleniş sırası [MMM, ZZZ, AAA] — kalite sırası. AŞAMA 6:
+        döngü başına 1 yeni giriş — EN İYİ aday (MMM) dolar; kalanlar
+        CYCLE_ENTRY_BUDGET_SPENT (sonraki döngüye ertelenir, ATILMAZ)."""
         self._write_brain(self._records_three())
         self._tick()
         tl = self._tick_log()
         self.assertEqual([e["symbol"] for e in tl["evaluated"]],
                          [MMM, ZZZ, AAA])          # kalite sırası
-        self.assertEqual(self._open_syms(), [MMM, ZZZ])
+        self.assertEqual(self._open_syms(), [MMM])
+        zzz = [e for e in tl["evaluated"] if e["symbol"] == ZZZ][0]
+        self.assertEqual(zzz["result"], "CYCLE_ENTRY_BUDGET_SPENT")
+        self.assertEqual(len(self._entry_posts()), 1)
         self.assertNotIn(AAA, self._open_syms())   # alfabetik ilk ARTIK yok
 
-    def test_02_two_valid_candidates_selectable_third_blocked(self):
-        """Kabul 2+3: aynı döngünün İKİ FARKLI geçerli adayı seçilebilir;
-        ÜÇÜNCÜSÜ cap ile engellenir (slot 2/2, ret gerekçeli, POST yok)."""
+    def _advance_and_tick(self):
+        self.clock.advance(60_000)
+        for s in SYMS:
+            self.ex.set_mark(s, 100.0)
+        return self._tick()
+
+    def test_02_best_per_cycle_then_cap_blocks_third(self):
+        """AŞAMA 6 kabul 2+3: döngü-1 EN İYİ adayı doldurur (MMM);
+        döngü-2 ikinciyi (ZZZ); ÜÇÜNCÜ aday (AAA) slot 2/2 cap'iyle
+        engellenir (ret gerekçeli, POST yok)."""
         self._write_brain(self._records_three())
-        self._tick()
+        self._tick()                              # döngü-1 → MMM
+        self.assertEqual(self._open_syms(), [MMM])
+        self._advance_and_tick()                  # döngü-2 → ZZZ
         self.assertEqual(self._open_syms(), [MMM, ZZZ])
+        self._advance_and_tick()                  # döngü-3 → AAA cap'te RED
         tl = self._tick_log()
         aaa = [e for e in tl["evaluated"] if e["symbol"] == AAA][0]
         self.assertEqual(aaa["result"], "BLOCKED")
@@ -183,14 +201,12 @@ class TestCandidateOrdering(OrderingBase):
         """Kabul 4: sıralama idempotency'yi DEĞİŞTİRMEDİ — tüketilen
         karar tekrar oynatılamaz; decision_id biçimi aynı kalır."""
         self._write_brain(self._records_three())
-        self._tick()                       # → MMM + ZZZ doldu
+        self._tick()                       # döngü-1 → MMM doldu
+        self._advance_and_tick()           # döngü-2 → ZZZ doldu
         for s in (MMM, ZZZ):
             did = decision_id_for(decision_bar_open_ts_for(NOW), s, 1)
             self.assertTrue(self.lc._brain_sig_consumed(did))
-        self.clock.advance(60_000)         # kısa ileri — retry penceresi yok
-        for s in SYMS:
-            self.ex.set_mark(s, 100.0)
-        self._tick()                       # aynı kararlar tekrar
+        self._advance_and_tick()           # döngü-3 → aynı kararlar tekrar
         tl = self._tick_log()
         for s in (MMM, ZZZ):
             e = [x for x in tl["evaluated"] if x["symbol"] == s][0]
@@ -205,8 +221,9 @@ class TestCandidateOrdering(OrderingBase):
 
     def test_04_missing_metrics_demoted_not_silent(self):
         """Kabul 5: eksik metrikli aday SESSİZCE öne çıkmaz — sona
-        düşer, BRAIN_ORDER_DEMOTE kaydı düşer ve DEĞERLENDİRİLİR
-        (aday ATILMAZ; yalnızca öncelik verilmez)."""
+        düşer, BRAIN_ORDER_DEMOTE kaydı düşer. AŞAMA 6: ilk döngüde
+        bütçe metrik-TAM adaya gider; eksik metrikli aday ATILMAZ —
+        sonraki döngüde değerlendirilir ve dolar."""
         self._write_brain([
             brain_record(AAA, 1, notional=50.0,
                          expected_net_return_pct=None,
@@ -219,14 +236,19 @@ class TestCandidateOrdering(OrderingBase):
         tl = self._tick_log()
         # alfabetik ilk (AAA) değil, METRİK TAM olan ZZZ ÖNCE işlendi
         self.assertEqual([e["symbol"] for e in tl["evaluated"]], [ZZZ, AAA])
-        # eksik metrikli aday ATILMADI — değerlendirildi (ikisi de dolu:
-        # cap 2, sıralama yalnız önceliği belirler)
-        self.assertEqual(self._open_syms(), [AAA, ZZZ])
+        # AŞAMA 6: ZZZ bütçeyi tüketti — AAA bu döngüde işlenmedi
+        # (ERTALENDİ; atılmadı)
+        self.assertEqual(self._open_syms(), [ZZZ])
+        aaa_e = [e for e in tl["evaluated"] if e["symbol"] == AAA][0]
+        self.assertEqual(aaa_e["result"], "CYCLE_ENTRY_BUDGET_SPENT")
         demotes = [r for r in self._orders_log()
                    if r.get("kind") == "BRAIN_ORDER_DEMOTE"]
         self.assertEqual(len(demotes), 1)
         aaa_did = decision_id_for(decision_bar_open_ts_for(NOW), AAA, 1)
         self.assertIn(aaa_did, demotes[0]["demoted_decision_ids"])
+        # sonraki döngü: eksik metrikli aday DEĞERLENDİRİLİR ve dolar
+        self._advance_and_tick()
+        self.assertEqual(self._open_syms(), [AAA, ZZZ])
 
 
 class TestOrderKeyUnit(unittest.TestCase):

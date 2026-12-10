@@ -278,15 +278,22 @@ class TestBrainPrimaryExecution(BrainPrimaryBase):
                                expected_did(NEW_SYM, -1)})
 
     def test_duplicate_decision_id_no_second_order(self):
-        """Aynı decision_id ikinci kez emir ÜRETEMEZ (idempotency)."""
+        """Aynı decision_id ikinci kez emir ÜRETEMEZ (idempotency).
+
+        AŞAMA 6 notu (2026-12-10): döngü başına 1 yeni giriş bütçesi
+        yüzünden iki adaylı db'de ikinci aday 1. tıkta ERTelenir; 2.
+        tıkta dedup yerine risk kapısına (toplam notional) düşer. Bu
+        testin İDDİASI (tüketilen karar emir üretemez) tek adaylı db ile
+        izole edilir; erteleme→risk etkileşimi Stage 6 suitinde
+        (test_stage6_universe_selection_20261210) kapsanır."""
         set_direction_enabled(self.lc.db_path, 1, True, "t", "test")
-        set_direction_enabled(self.lc.db_path, -1, True, "t", "test")
+        make_brain_db(self.brain_path, [brain_record(SYM, 1)])
         out1 = self._brain_tick()
-        # ikinci tick — aynı döngü/adaylar
+        # ikinci tick — aynı döngü/aday
         out2 = self._brain_tick()
         dups = [r for r in out2
                 if r.get("result") == "DUPLICATE_BRAIN_DECISION"]
-        self.assertEqual(len(dups), 2)
+        self.assertEqual(len(dups), 1)
         # ikinci tick'te HİÇ emir denenmedi (early dedup)
         self.assertFalse(any(r.get("kind") == "LIVE_ENTRY_ATTEMPT"
                              for r in out2))

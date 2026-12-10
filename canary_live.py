@@ -257,6 +257,16 @@ X_CONFIRMED = "EXIT_CONFIRMED"
 # değiştirilir. BLOK işlevi için ret etiketi: OPERATIONAL_POSITION_CAP.
 OPERATIONAL_MAX_OPEN_POSITIONS = 2
 
+# AŞAMA 6 (§5, 2026-12-10): 15m KARAR DÖNGÜSÜ başına YENİ coin girişi
+# bütçesi. Beyin adayları kalite sırasıyla işlenir; en iyi aday
+# gönderime ulaştığında (FILLED/SUBMITTED/UNKNOWN) aynı döngünün kalan
+# adayları işlenmez (CYCLE_ENTRY_BUDGET_SPENT — bir sonraki 15m
+# döngüsünde taze kanıtla yeniden değerlendirilirler). RED/BLOKE olan
+# aday bütçe TÜKETMEZ. 2 pozisyon cap'i (yukarıdaki operasyonel limit +
+# risk katmanı hard cap'ı) bundan BAĞIMSIZ olarak korunur — bu sabit
+# yalnız döngü-içi yeni giriş hızını sınırlar.
+MAX_NEW_ENTRIES_PER_CYCLE = 1
+
 # operasyonel slot için "kapanışı TAMAMLANMIŞ" sayılan koruma durumları:
 # P_CANCELED (temizlik doğrulandı), P_TRIGGERED (stop tetiklendi — bağlı
 # normal emir doğrulaması _finalize_algo_terminal'de), P_FAILED (koruma
@@ -5699,16 +5709,63 @@ class LiveCanary:
                 "demoted_decision_ids": demoted,
                 "note": "eksik metrikli adaylar sıranın SONUNA alındı "
                         "(değerlendirildi, öncelik verilmedi)"})
+        # AŞAMA 6 (§5) — üçlü konsensüs ÖN FİLTRESİ: REQUIRED modda bu
+        # döngünün kesitinde TF kapısını GEÇMEYEN aday emir zincirine
+        # ALINMAZ (kalite sıralaması yalnız YÜRÜTÜLEBİLİR adaylar arasında
+        # anlamlıdır). Kanıt sağlayıcı (symbol, cycle) önbelleğinden
+        # gelir; try_entry AYNI kanıtla yeniden değerlendirir (çifte
+        # değerlendirme tutarlı — TOCTOU yok). Ön filtrelenen aday KALICI
+        # olarak işaretlenMEZ: yeni döngüde yeni kanıtla yeniden
+        # değerlendirilir (retryable, brainsig yazılmaz).
+        tf_prefiltered = []
+        if self._tf_gate_required():
+            _pre_ok = []
+            for d in ordered:
+                v = self._tf_gate_verdict(
+                    d.symbol, d.direction, now_ms, decision_cycle_id,
+                    decision_cutoff)
+                if v is not None and v.get("ok"):
+                    _pre_ok.append(d)
+                else:
+                    tf_prefiltered.append({
+                        "decision_id": d.decision_id, "symbol": d.symbol,
+                        "direction": d.direction,
+                        "reasons": ((v or {}).get("reasons")
+                                    or ["tf_gate değerlendirilemedi"])})
+            ordered = _pre_ok
+        tick["tf_prefiltered"] = tf_prefiltered
+        tick["entry_budget"] = MAX_NEW_ENTRIES_PER_CYCLE
+        # AŞAMA 6 (§5) — döngü başına YENİ giriş bütçesi: kalite sırasıyla
+        # işle; gönderime ulaşan (FILLED/SUBMITTED/UNKNOWN) İLK aday
+        # bütçeyi tüketir, kalan adaylar bu döngüde işlenmez. RED/BLOKE
+        # aday bütçe TÜKETMEZ (en iyi YÜRÜTÜLEBİLİR aday seçilir).
+        _budget = MAX_NEW_ENTRIES_PER_CYCLE
+        _spent_by = None
         for dec in ordered:
+            if _budget <= 0:
+                tick["evaluated"].append({
+                    "decision_id": dec.decision_id, "symbol": dec.symbol,
+                    "direction": dec.direction,
+                    "result": "CYCLE_ENTRY_BUDGET_SPENT",
+                    "blockers": ["bu karar döngüsünün yeni giriş bütçesi "
+                                 "tüketildi (Aşama 6: max "
+                                 f"{MAX_NEW_ENTRIES_PER_CYCLE}/döngü)"]})
+                continue
             recs = self._apply_brain_decision(dec, now_ms,
                                               decision_cycle_id,
                                               decision_cutoff)
             out.extend(recs)
+            _res = str(recs[0].get("result")) if recs else ""
             tick["evaluated"].append({
                 "decision_id": dec.decision_id, "symbol": dec.symbol,
                 "direction": dec.direction,
                 "result": recs[0].get("result") if recs else None,
                 "blockers": recs[0].get("blockers") if recs else None})
+            if _res == "FILLED" or _res.startswith("entry status") \
+                    or _res.startswith("ENTRY_UNKNOWN"):
+                _budget -= 1
+                _spent_by = dec.decision_id
+        tick["entry_spent_by"] = _spent_by
         self._log("live_orders.jsonl", tick)
         return out
 
