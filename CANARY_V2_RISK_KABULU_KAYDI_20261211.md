@@ -55,3 +55,33 @@ her alan kaydı GEÇERSİZ kılar; eksik kayıtla canlı faz BAŞLATILAMAZ
 Bu kayıt yalnızca doldurulmuş §2 ile geçerlidir. Strateji kararı bu kayıtla
 DEĞİŞMEZ: STRATEGY_NO_GO, yeni OOS kanıtı gelene kadar her raporda aynen
 tekrarlanır.
+
+## 5. Operatör talimat kayıtları (ajan tutanağı — §2'yi DOLDURMAZ)
+
+Ajan, aldığı talimatları tarih ve içerikle buraya kaydeder. Bu bölüm
+operatör beyanı DEĞİLDİR; §2'deki değer alanlarını doldurmaz ve canlı
+fazı başlatma yetkisi vermez.
+
+### 2026-12-11 — "SON DÜZELTME VE CANLI İŞLEM TALİMATI"
+
+Operatör açık hedefi: botun gerçek Binance USDⓈ-M Futures işlemlerini
+başlatması. Talimatla gelen somut kararlar:
+
+1. **SMTP tamamen iptal edildi** — kurulum/parola istenmeyecek; alarm
+   kanalı eksikliği canlı işlem için zorunlu kapı olmayacak; monitor bu
+   tercihi arıza ile karıştırmayacak şekilde gösterecek (uygulama:
+   `ALERT_CHANNEL=CANCELLED` işareti → `alert:kanal NA`).
+2. **Ajan, zorunlu zarar limiti değerlerini UYDURMAYACAK** (talimat
+   maddesi 7): canlı faz üç değeri (bitiş tarihi / azami yeni işlem /
+   azami kümülatif net kayıp USDT) operatör tanımlıdır; §2 hâlâ BOŞTUR.
+3. **EDGE_NOT_PROVEN / STRATEGY_NO_GO durumu değiştirilmez**; operatörün
+   canlı başlatma kararı ile stratejinin kanıtlanmamış olması AYRI
+   kaydedilir (bu bölüm + §1).
+4. TF manifesti (`tf_params_manifest_proposed_20261210.json`,
+   sha256 `b0dc63e6d107…`) tasarım gereği PROPOSED kalır; aktivasyon
+   açık operatör onay dizesi ister (`AKTIVE <sha12> OPERATOR <ad>`).
+
+**Sonuç (ajan tespiti):** §2 dolmadığı sürece `live_phase_limits`
+yazılamaz → grant verilemez (fail-closed zincir) → ENTRY açılamaz.
+Bu, talimatın kendisinin koruduğu zorunlu duruştur; ajan tarafından
+aşılamaz.
