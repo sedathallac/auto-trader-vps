@@ -2,14 +2,20 @@
 #
 # Kabul denetimi boşluğu #4: repoda CI yoktu; E14 (90 giriş-yetkilendirme
 # testi) yalnız elle guard'lı koşumla çalışıyordu. Bu iş akışı her push/PR'da:
-#   1) tam suiti koşar (E14 setUpModule guard yoksa kasıtlı atlar),
+#   1) tam suiti koşar (E14 guard yokluğunda kasıtlı atlar),
 #   2) E14 dosyasını tests/run_guarded.sh ile KALICI guard altında koşar
 #      (anahtar ön kontrolü + env -i beyaz liste + sitecustomize audit-hook),
 #      0 failed beklemeden geçmez.
 #
+# İKİ BAĞIMSIZ JOB (CI run 48746234421 RED dersi, 2026-12-11): E14 guard
+# koşumu ve guard bütünlük denetimi, tam suitin sonucundan BAĞIMSIZ
+# ayrı bir job'da koşar (needs YOK — paralel). Suit RED olsa bile E14
+# guard koşar ve kendi sonucunu raporlar; hiçbir adım otomatik
+# atlanmaz/sahte PASS üretilmez.
+#
 # NOT: iş akışının "zorunlu" (required status check) olması GitHub tarafında
-# dal koruma ayarıdır — operatör tarafından Settings → Branches'te
-# "ci / test" gerekli denetim olarak işaretlenmelidir.
+# dal koruma ayarıdır — operatör tarafından Settings → Branches'te hem
+# "ci / test" hem "ci / e14-guard" gerekli denetim olarak işaretlenmelidir.
 #
 # Sır girdisi YOK: bu iş akışı hiçbir secret kullanmaz; depo anahtar
 # içermez (guard ihlalinde koşu zaten exit 99 ile reddedilir).
@@ -37,6 +43,21 @@ jobs:
 
       - name: Tam suit (E14 guard kilidiyle atlanır)
         run: python -m pytest tests/ -q -p no:cacheprovider
+
+  e14-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Bağımlılıklar
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pytest>=7.0" numpy requests websocket-client
 
       - name: E14 guard'lı koşum (zorunlu — 90 test)
         run: |
