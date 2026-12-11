@@ -19,6 +19,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from canary_research.random_entry.mme_power_sensitivity_20261208 import (  # noqa: E402
     C2_ALT_50PCT,
     C2_PT,
+    DEFAULT_BENCH,
+    DEFAULT_MU_ALT,
+    DEFAULT_POWER,
+    DEFAULT_VARIANCE,
     H_PT_BTC,
     H_PT_ETH,
     N_PILOT,
@@ -36,6 +40,24 @@ from canary_research.random_entry.mme_power_sensitivity_20261208 import (  # noq
     sigma_scenarios,
     verify_against_frozen_power,
 )
+
+# ---- CI-hermetiklik (CI run 48746234421 RED, 2026-12-11) --------------------
+# Aşağıdaki donmuş-girdi testleri OPERATÖR LOKALİNDEKİ araştırma
+# artefaktlarını okur (repo dışı: ~/canary-realdata-20261205/...).
+# Artefakt yoksa (örn. GitHub runner) bu testler SKIPPED raporlanır —
+# sahte veriyle PASS ÜRETİLMEZ. Bu skip'ler araştırma/OOS kanıtının
+# YERİNE GEÇMEZ: kanıt yalnızca artefaktın mevcut olduğu makinede,
+# gerçek dosyalarla koşulan testtir.
+_FROZEN_INPUTS_OK = all(os.path.exists(p) for p in
+                        (DEFAULT_BENCH, DEFAULT_MU_ALT, DEFAULT_VARIANCE))
+_FROZEN_POWER_OK = os.path.exists(DEFAULT_POWER)
+_SKIP_FROZEN_INPUTS = (
+    "araştırma artefaktı bu makinede yok (~/.canary-realdata-20261205/..."
+    "pipeline_full donmuş girdiler) — SKIPPED; OOS/araştırma kanıtının "
+    "yerine GEÇMEZ")
+_SKIP_FROZEN_POWER = (
+    "araştırma artefaktı bu makinede yok (testb_power_realistic_20261207"
+    ".json) — SKIPPED; OOS/araştırma kanıtının yerine GEÇMEZ")
 
 
 class TestFrozenFormula(unittest.TestCase):
@@ -105,8 +127,10 @@ class TestComponentSeparation(unittest.TestCase):
             self.assertIn("δ DEĞİLDİR", d["label"])
 
 
+@unittest.skipUnless(_FROZEN_INPUTS_OK, _SKIP_FROZEN_INPUTS)
 class TestNoAdoptionGuards(unittest.TestCase):
-    """Çıktıda benimseme / kesin iddia ÜRETİLMEDİĞİ."""
+    """Çıktıda benimseme / kesin iddia ÜRETİLMEDİĞİ (donmuş girdilerle
+    tam koşum — artefakt yerel değilse SKIPPED, sahte veri YOK)."""
 
     def _doc(self):
         # gerçek donmuş girdilerle tam koşum (salt-oku)
@@ -205,6 +229,7 @@ class TestGrids(unittest.TestCase):
 class TestFrozenInputGates(unittest.TestCase):
     """Kapı (gate) davranışı — bozuk girdi fail-closed."""
 
+    @unittest.skipUnless(_FROZEN_INPUTS_OK, _SKIP_FROZEN_INPUTS)
     def test_gate_fails_on_wrong_c1(self):
         # birebir kapı: C1 değişmişse ABORT (SystemExit)
         import canary_research.random_entry. \
@@ -218,6 +243,7 @@ class TestFrozenInputGates(unittest.TestCase):
         finally:
             mod.C1_BENCHMARK = old
 
+    @unittest.skipUnless(_FROZEN_POWER_OK, _SKIP_FROZEN_POWER)
     def test_verify_against_frozen_power_runs(self):
         v = verify_against_frozen_power(
             os.path.expanduser(

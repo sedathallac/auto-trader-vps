@@ -36,9 +36,13 @@ Koşum: /usr/bin/python3 -m unittest tests.test_realdata_placebo_r2_
 calibration_20261207 -v  (numpy 1.26; venv'te numpy YOK).
 """
 import json
+import os
 import unittest
 
 from tests.test_realdata_placebo_calibration_20261207 import (
+    DATA_DELIST,
+    DATA_V2,
+    MANIFEST,
     N_VARIANTS,
     _holm,
     prepare,
@@ -46,14 +50,29 @@ from tests.test_realdata_placebo_calibration_20261207 import (
     wilson_ci,
 )
 
+# ---- CI-hermetiklik (CI run 48746234421 RED, 2026-12-11) --------------------
+# Bu test OPERATÖR LOKALİNDEKİ gerçek-veri araştırma artefaktlarını okur
+# (repo dışı: klines/delist arşivi + dev/holdout bölünme manifesti).
+# Artefakt yoksa (örn. GitHub runner) SKIPPED raporlanır — sahte veriyle
+# PASS ÜRETİLMEZ. Bu skip OOS/placebo kalibrasyon kanıtının YERİNE
+# GEÇMEZ: kanıt yalnızca gerçek artefaktlarla koşulan tek-atış koşumdur.
+_REALDATA_OK = all(os.path.exists(p) for p in
+                   (DATA_V2, DATA_DELIST, MANIFEST))
+_SKIP_REALDATA = (
+    "gerçek-veri araştırma artefaktı bu makinede yok "
+    "(~/canary-realdata-20261205 data/delist arşivi + bölünme manifesti) "
+    "— SKIPPED; OOS/placebo kalibrasyon kanıtının yerine GEÇMEZ")
+
 # ---- önceden sabitlenmiş parametreler (K1; yukarıdaki ön-kayıt) -----------
 R_FAMILIES = 50_000
 SEED = 20261211
 FWER_WILSON_UPPER_MAX = 0.055      # TEK kabul kapısı (nokta koşulu YOK)
 
 
+@unittest.skipUnless(_REALDATA_OK, _SKIP_REALDATA)
 class TestRealDataPlaceboR2FWER(unittest.TestCase):
-    """Gerçek dev verisiyle placebo aile-FWER kalibrasyonu r2 (tek atış)."""
+    """Gerçek dev verisiyle placebo aile-FWER kalibrasyonu r2 (tek atış).
+    Artefakt yerel değilse SKIPPED — sahte veriyle PASS ÜRETİLMEZ."""
 
     def test_placebo_r2_fwer_single_shot(self):
         day_arr, good_starts, stats = prepare()
