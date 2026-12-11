@@ -1,0 +1,14 @@
+# futures-canary-scanner.timer — tarayıcı kadansı (15 dk, monitor ile aynı).
+# Persistent=true: makine yeniden başladıysa kaçan tur telafi edilir.
+# Kalıcılık: artefakt max_age = 2 koşu (30 dk) — 2 kaçıran turda beyin
+# yeni aday üretmeyi durdurur (fail-closed), timer toparlar.
+[Unit]
+Description=CANARY tarayici kadansi (15 dk)
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+Unit=futures-canary-scanner.service
+
+[Install]
+WantedBy=timers.target

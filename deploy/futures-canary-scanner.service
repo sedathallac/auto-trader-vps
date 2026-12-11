@@ -1,0 +1,40 @@
+# futures-canary-scanner.service — AŞAMA 3 full futures evreni tarayıcı.
+#
+# Kaynak sınırları (operatör talimatı v2 AŞAMA 3: "Risk, koruma ve EXIT
+# döngülerinin kaynak önceliği korunsun"):
+#   CPUQuota=20%  — tarayıcı CPU'nun en fazla beşte birini alabilir;
+#   MemoryMax=256M — tam evren snapshot'ları (ticker/book/premium, ~500
+#                    sembol) bu tavana sığar; taşarsa süreç ölür ve timer
+#                    15 dk sonra temiz durumdan yeniden dener (artefakt
+#                    bayatlar → beyin fail-closed, entry durur; EXIT ve
+#                    koruma döngüsü futures-canary.service'te etkilenmez);
+#   CPUWeight=50 / IOWeight=50 / Nice=10 — futures-canary (risk/koruma)
+#                    ve futures-brain öncelik kazanır (varsayılan 100).
+# Emir YOK, imzalı uç YOK; yalnız public salt-okunur GET + artefakt yazımı.
+# 429/418'de koşu iptal olur (artefakt dokunulmaz) — bkz. canary_scanner.py.
+#
+# Kurulum (VPS):
+#   install -m 644 deploy/futures-canary-scanner.service /etc/systemd/system/
+#   install -m 644 deploy/futures-canary-scanner.timer   /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now futures-canary-scanner.timer
+[Unit]
+Description=CANARY full futures evreni tarayici (public salt-okunur, EMIR YOK)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/futures-canary
+EnvironmentFile=/etc/futures-canary/canary.env
+Environment=CANARY_SCANNER_ARTIFACT=/var/lib/futures-canary/scanner_ranking.json
+ExecStart=/opt/futures-canary/venv/bin/python canary_scanner.py --once
+# kaynak sınırları (yukarıdaki gerekçe)
+CPUQuota=20%
+MemoryMax=256M
+CPUWeight=50
+IOWeight=50
+Nice=10
+# başarısızlıkta restart YOK — timer 15 dk sonra yeniden dener; 429/418
+# penceresinde üstüne vurmak IP ban'ını uzatır
+Restart=no

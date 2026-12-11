@@ -289,6 +289,7 @@ class BrainRunner:
                  canary_db_path: Optional[str] = None,
                  account_key: Optional[str] = None,
                  account_secret: Optional[str] = None,
+                 scanner_artifact_path: Optional[str] = None,
                  session=None, sleep=None, now_ms=None):
         self.session = session or requests.Session()
         self.sched = RateScheduler(weight_budget_1m, sleep=sleep)
@@ -314,6 +315,12 @@ class BrainRunner:
         self.canary_db_path = canary_db_path
         self.account_key = account_key
         self.account_secret = account_secret
+        # AŞAMA 3 (2026-12-11): ayrı tarayıcı servisi (canary_scanner.py /
+        # futures-canary-scanner.timer) dondurulmuş üst-iki artefaktı.
+        # None → eski tam-keşif davranışı (test/replay uyumluluğu);
+        # ayarlıysa artefakt GEÇERSİZ/bayatsa yeni aday ÜRETİLMEZ
+        # (fail-closed — "en iyi iki aday" sözleşmesi tarayıcıdan gelir).
+        self.scanner_artifact_path = scanner_artifact_path
         self.db = BrainDB(db_path)
         self.log_dir = log_dir
         os.makedirs(log_dir, exist_ok=True)
@@ -348,9 +355,37 @@ class BrainRunner:
 
     # ---- döngü adımları ------------------------------------------------------
     def _universe(self):
+        """AŞAMA 3 (2026-12-11): evren kaynağı.
+
+        1) scanner_artifact_path AYARLIYSA (üretim: CANARY_SCANNER_ARTIFACT):
+           evren = tarayıcının dondurulmuş üst-ikisi ∪ tutulan pozisyon
+           sembolleri (korelasyon/boyutlama gözlemi). Artefakt YOK/bayat/
+           bozuksa → ([], None, red-bilgisi): yeni aday ÜRETİLMEZ
+           (fail-closed), tutulan semboller de işlenemez — koşu kaydı
+           gerekçeyi taşır. 8 sembole sessiz geri dönüş YOK.
+        2) ayarlı DEĞİLSE: eski tam-keşif davranışı AYNEN (exchangeInfo →
+           discover_contracts → eligible_symbols; test/replay uyumluluğu).
+        Dönen: (symbols, discovery | None, scanner_info | None).
+        """
+        if self.scanner_artifact_path:
+            from canary_scanner import load_valid_artifact
+            art, reason = load_valid_artifact(
+                self.scanner_artifact_path, self._now_ms())
+            if art is None:
+                return [], None, {"scanner_red": reason}
+            sel = [c["symbol"] for c in art["selected"]]
+            held, _ = self._held_positions()
+            symbols = list(dict.fromkeys(sel + held))
+            return symbols, None, {
+                "scanner_ok": {
+                    "tag": art["integrity_tag"][:12],
+                    "generated_at_ms": art["generated_at_ms"],
+                    "selected": sel,
+                    "stats": art["stats"],
+                }}
         info = self._get("/fapi/v1/exchangeInfo", None, W_EXCHANGE_INFO)
         res = discover_contracts(fapi_info=info, dapi_info=None)
-        return eligible_symbols(res), res
+        return eligible_symbols(res), res, None
 
     def _market_snapshots(self):
         tickers = self._get("/fapi/v1/ticker/24hr", None, W_TICKER_24H)
@@ -468,8 +503,12 @@ class BrainRunner:
         cycle_id = self.db.next_cycle_id()
         notes = []
 
-        # 1) evren
-        symbols, discovery = self._universe()
+        # 1) evren (AŞAMA 3: tarayıcı artefaktı AYARLIYSA dondurulmuş
+        # üst-iki ∪ tutulan semboller; red → boş evren, fail-closed)
+        symbols, discovery, scanner_info = self._universe()
+        if scanner_info and "scanner_red" in scanner_info:
+            notes.append(f"tarayıcı artefaktı RED — yeni aday ÜRETİLMEDİ "
+                         f"(fail-closed): {scanner_info['scanner_red']}")
         # 2) piyasa anlık görüntüleri
         tickers, books, premium = self._market_snapshots()
         now_ms = self._now_ms()
@@ -651,9 +690,13 @@ class BrainRunner:
                                 for k, v in sorted(eliminated.items())}
 
         funnel = {
-            "trading_contracts_fapi": sum(
-                1 for coin in discovery.coins for c in coin.contracts
-                if c.venue == VENUE_FAPI),
+            # AŞAMA 3: tarayıcı modunda keşif bu süreçte yapılmaz —
+            # sözleşme sayısı artefakt istatistiklerinden gelir.
+            "trading_contracts_fapi": (
+                sum(1 for coin in discovery.coins for c in coin.contracts
+                    if c.venue == VENUE_FAPI) if discovery is not None
+                else ((scanner_info or {}).get("scanner_ok", {})
+                      .get("stats", {}).get("contracts_trading_fapi", 0))),
             "universe_eligible": len(symbols),
             "market_data_covered": len([s for s in symbols
                                         if s in tickers and s in books
@@ -696,6 +739,10 @@ class BrainRunner:
                 f"KISMİ PİYASA VERİSİ: {funnel['market_data_covered']}/"
                 f"{funnel['universe_eligible']} sembol — tam evren DEĞİL "
                 f"(bu döngünün kayıtları eksik kapsam sınırla okunmalı)")
+        # AŞAMA 3: tarayıcı kaynağı görünür olsun (red dahil — sessiz
+        # düşme YOK; fail-closed kararın gerekçesi kayda geçer)
+        if scanner_info is not None:
+            funnel["scanner"] = scanner_info
 
         summary = {"cycle_id": cycle_id, "ts": now_ms, "decision": decision,
                    "universe_eligible": len(symbols),
@@ -866,6 +913,11 @@ def main():
                                              "2.0")),
         canary_db_path=os.environ.get(
             "BRAIN_CANARY_DB", "/var/lib/futures-canary/canary_live.db"),
+        # AŞAMA 3: boş dizge → None (eski davranış); üretim unit dosyası
+        # CANARY_SCANNER_ARTIFACT'ı /var/lib/futures-canary/
+        # scanner_ranking.json'a ayarlar (deploy/futures-brain.service).
+        scanner_artifact_path=(os.environ.get("CANARY_SCANNER_ARTIFACT")
+                               or None),
         account_key=os.environ.get("BINANCE_KEY"),
         account_secret=os.environ.get("BINANCE_SECRET"))
 
