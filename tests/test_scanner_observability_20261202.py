@@ -55,7 +55,7 @@ class ScannerObservabilityBase(unittest.TestCase):
                   "FFFUSDT": _bars(10)}    # likit ama unwarm
         r = BrainRunner(db_path=os.path.join(tmp, "brain.db"),
                         log_dir=tmp, now_ms=lambda: NOW)
-        r._universe = lambda: (symbols, SimpleNamespace(coins=[]))
+        r._universe = lambda: (symbols, SimpleNamespace(coins=[]), None)
         r._market_snapshots = lambda: (tickers, books, premium)
 
         def _kl(symbol, now_ms):

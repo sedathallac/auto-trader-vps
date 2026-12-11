@@ -30,7 +30,7 @@ from canary_live import BAR_MS  # noqa: E402
 from canary_entry_auth import (  # noqa: E402
     EntryAuthStore, evaluate_live_phase,
     LP_EXPIRED, LP_MAX_ENTRIES, LP_MAX_LOSS, LP_DB_ERROR,
-    LP_INTEGRITY_FAIL)
+    LP_INTEGRITY_FAIL, LP_LIMITS_MISSING)
 import canary_control  # noqa: E402
 
 SYM = "ETHUSDT"
@@ -246,6 +246,31 @@ class TestLivePhaseIntegrity(StoreBase):
         self.assertEqual(self.store.live_phase_status(),
                          "SCHEMA_INVALID")
 
+    def test_direct_delete_aborted_by_trigger(self):
+        """P1 (bağımsız kabul denetimi 2026-12-11): doğrudan DELETE
+        trigger ile ABORT — satır DB'den silinemez (yalnız
+        set_live_phase yazar; silme sessiz fail-open'in ana yoluydu)."""
+        self.assertTrue(self.set_phase()["ok"])
+        con = sqlite3.connect(self.db)
+        with self.assertRaises(sqlite3.IntegrityError):
+            con.execute("DELETE FROM live_phase_limits")
+        con.close()
+        self.assertIsNotNone(self.store.live_phase_status(),
+                             "satır trigger sayesinde yerinde duruyor")
+
+    def test_set_twice_upserts_single_row(self):
+        """P1: set_live_phase upsert yazar — meşru yeniden yazım
+        trigger tarafından engellenmez, satır sayısı 1 kalır."""
+        self.assertTrue(self.set_phase(max_new_entries=3)["ok"])
+        self.assertTrue(self.set_phase(max_new_entries=7)["ok"])
+        lp = self.store.live_phase_status()
+        self.assertEqual(lp["max_new_entries"], 7)
+        con = sqlite3.connect(self.db)
+        n = con.execute(
+            "SELECT COUNT(*) FROM live_phase_limits").fetchone()[0]
+        con.close()
+        self.assertEqual(n, 1)
+
 
 # ---------------------------------------------------------------------------
 # grant require_live_phase önkoşulu
@@ -449,6 +474,29 @@ class TestLivePhaseGate(LivePhaseGateBase):
                             for b in rec.get("blockers", [])),
                         rec.get("blockers"))
 
+    def test_grant_active_and_limits_missing_blocks_entry(self):
+        """P1 (bağımsız kabul denetimi 2026-12-11): grant AKTİFken limit
+        satırı YOKSA (DROP/silme) kapı RED — sessiz fail-open kapatıldı.
+        (Trigger düz DELETE'i engeller; DROP TABLE bu testle yakalanır.)"""
+        con = sqlite3.connect(self.lc.db_path)
+        con.execute("DROP TABLE live_phase_limits")
+        con.commit()
+        con.close()
+        rec = self.entry()
+        self.assertEqual(rec["result"], "BLOCKED")
+        self.assertTrue(any(LP_LIMITS_MISSING in b
+                            for b in rec.get("blockers", [])),
+                        rec.get("blockers"))
+        # NİHAİ kapı (görünür katman yeterli olsa bile guard RED verir):
+        from canary_entry_auth import EntryNotAuthorized
+        with self.assertRaises(EntryNotAuthorized) as cm:
+            self.lc._entry_submission_guard(SYM, 1)
+        self.assertIn(LP_LIMITS_MISSING, str(cm.exception.code))
+        self.assertTrue(any(LP_LIMITS_MISSING in d
+                            for d in self._events(
+                                "ENTRY_LIVE_PHASE_BLOCKED")),
+                        "NİHAİ kapı olayı risk_events'e yazılmalı")
+
     def test_expired_phase_blocks_entry(self):
         self.assertTrue(self.set_phase(
             phase_end_ms=self.lc._now() + 1)["ok"])
@@ -495,8 +543,10 @@ class TestLivePhaseCLI(unittest.TestCase):
             self._set_argv(end.strftime("%Y-%m-%dT%H:%M"), 3, 15.5, None))
         self.assertEqual(rc, canary_control.EXIT_USAGE)
         store = EntryAuthStore(self.db)
-        self.assertNotEqual(store.live_phase_status(), dict,
-                            "RED durumunda limit satırı YAZILMAZ")
+        # P3 (denetim 2026-12-11): eski iddia ölüydü (dict ÖRNEĞİ asla dict
+        # SINIFINA eşit olamaz) — anlamlı iddia: satır YAZILMADI (tanımsız).
+        self.assertIsNone(store.live_phase_status(),
+                          "RED durumunda limit satırı YAZILMAZ")
 
     def test_set_with_wrong_confirm_rejected(self):
         end = (datetime.datetime.now(datetime.timezone.utc)
@@ -544,6 +594,33 @@ class TestLivePhaseCLI(unittest.TestCase):
                         require_live_phase=True)
         self.assertFalse(r["ok"])
         self.assertIn("TANIMSIZ", r["error"])
+
+    def test_cli_grant_red_without_limits_e2e(self):
+        """P2 (bağımsız kabul denetimi 2026-12-11): cmd_entry_auth_grant'ın
+        require_live_phase=True kablosu UÇTAN UCA — limitler YOKKEN CLI
+        grant DOĞRU onay dizesiyle bile RED (kablo koparsa bu test kırılır)."""
+        from unittest import mock
+        inst = "1797000000000:4242"
+        con = sqlite3.connect(self.db)
+        con.execute("CREATE TABLE IF NOT EXISTS live_state ("
+                    "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.execute("INSERT OR REPLACE INTO live_state (key, value)"
+                    " VALUES ('entry_auth_instance', ?)", (inst,))
+        con.commit()
+        con.close()
+        fixed = 1797000000.0            # deterministik onay dizesi için
+        with mock.patch("time.time", return_value=fixed):
+            expires = int(fixed * 1000) + 600 * 1000
+            confirm = (f"GRANT {inst} EXPIRES "
+                       f"{canary_control._fmt_ts(expires)}")
+            rc = canary_control.main(
+                ["entry-auth", "grant", "--reason", "t", "--ttl", "600",
+                 "--db", self.db, "--confirm", confirm])
+        self.assertNotEqual(
+            rc, canary_control.EXIT_OK,
+            "limitsiz CLI grant RED olmalı (require_live_phase kablosu)")
+        st = EntryAuthStore(self.db).status(process_instance=inst)
+        self.assertFalse(st.authorized, "limitsiz CLI grant yetki vermez")
 
 
 if __name__ == "__main__":

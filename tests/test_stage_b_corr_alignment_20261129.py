@@ -263,7 +263,7 @@ class CorrRunnerIntegrationTests(unittest.TestCase):
             r = BrainRunner(db_path=os.path.join(tmp, "brain.db"),
                             log_dir=tmp, now_ms=lambda: now)
             try:
-                r._universe = lambda: (symbols, SimpleNamespace(coins=[]))
+                r._universe = lambda: (symbols, SimpleNamespace(coins=[]), None)
                 r._market_snapshots = lambda: (tickers, books, premium)
                 r._klines_closed = lambda symbol, now_ms: klines[symbol]
                 r._held_positions = lambda: (held, None)

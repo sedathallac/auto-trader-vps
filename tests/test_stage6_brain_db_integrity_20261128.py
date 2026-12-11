@@ -180,7 +180,7 @@ class TestCommitMarking(unittest.TestCase):
     def _offline_runner(self, tmp, state):
         """Gerçek run_cycle, ağ YOK: boş evren + boş anlık görüntüler."""
         r = _runner(tmp, state)
-        r._universe = lambda: ([], SimpleNamespace(coins=[]))
+        r._universe = lambda: ([], SimpleNamespace(coins=[]), None)
         r._market_snapshots = lambda: ({}, {}, {})
         return r
 

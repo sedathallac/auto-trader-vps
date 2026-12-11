@@ -85,6 +85,7 @@ from canary_entry_auth import (AuthStatus, EntryAuthStore,
                                parse_flag_strict,
                                evaluate_live_phase,
                                LP_DB_ERROR, LP_INTEGRITY_FAIL,
+                               LP_LIMITS_MISSING,
                                ORDER_CLASS_ENTRY,
                                GATE_FINAL, GATE_RISK, GATE_STRATEGY,
                                GATE_PASS, GATE_RED, GATE_SKIPPED,
@@ -2413,7 +2414,8 @@ class LiveCanary:
 
         Operatörün yazdığı son tarih / azami yeni işlem / azami kümülatif
         net kayıp. Dönüş: None (engel yok) veya (kod, detay). Faz
-        TANIMSIZSA sessiz-geçer (grant katmanı limitleri zorunlu kılar);
+        TANIMSIZSA sessiz-geçer — ANCAK grant AKTİFken tanımsızlık RED
+        (P1, denetim 2026-12-11: silme/kayıp fail-open olamaz);
         tanımlıyken okuma/hesap hatası RED (fail-closed). Yalnızca YENİ
         GİRİŞİ etkiler — EXIT/REDUCE/PROTECT bağımsız (§6/§7 sözleşmesi).
         """
@@ -2423,6 +2425,16 @@ class LiveCanary:
             return (LP_DB_ERROR, f"faz limiti okunamadı: "
                                  f"{type(e).__name__}: {e}")
         if lp is None:
+            # P1 (bağımsız kabul denetimi 2026-12-11): grant AKTİFKEN
+            # limit satırı tanımsızsa bu silme/DROP/kayıp durumudur (grant
+            # zinciri require_live_phase=True ile yalnız limitler VARKEN
+            # grant verir) → RED. Grant YOKSA tanımsızlığın girişi zaten
+            # ENTRY_AUTH katmanı engeller → sessiz-geçiş kalır.
+            auth = self._entry_auth_status()
+            if auth.authorized:
+                return (LP_LIMITS_MISSING,
+                        "grant aktif ama canlı faz limitleri TANIMSIZ — "
+                        "satır silme/kayıp şüphesi (denetim P1, fail-closed)")
             return None                     # faz tanımsız → kapı sessiz
         if lp in ("DB_ERROR", "SCHEMA_INVALID"):
             return (LP_INTEGRITY_FAIL,

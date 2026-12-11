@@ -305,6 +305,9 @@ CREATE TABLE IF NOT EXISTS live_phase_limits (
     set_at_ms INTEGER,
     reason TEXT,
     integrity_tag TEXT);
+CREATE TRIGGER IF NOT EXISTS live_phase_limits_no_delete
+BEFORE DELETE ON live_phase_limits
+BEGIN SELECT RAISE(ABORT, 'live_phase_limits DELETE yasak (P1 2026-12-11)'); END;
 """
 
 STATE_COLS = ("authorized", "grant_id", "nonce", "operator", "reason",
@@ -326,6 +329,9 @@ LP_MAX_ENTRIES = "LIVE_PHASE_MAX_ENTRIES"
 LP_MAX_LOSS = "LIVE_PHASE_MAX_LOSS"
 LP_DB_ERROR = "LIVE_PHASE_DB_ERROR"
 LP_INTEGRITY_FAIL = "LIVE_PHASE_INTEGRITY_FAIL"
+# P1 (bağımsız kabul denetimi 2026-12-11): grant AKTİFKEN limit satırının
+# tanımsız olması (silme/DROP/kayıp) fail-open'di — kapı artık RED verir.
+LP_LIMITS_MISSING = "LIVE_PHASE_LIMITS_MISSING"
 
 
 def live_phase_fields_repr(*, phase_start_ms, phase_end_ms, max_new_entries,
@@ -907,12 +913,22 @@ class EntryAuthStore:
                         " set_at_ms, reason FROM live_phase_limits"
                         " WHERE singleton=1").fetchone()
                     old_val = dict(zip(LP_COLS[:-1], old)) if old else None
-                    db.execute("DELETE FROM live_phase_limits")
+                    # P1 (denetim 2026-12-11): DELETE+INSERT yerine upsert —
+                    # live_phase_limits_no_delete trigger'ı meşru yazımı
+                    # engellemez, doğrudan DELETE tahrifi ABORT olur.
                     db.execute(
                         "INSERT INTO live_phase_limits (singleton,"
                         " phase_start_ms, phase_end_ms, max_new_entries,"
                         " max_cum_net_loss_usdt, set_by, set_at_ms, reason,"
-                        " integrity_tag) VALUES (1,?,?,?,?,?,?,?,?)",
+                        " integrity_tag) VALUES (1,?,?,?,?,?,?,?,?)"
+                        " ON CONFLICT(singleton) DO UPDATE SET"
+                        " phase_start_ms=excluded.phase_start_ms,"
+                        " phase_end_ms=excluded.phase_end_ms,"
+                        " max_new_entries=excluded.max_new_entries,"
+                        " max_cum_net_loss_usdt=excluded.max_cum_net_loss_usdt,"
+                        " set_by=excluded.set_by, set_at_ms=excluded.set_at_ms,"
+                        " reason=excluded.reason,"
+                        " integrity_tag=excluded.integrity_tag",
                         (start, end, max_entries, max_loss, str(operator),
                          now, str(reason), tag))
                     self._append_audit(

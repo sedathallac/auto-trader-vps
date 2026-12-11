@@ -602,7 +602,14 @@ def grant_entry_auth(lc, ttl_ms=None):
     senaryolar ttl_ms'i AÇIKÇA verir.
 
     restart sonrası lc2 gibi YENİ süreç örnekleri için yeniden
-    çağrılır (instance bağlaması nedeniyle eski grant zaten geçersiz)."""
+    çağrılır (instance bağlaması nedeniyle eski grant zaten geçersiz).
+
+    P1 (bağımsız kabul denetimi 2026-12-11): canlı faz sözleşmesi —
+    üretimde grant yalnız limitler VARKEN verilebilir (require_live_phase)
+    ve grant AKTİFken limit tanımsızlığı artık RED'dir. Fixture bu yüzden
+    grant ile birlikte CÖMERT bir faz da yazar (GERÇEK set_live_phase
+    yolu: doğrulama + HMAC + audit; upsert). Sınır senaryoları testleri
+    kendi set_phase/limit değerini yazarak üzerine yazar."""
     import sqlite3
 
     from canary_entry_auth import EntryAuthStore, compute_state_tag
@@ -633,6 +640,15 @@ def grant_entry_auth(lc, ttl_ms=None):
         db.commit()
     finally:
         db.close()
+    # P1 (denetim 2026-12-11): grant ile birlikte cömert canlı faz —
+    # gerçek yazım yolu (validation + HMAC + audit). Faz bitişi grant
+    # TTL'siyle hizalı (uzun saat atlamalı senaryolar için).
+    r = store.set_live_phase(
+        phase_end_ms=now + ttl, max_new_entries=10 ** 9,
+        max_cum_net_loss_usdt=1e9, operator="test-fixture",
+        reason="test fixture canlı faz (cömert)", now_ms=now)
+    if not r.get("ok"):
+        raise RuntimeError(f"fixture canlı faz yazılamadı: {r}")
     return {"grant_id": grant_id, "expires_at_ms": now + ttl}
 
 

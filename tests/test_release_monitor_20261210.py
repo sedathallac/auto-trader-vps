@@ -403,6 +403,53 @@ class TestAuthGrantMonitorCheck:
         assert r[1] == "OK"
 
 
+# ---- P1 (bağımsız kabul denetimi 2026-12-11): auth:live-phase -------------
+
+class TestAuthLivePhaseMonitorCheck:
+    """Grant AKTİFken canlı faz limit satırı YOKSA denetim görür:
+    audit'te LIVE_PHASE_SET VAR → CRIT (silme/tahrif); hiç yok →
+    WARN (canlı faz öncesi beklenen durum; safe_stop YOK). Satır varsa
+    denetim hiç eklenmez."""
+
+    def _setup_db(self, env, auth_row, *, limits_row=False,
+                  audit_actions=()):
+        _make_db(env["tmp"] / "canary_live.db", auth_row)
+        con = sqlite3.connect(str(env["tmp"] / "canary_live.db"))
+        con.execute("CREATE TABLE entry_auth_audit (action TEXT)")
+        if limits_row:
+            con.execute("CREATE TABLE live_phase_limits ("
+                        "singleton INTEGER PRIMARY KEY)")
+            con.execute("INSERT INTO live_phase_limits VALUES (1)")
+        con.executemany("INSERT INTO entry_auth_audit VALUES (?)",
+                        [(a,) for a in audit_actions])
+        con.commit()
+        con.close()
+
+    def _active_grant(self):
+        now = int(time.time() * 1000)
+        return (1, f"{now}:{os.getpid()}", now + 3600_000, now)
+
+    def test_grant_active_row_missing_ever_set_crit(self, env):
+        self._setup_db(env, self._active_grant(),
+                       audit_actions=["LIVE_PHASE_SET"])
+        r = _find(_run_checks(env), "auth:live-phase")
+        assert r is not None and r[1] == "CRIT" and "silme" in r[2]
+
+    def test_grant_active_row_missing_never_set_warn(self, env):
+        self._setup_db(env, self._active_grant(), audit_actions=[])
+        r = _find(_run_checks(env), "auth:live-phase")
+        assert r is not None and r[1] == "WARN" and "hiç" in r[2]
+
+    def test_grant_active_row_present_no_check(self, env):
+        self._setup_db(env, self._active_grant(), limits_row=True,
+                       audit_actions=["LIVE_PHASE_SET"])
+        assert _find(_run_checks(env), "auth:live-phase") is None
+
+    def test_no_grant_no_check(self, env):
+        self._setup_db(env, None, audit_actions=["LIVE_PHASE_SET"])
+        assert _find(_run_checks(env), "auth:live-phase") is None
+
+
 # ---- deploy_canary_release preflight / dry-run (P0-A prosedürü) -----------
 
 class TestDeployPreflightAndDryRun:

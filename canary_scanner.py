@@ -43,7 +43,8 @@ DOC; canary_exchange 418=tam-ban semantiğiyle aynı gerekçe).
 BEYİN ENTEGRASYONU (canary_brain_runner._universe): artefakt geçerliyse
 (taze + hash doğru) evren = selected ∪ tutulan pozisyon sembolleri
 (korelasyon/çıkış gözlemi için). Artefakt YOK/bayat/bozuksa → yeni aday
-ÜRETİLMEZ (fail-closed; tutulan semboller işlenmeye devam eder).
+ÜRETİLMEZ (fail-closed; evren BOŞ — tutulan semboller de işlenmez, koşu
+gerekçeyi taşır; EXIT/koruma ayrı süreçte etkilenmez).
 CANARY_SCANNER_ARTIFACT ayarlanmadıysa beyin eski tam-keşif davranışıyla
 çalışır (test/replay uyumluluğu).
 

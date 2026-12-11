@@ -54,7 +54,7 @@ class BrainFunnelVisibilityBase(unittest.TestCase):
         r = BrainRunner(db_path=os.path.join(tmp, "brain.db"),
                         log_dir=tmp,
                         now_ms=lambda: NOW)
-        r._universe = lambda: (symbols, SimpleNamespace(coins=[]))
+        r._universe = lambda: (symbols, SimpleNamespace(coins=[]), None)
         r._market_snapshots = lambda: (tickers, books, premium)
         r._klines_closed = lambda symbol, now_ms: klines[symbol]
         return r
@@ -86,7 +86,7 @@ class TestFunnelEliminationVisibility(BrainFunnelVisibilityBase):
         # EEE için yükselen yama
         r = BrainRunner(db_path=os.path.join(tmp, "brain.db"),
                         log_dir=tmp, now_ms=lambda: NOW)
-        r._universe = lambda: (symbols, SimpleNamespace(coins=[]))
+        r._universe = lambda: (symbols, SimpleNamespace(coins=[]), None)
         r._market_snapshots = lambda: (tickers, books, premium)
         real_kl = dict(klines)
         # CCC kline'ı fetch edilMEZ (gate elendi) — yamada var ama

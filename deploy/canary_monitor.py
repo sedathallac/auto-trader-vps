@@ -400,6 +400,38 @@ def run_checks(ck, now_ms):
                        "OK" if (alive and exp_ok) else "CRIT",
                        f"grant VAR (pid={pid}, süreç ayakta={alive},"
                        f" TTL geçerli={exp_ok})")
+                # P1 (bağımsız kabul denetimi 2026-12-11): grant AKTİFken
+                # canlı faz limit satırı YOKSA sessiz fail-open kapanır —
+                # canary_live NİHAİ kapısı zaten RED verir; burada 15 dk'lık
+                # görünürlük. Derece audit kanıtına göre: LIVE_PHASE_SET
+                # YAZILMIŞSA satır silme/tahrif (CRIT); hiç yazılmamışsa
+                # canlı faz öncesi beklenen durum (WARN — safe_stop YOK).
+                lp_missing = False
+                try:
+                    lp_missing = con.execute(
+                        "SELECT singleton FROM live_phase_limits"
+                        " WHERE singleton=1").fetchone() is None
+                except sqlite3.Error:
+                    lp_missing = True      # tablo yok → satır yok demektir
+                if lp_missing:
+                    ever_set = False
+                    try:
+                        ever_set = con.execute(
+                            "SELECT 1 FROM entry_auth_audit WHERE"
+                            " action='LIVE_PHASE_SET' LIMIT 1"
+                        ).fetchone() is not None
+                    except sqlite3.Error:
+                        ever_set = False
+                    if ever_set:
+                        ck.add("auth:live-phase", "CRIT",
+                               "grant AKTİF ama faz limit satırı YOK — "
+                               "silme/tahrif şüphesi (audit'te LIVE_PHASE_SET"
+                               " var; canary_live kapısı da RED verir)")
+                    else:
+                        ck.add("auth:live-phase", "WARN",
+                               "grant AKTİF ama faz limitleri hiç"
+                               " yazılmamış (canlı faz öncesi beklenen"
+                               " durum; grant yenilemesi limit ister)")
         except sqlite3.Error as e:
             ck.add("auth:grant", "CRIT", f"auth tablosu okunamadı: {e}")
         con.close()
