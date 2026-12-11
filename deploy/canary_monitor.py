@@ -141,11 +141,11 @@ def _last_runner_release():
 # ---- operatör e-posta alarm kanalı (onaylı 2026-12-05; kimlik
 # bilgisi OPERATÖR tarafından alert.env'e yazılır — monitor yalnız
 # okur; değerler ASLA loga/events'e yazılmaz) ---------------------------
-def load_alert_env():
-    """alert.env → dict | None. Eksik/boş anahtar → None (kanal pasif)."""
+def _parse_env_file(path):
+    """KEY=VALUE dosyası → dict; okunamazsa None (yorum satırları atlanır)."""
+    cfg = {}
     try:
-        cfg = {}
-        with open(ALERT_ENV) as f:
+        with open(path) as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#"):
@@ -153,13 +153,33 @@ def load_alert_env():
                 if "=" in line:
                     k, v = line.split("=", 1)
                     cfg[k.strip()] = v.strip()
-        need = ("ALERT_SMTP_HOST", "ALERT_SMTP_PORT", "ALERT_SMTP_USER",
-                "ALERT_SMTP_PASS", "ALERT_TO")
-        if all(cfg.get(k) for k in need):
-            return cfg
-        return None
     except OSError:
         return None
+    return cfg
+
+
+def load_alert_env():
+    """alert.env → dict | None. Eksik/boş anahtar → None (kanal pasif)."""
+    cfg = _parse_env_file(ALERT_ENV)
+    if cfg is None:
+        return None
+    need = ("ALERT_SMTP_HOST", "ALERT_SMTP_PORT", "ALERT_SMTP_USER",
+            "ALERT_SMTP_PASS", "ALERT_TO")
+    if all(cfg.get(k) for k in need):
+        return cfg
+    return None
+
+
+def alert_channel_cancelled():
+    """Operatör kararı: alarm kanalı tamamen İPTAL mü?
+
+    2026-12-11 operatör talimatı: SMTP kurulmayacak, parola istenmeyecek,
+    kanal eksikliği canlı işlem için ZORUNLU KAPI DEĞİL. Karar alert.env
+    içinde ALERT_CHANNEL=CANCELLED işaretiyle belirtilir — işaret YOKSA
+    eski davranış (kimlik bekleniyor → UNKNOWN) korunur; gerçek bir sistem
+    arızası bu tercihle GİZLENMEZ (diğer denetimler değişmeden kalır)."""
+    cfg = _parse_env_file(ALERT_ENV) or {}
+    return cfg.get("ALERT_CHANNEL", "").strip().upper() == "CANCELLED"
 
 
 def send_alert(cfg, subject, body):
@@ -369,14 +389,24 @@ def run_checks(ck, now_ms):
             for k, v in keys.items():
                 if v != base.get(k):
                     if k == "entry_paused":
-                        # 2026-12-09 düzeltme: pause GÜVENLİ yöndür. Monitor'ün
-                        # kendi safe_stop'u (ör. grant TTL doldu) veya operatör
-                        # pause'u baseline sapması üretir; CRIT sayılması
-                        # pause→sapma→pause sonsuz döngüsü yaratıyordu.
-                        # WARN: görünür kalır, safe_stop tetiklemez.
-                        ck.add(f"state:{k}", "WARN",
-                               f"baseline sapması: {base.get(k)!r} → {v!r} "
-                               "(pause güvenli yön; resume operatör kararı)")
+                        # 2026-12-09 düzeltme: pause GÜVENLİ yöndür; CRIT
+                        # sayılması pause→sapma→pause döngüsü yaratıyordu.
+                        # 2026-12-11 operatör talimatı: BİLİNÇLİ duruş
+                        # (pause) sistem arızası ile KARIŞTIRILMAZ — pause
+                        # OK raporlanır (yeni giriş yok = güvenli duruş;
+                        # monitor safe_stop'u tetikleyen CRIT'ler zaten
+                        # kendi denetimlerinde görünür kalır). Beklenmeyen
+                        # RESUME (baseline pause iken açılma) görünür
+                        # kalır: WARN.
+                        if str(v) == "1":
+                            ck.add(f"state:{k}", "OK",
+                                   "ENTRY pause aktif — güvenli duruş (yeni "
+                                   "giriş yok); resume operatör kararı")
+                        else:
+                            ck.add(f"state:{k}", "WARN",
+                                   f"baseline sapması: {base.get(k)!r} → "
+                                   f"{v!r} (ENTRY resume — operatör kararı "
+                                   "değilse İNCELEYİN)")
                     else:
                         ck.add(f"state:{k}", "CRIT",
                                f"baseline sapması: {base.get(k)!r} → {v!r}")
@@ -479,11 +509,19 @@ def run_checks(ck, now_ms):
     except (OSError, ValueError):
         ck.add("monitor:heartbeat", "UNKNOWN", "last_success_ts yok (ilk çalışma)")
     # 21 — operatör e-posta alarm kanalı (onaylı kurulum; kimlik operatör
-    # eliyle girilene kadar pasif — uydurulmaz, tahmin üretilmez)
-    ck.add("alert:kanal",
-           "OK" if load_alert_env() else "UNKNOWN",
-           "SMTP kanal AKTİF" if load_alert_env()
-           else "INACTIVE — alert.env kimlik bekleniyor (operatör)")
+    # eliyle girilene kadar pasif — uydurulmaz, tahmin üretilmez).
+    # 2026-12-11 operatör kararı: SMTP TAMAMEN İPTAL — iptal işareti
+    # (ALERT_CHANNEL=CANCELLED) varsa kanal eksikliği arıza DEĞİLDİR (NA);
+    # işaret yoksa ve kimlik yoksa UNKNOWN görünür kalır (kurulum bekleniyor).
+    if alert_channel_cancelled():
+        ck.add("alert:kanal", "NA",
+               "operatör kararı: alarm kanalı İPTAL (SMTP kurulmayacak) — "
+               "gerçek arızalar diğer denetimlerden görünür")
+    elif load_alert_env():
+        ck.add("alert:kanal", "OK", "SMTP kanal AKTİF")
+    else:
+        ck.add("alert:kanal", "UNKNOWN",
+               "INACTIVE — alert.env kimlik bekleniyor (operatör)")
     return keys
 
 
@@ -519,6 +557,13 @@ def main():
     # --test-alert: kanalın operatöre ulaştığını doğrulama (kontrol
     # döngüsünden BAĞIMSIZ; yalnız operatör elle çalıştırır)
     if args.test_alert:
+        if alert_channel_cancelled():
+            # 2026-12-11 operatör kararı: SMTP iptal — gönderim YOK; bu
+            # beklenen durum, hata DEĞİL (başarısızlık taklidi yapılmaz)
+            print("TEST-ALERT: KANAL İPTAL — operatör kararı (SMTP yok); "
+                  "e-posta GÖNDERİLMEDİ. Gerçek arızalar monitor "
+                  "denetimlerinden ve journalctl'ten görünür.")
+            return 0
         cfg = load_alert_env()
         if not cfg:
             print("TEST-ALERT: KANAL INACTIVE — alert.env kimlik bekleniyor")

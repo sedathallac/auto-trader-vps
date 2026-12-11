@@ -450,9 +450,67 @@ class TestAuthLivePhaseMonitorCheck:
         assert _find(_run_checks(env), "auth:live-phase") is None
 
 
-# ---- deploy_canary_release preflight / dry-run (P0-A prosedürü) -----------
+# ---- operatör tercih durumları (2026-12-11 talimatı: SMTP iptal + pause) ---
 
-class TestDeployPreflightAndDryRun:
+class TestOperatorPreferenceState:
+    """Operatör TERCİHLERİ sistem arızası ile KARIŞTIRILMAZ (talimat
+    maddeleri 2-3): SMTP kanalı bilerek iptal edildiyse NA; ENTRY
+    bilerek duraklatıldıysa OK (güvenli duruş). Beklenmeyen yönler
+    (işaretsiz kimliksiz kanal; baseline pause iken resume) görünür
+    kalır — gerçek arıza GİZLENMEZ."""
+
+    def _alert_env(self, env, text):
+        (env["tmp"] / "alert.env").write_text(text)
+
+    def test_alert_channel_cancelled_na(self, env):
+        _make_db(env["tmp"] / "canary_live.db")
+        self._alert_env(env, "ALERT_CHANNEL=CANCELLED\n")
+        r = _find(_run_checks(env), "alert:kanal")
+        assert r[1] == "NA" and "İPTAL" in r[2] and "operatör kararı" in r[2]
+
+    def test_alert_channel_missing_creds_without_marker_unknown(self, env):
+        _make_db(env["tmp"] / "canary_live.db")
+        self._alert_env(env, "ALERT_SMTP_HOST=smtp.example\n")
+        r = _find(_run_checks(env), "alert:kanal")
+        # işaret YOK + kimlik YOK → eski davranış korunur (bekleyen kurulum)
+        assert r[1] == "UNKNOWN" and "kimlik bekleniyor" in r[2]
+
+    def test_alert_channel_active_ok(self, env):
+        _make_db(env["tmp"] / "canary_live.db")
+        self._alert_env(
+            env, "ALERT_SMTP_HOST=h\nALERT_SMTP_PORT=587\n"
+                 "ALERT_SMTP_USER=u\nALERT_SMTP_PASS=p\nALERT_TO=t\n")
+        r = _find(_run_checks(env), "alert:kanal")
+        assert r[1] == "OK" and "AKTİF" in r[2]
+
+    def _paused_state(self, env, live_val, baseline_val):
+        _make_db(env["tmp"] / "canary_live.db")
+        con = sqlite3.connect(str(env["tmp"] / "canary_live.db"))
+        con.execute("INSERT INTO live_state VALUES ('entry_paused', ?)",
+                    (live_val,))
+        con.commit()
+        con.close()
+        (env["tmp"] / "baseline.json").write_text(
+            json.dumps({"entry_paused": baseline_val,
+                        "halt_state": "CANARY_ACTIVE",
+                        "dir_enabled_long": "1",
+                        "dir_enabled_short": "1"}))
+        return _find(_run_checks(env), "state:entry_paused")
+
+    def test_deliberate_pause_not_a_fault(self, env):
+        """Bilerek kapatılan ENTRY arıza DEĞİLDİR: baseline 0, canlı 1 →
+        OK (güvenli duruş), WARN/CRIT YOK."""
+        r = self._paused_state(env, "1", "0")
+        assert r[1] == "OK" and "güvenli duruş" in r[2]
+
+    def test_unexpected_resume_still_visible(self, env):
+        """Baseline pause iken RESUME görünür kalır: WARN (arıza taklidi
+        yapılmaz, sessizce geçiştirilmez)."""
+        r = self._paused_state(env, "0", "1")
+        assert r[1] == "WARN" and "resume" in r[2]
+
+
+# ---- deploy_canary_release preflight / dry-run (P0-A prosedürü) -----------class TestDeployPreflightAndDryRun:
     def _load_deploy(self, env):
         return _load_by_path("deploy_canary_release_test_p0",
                              os.path.join(_REPO_ROOT, "deploy",
