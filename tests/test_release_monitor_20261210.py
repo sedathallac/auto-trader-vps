@@ -510,7 +510,9 @@ class TestOperatorPreferenceState:
         assert r[1] == "WARN" and "resume" in r[2]
 
 
-# ---- deploy_canary_release preflight / dry-run (P0-A prosedürü) -----------class TestDeployPreflightAndDryRun:
+# ---- deploy_canary_release preflight / dry-run (P0-A prosedürü) -----------
+
+class TestDeployPreflightAndDryRun:
     def _load_deploy(self, env):
         return _load_by_path("deploy_canary_release_test_p0",
                              os.path.join(_REPO_ROOT, "deploy",
