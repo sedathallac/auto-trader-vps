@@ -246,7 +246,7 @@ def parse_symbol_filters(exchange_info, symbols):
     BÖLÜM 2 (P0, 2026-12-10): canary_runner kurulumu ve canary_live evren
     yenilemesi AYNI ayrıştırıcıyı kullanır (iki ayrı kopyanın sürüklenme
     riski yok)."""
-    wanted = set(symbols)
+    wanted = set(symbols or [])
     filters = {}
     for s in (exchange_info or {}).get("symbols", []):
         if s.get("symbol") not in wanted:

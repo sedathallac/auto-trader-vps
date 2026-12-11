@@ -1,0 +1,50 @@
+# CANARY CI — zorunlu test + E14 guard'lı koşu (2026-12-11).
+#
+# Kabul denetimi boşluğu #4: repoda CI yoktu; E14 (90 giriş-yetkilendirme
+# testi) yalnız elle guard'lı koşumla çalışıyordu. Bu iş akışı her push/PR'da:
+#   1) tam suiti koşar (E14 setUpModule guard yoksa kasıtlı atlar),
+#   2) E14 dosyasını tests/run_guarded.sh ile KALICI guard altında koşar
+#      (anahtar ön kontrolü + env -i beyaz liste + sitecustomize audit-hook),
+#      0 failed beklemeden geçmez.
+#
+# NOT: iş akışının "zorunlu" (required status check) olması GitHub tarafında
+# dal koruma ayarıdır — operatör tarafından Settings → Branches'te
+# "ci / test" gerekli denetim olarak işaretlenmelidir.
+#
+# Sır girdisi YOK: bu iş akışı hiçbir secret kullanmaz; depo anahtar
+# içermez (guard ihlalinde koşu zaten exit 99 ile reddedilir).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Bağımlılıklar
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pytest>=7.0" numpy requests websocket-client
+
+      - name: Tam suit (E14 guard kilidiyle atlanır)
+        run: python -m pytest tests/ -q -p no:cacheprovider
+
+      - name: E14 guard'lı koşum (zorunlu — 90 test)
+        run: |
+          bash tests/run_guarded.sh tests/test_entry_auth_5_5_20261204.py -q \
+              -p no:cacheprovider
+
+      - name: Guard dosyası bütünlüğü (beklenen işaret sözleşmesi)
+        run: |
+          grep -q "_canary55_test_guard = True" tests/guard/sitecustomize.py
+          grep -q "addaudithook" tests/guard/sitecustomize.py
+          grep -q "opt/futures-canary" tests/guard/sitecustomize.py
