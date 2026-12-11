@@ -485,8 +485,12 @@ class TestDeployPreflightAndDryRun:
     def test_preflight_rejects_non_ff(self, env):
         """Hedef HEAD'in İLERİSİNDE değilse RED (force/merge YASAK)."""
         dr = self._load_deploy(env)
+        # CI-hermetiklik (run 48746234421 RED): GitHub runner'da global
+        # git kimliği yoktur; commit-tree subprocess KAPSAMINDA kimlik
+        # verilir (global config'e DOKUNULMAZ — _make_git_repo deseni).
         other = subprocess.run(
-            ["git", "-C", str(env["repo"]), "commit-tree",
+            ["git", "-C", str(env["repo"]), "-c", "user.name=t",
+             "-c", "user.email=t@t", "commit-tree",
              "HEAD^{tree}", "-m", "yeni"],
             capture_output=True, text=True, check=True).stdout.strip()
         with pytest.raises(SystemExit):
