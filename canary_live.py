@@ -2795,7 +2795,14 @@ class LiveCanary:
                            raw=list(blockers)[:8],
                            reason=" | ".join(blockers)[:200])
         if not gate_dec.allowed:
-            self._brain_sig_write(decision_id, BD_RETRYABLE_BLOCK, now_ms)
+            if not self._brain_retryable_block(decision_id, now_ms):
+                # eşzamanlı ikinci değerlendirme: karar bu arada ilerleme
+                # noktasına ulaşmış (INTENT/POST/kesin ret) — bloker
+                # listesindekiler kararın KENDİ ilerlemesiydi
+                self._gate_vec_close(rec)
+                rec["result"] = "DUPLICATE_BRAIN_DECISION"
+                self._log("live_orders.jsonl", rec)
+                return out
             self._gate_vec_close(rec)
             rec["result"] = "BLOCKED"
             rec["blockers"] = gate_dec.reasons() + blockers
@@ -2808,8 +2815,16 @@ class LiveCanary:
             return out
         if blockers:
             # AŞAMA 3: _entry_blockers engelleri geri alınabilir (pause/
-            # yön kilidi/T0/HALT/sahiplik/mutabakat) → karar tüketilMEZ
-            self._brain_sig_write(decision_id, BD_RETRYABLE_BLOCK, now_ms)
+            # yön kilidi/T0/HALT/sahiplik/mutabakat) → karar tüketilMEZ.
+            # 2026-12-11: yazım _brain_retryable_block üzerinden —
+            # eşzamanlı ikinci değerlendirme burada kazananın INTENT
+            # satırını bloker olarak GÖREBİLİR (bekleyen giriş emri /
+            # açık pozisyon); bu durumda karar DUPLICATE etiketlenir ve
+            # kazananın rezervasyonu EZİLMEZ (yarış kapanışı)
+            if not self._brain_retryable_block(decision_id, now_ms):
+                rec["result"] = "DUPLICATE_BRAIN_DECISION"
+                self._log("live_orders.jsonl", rec)
+                return out
             rec["result"] = "BLOCKED"
             rec["blockers"] = blockers
             self._log("live_orders.jsonl", rec)
@@ -2863,8 +2878,10 @@ class LiveCanary:
                 "reasons": tf_verdict["reasons"],
                 "audit": tf_verdict["audit"]}
             if not tf_verdict["ok"]:
-                self._brain_sig_write(decision_id, BD_RETRYABLE_BLOCK,
-                                      now_ms)
+                if not self._brain_retryable_block(decision_id, now_ms):
+                    rec["result"] = "DUPLICATE_BRAIN_DECISION"
+                    self._log("live_orders.jsonl", rec)
+                    return out
                 rec["result"] = "BLOCKED"
                 rec["blockers"] = tf_verdict["reasons"]
                 self._log("live_orders.jsonl", rec)
@@ -2900,10 +2917,15 @@ class LiveCanary:
             if not dyn.get("ok"):
                 retryable = any(r.startswith(DS_RETRYABLE_CODES)
                                 for r in dyn.get("reasons") or [])
-                self._brain_sig_write(
-                    decision_id,
-                    BD_RETRYABLE_BLOCK if retryable else
-                    BD_PERMANENT_REJECT, now_ms)
+                if retryable:
+                    if not self._brain_retryable_block(decision_id,
+                                                       now_ms):
+                        rec["result"] = "DUPLICATE_BRAIN_DECISION"
+                        self._log("live_orders.jsonl", rec)
+                        return out
+                else:
+                    self._brain_sig_write(decision_id,
+                                          BD_PERMANENT_REJECT, now_ms)
                 rec["result"] = "BLOCKED"
                 rec["blockers"] = list(dyn.get("reasons") or [])
                 self._log("live_orders.jsonl", rec)
@@ -2923,7 +2945,10 @@ class LiveCanary:
             if pre:
                 # piyasa koşulu kaynaklı → geri alınabilir engel (tazelik
                 # penceresi içinde yeniden değerlendirilir)
-                self._brain_sig_write(decision_id, BD_RETRYABLE_BLOCK, now_ms)
+                if not self._brain_retryable_block(decision_id, now_ms):
+                    rec["result"] = "DUPLICATE_BRAIN_DECISION"
+                    self._log("live_orders.jsonl", rec)
+                    return out
                 rec["result"] = "BLOCKED"
                 rec["blockers"] = [pre]
                 self._log("live_orders.jsonl", rec)
@@ -2996,7 +3021,17 @@ class LiveCanary:
                                            gate_blockers)[:200])
                     if gate_blockers:
                         # AŞAMA 3: kapı altı yeniden okuma (pause/HALT/yön)
-                        # → geri alınabilir engel, tüketilMEZ
+                        # → geri alınabilir engel, tüketilMEZ.
+                        # 2026-12-11: flock ALTINDAYIZ — eşzamanlı ilerleme
+                        # yazımı da flock altında olduğundan buradaki
+                        # tüketim kontrolü atomiktir; üstteki entry_lock
+                        # kontrolünden sonra başka SÜREÇ kararın ilerlemesini
+                        # tamamlayıp bırakmış olabilir (rezervasyon EZİLEMEZ)
+                        if decision_id and \
+                                self._brain_sig_consumed(decision_id):
+                            rec["result"] = "DUPLICATE_BRAIN_DECISION"
+                            self._log("live_orders.jsonl", rec)
+                            return out
                         self._brain_sig_write(decision_id,
                                               BD_RETRYABLE_BLOCK, now_ms)
                         rec["result"] = "BLOCKED"
@@ -3140,9 +3175,23 @@ class LiveCanary:
                         rec["result"] = f"entry status {resp.get('status')} " \
                                         "— risk döngüsü izleyecek"
             except EntryGateBusy as e:
-                # AŞAMA 3: kapı meşgul → geçici engel, tüketilMEZ
-                self._brain_sig_write(decision_id,
-                                      BD_RETRYABLE_BLOCK, now_ms)
+                # AŞAMA 3: kapı meşgul → geçici engel, tüketilMEZ.
+                # 2026-12-11: kilidi tutan süreç bu kararın ilerlemesini
+                # (INTENT + BD_RESERVED_INTENT) YAZIYOR olabilir — blind
+                # RETRYABLE yazımı o rezervasyonu EZERDİ. Yazım atlanır
+                # (fail-closed: durum değişmez, karar sonraki döngüde
+                # yeniden değerlendirilir; throttle feda edilir, güvenlik
+                # korunur).
+                if decision_id:
+                    try:
+                        self.rm._event(
+                            "BRAIN_SIG_WRITE_SKIPPED",
+                            f"{decision_id} RETRYABLE_BLOCK yazımı atlandı "
+                            f"(entry-gate kilidi meşgul) — karar durumu "
+                            "değişmedi, sonraki döngüde yeniden "
+                            "değerlendirilir")
+                    except Exception:
+                        pass
                 rec["result"] = "BLOCKED"
                 rec["blockers"] = [f"entry-gate kilidi meşgul ({e})"]
                 self._log("live_orders.jsonl", rec)
@@ -6168,6 +6217,58 @@ class LiveCanary:
             v = f"{state}@{t}"
         with self._lock:
             self._set_state(f"brainsig:{decision_id}", v)
+
+    def _brain_retryable_block(self, decision_id, now_ms,
+                               timeout_s=30.0):
+        """Kilitsiz bölgeden RETRYABLE_BLOCK yazımı — eşzamanlı ilerleme
+        yarışının kapanışı (2026-12-11, test_concurrent_same_decision_
+        single_order flaky'sinin kök nedeni).
+
+        Sorun: try_entry'in erken brainsig kontrolü ile entry_lock
+        altındaki nihai kontrolü arasında kararın durumu YAZILMAZ
+        (tasarım: tüketim yalnız ilerleme noktalarında yazılır). Aynı
+        kararın eşzamanlı ikinci değerlendirmesi bu aralıkta bloker
+        listesinde kararın KENDİ ilerlemesini görebilir (bekleyen giriş
+        emri / açık pozisyon — kazananın INTENT satırı) ve blind
+        BD_RETRYABLE_BLOCK yazarak kazananın BD_RESERVED_INTENT
+        rezervasyonunu EZEBİLİRDİ: tüketilmiş karar yeniden açılır,
+        tazelik penceresi dolduğunda ikinci POST'a kadar gider (§2
+        ihlali). Kazananın INTENT satırı + brainsig rezervasyonu
+        entry-gate flock'u ALTINDA yazılır; bu yazım da AYNI flock'u
+        alır → ya ilerlemenin TAMAMINI görür ya hiçbirini.
+
+        True  → RETRYABLE_BLOCK yazıldı (bloker gerçek; çağıran BLOCKED
+                etiketiyle devam eder).
+        False → karar bu arada tüketilmiş; çağıran
+                DUPLICATE_BRAIN_DECISION etiketiyle çıkar (duruma
+                DOKUNULMAZ). decision_id yoksa True (H1 yolu değişmez).
+        Kilit alınamazsa (EntryGateBusy) yazılmaz ve True döner —
+        fail-closed: throttle'suz yeniden değerlendirme, durum bozulması
+        riskinden önceliklidir; olay kayda geçer.
+
+        Not: _brain_tick adayları sıralı değerlendirir ve flock yalnız
+        her adayın try_entry kritik bölümü için tutulur — üretimde bu
+        noktaya gelindiğinde flock boştur (bekleme yalnız eşzamanlı
+        ikinci değerlendirme yarışında ortaya çıkar)."""
+        if not decision_id:
+            return True
+        try:
+            with entry_gate(self.db_path, timeout_s=timeout_s):
+                if self._brain_sig_consumed(decision_id):
+                    return False
+                self._brain_sig_write(decision_id, BD_RETRYABLE_BLOCK,
+                                      now_ms)
+                return True
+        except EntryGateBusy as e:
+            try:
+                self.rm._event(
+                    "BRAIN_SIG_WRITE_SKIPPED",
+                    f"{decision_id} RETRYABLE_BLOCK yazımı atlandı "
+                    f"(entry-gate kilidi alınamadı: {e}) — karar durumu "
+                    "değişmedi, sonraki döngüde yeniden değerlendirilir")
+            except Exception:
+                pass
+            return True
 
     # GÖREV 2026-12-02 §2 (P0): aday işleniş sırası artık ALFABETİK DEĞİL.
     # Eski davranış: sorted(key=decision_id) — sembol adı alfabetik öncelik

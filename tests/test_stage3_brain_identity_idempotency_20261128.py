@@ -392,5 +392,48 @@ class TestBrainSigParsing(BrainPrimaryBase):
                          (BD_PERMANENT_REJECT, None))
 
 
+class TestBrainRetryableBlockRace(BrainPrimaryBase):
+    """2026-12-11 yarış kapanışı: _brain_retryable_block — kilitsiz
+    bölgeden RETRYABLE_BLOCK yazımı, kazananın terminal rezervasyonunu
+    EZEMEMELİ (test_concurrent_same_decision_single_order flaky'sinin
+    kök nedeni: kaybeden thread bloker listesinde kazananın INTENT
+    satırını görüp RETRYABLE yazıyordu)."""
+
+    def test_writes_retryable_when_not_consumed(self):
+        """Karar NEW → RETRYABLE_BLOCK@ts yazar, True döner."""
+        did = "RACEHELPER:ETHUSDT:1"
+        ok = self.lc._brain_retryable_block(did, 12345)
+        self.assertTrue(ok)
+        self.assertEqual(self.lc._brain_sig(did),
+                         (BD_RETRYABLE_BLOCK, 12345))
+
+    def test_does_not_downgrade_terminal_state(self):
+        """Karar tüketilmişse (RESERVED_INTENT vb.) yazMAZ, False döner —
+        kazananın rezervasyonu korunur (§2: aynı karar ikinci emir
+        ÜRETEMEZ)."""
+        did = "RACEHELPER:ETHUSDT:1"
+        self.lc._brain_sig_write(did, BD_RESERVED_INTENT)
+        ok = self.lc._brain_retryable_block(did, 99999)
+        self.assertFalse(ok)
+        # durum değişmedi — düşürme YOK
+        self.assertEqual(self.lc._brain_sig(did),
+                         (BD_RESERVED_INTENT, None))
+
+    def test_h1_path_no_decision_id_no_write(self):
+        """decision_id yoksa (H1 yolu) dokunmaz, True döner."""
+        self.assertTrue(self.lc._brain_retryable_block(None, 1))
+        self.assertTrue(self.lc._brain_retryable_block("", 1))
+
+    def test_busy_gate_writes_nothing(self):
+        """Entry-gate flock meşgulken (kilidi tutan süreç aynı kararın
+        ilerlemesini yazıyor olabilir) durum DEĞİŞMEZ — fail-closed."""
+        from canary_live import entry_gate
+        did = "RACEHELPER:ETHUSDT:1"
+        with entry_gate(self.lc.db_path, timeout_s=5.0):
+            ok = self.lc._brain_retryable_block(did, 7777, timeout_s=0.5)
+        self.assertTrue(ok)          # çağıran BLOCKED etiketiyle devam eder
+        self.assertIsNone(self.lc._brain_sig(did)[0])   # yazılmadı
+
+
 if __name__ == "__main__":
     unittest.main()
