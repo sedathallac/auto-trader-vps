@@ -196,11 +196,20 @@ class RiskExitTests(unittest.TestCase):
                        "action": "FAIL_CLOSED_NO_DATA"}, cyc["risk_actions"])
         self.assertEqual(self._exit_posts(), [])
         self.assertEqual(self.lc.rm._pos(rec["pos_id"])["status"], "OPEN")
-        # yeni giriş de yok
+        # yeni giriş de yok — mark eksikliğinde KARAR fail-closed kalır:
+        # canlı faz kapısı mark ister (LP_DB_ERROR blocker'ı öncelik
+        # alabilir) VEYA boyutlama REJECTED:FAIL_CLOSED üretir; her iki
+        # yolda da giriş AÇILMAZ ve neden fail-closed'dır.
         out = self.lc.try_entry("SOLUSDT", 1, 100.0, T0 + BAR,
                                 self.clock())
-        self.assertTrue(out[0]["result"].startswith("REJECTED"))
-        self.assertIn("FAIL_CLOSED", out[0]["result"])
+        self.assertIn(out[0]["result"], ("BLOCKED", "REJECTED"))
+        self.assertTrue(
+            any("FAIL_CLOSED" in b or "LIVE_PHASE" in b
+                for b in out[0].get("blockers", []))
+            or "FAIL_CLOSED" in out[0]["result"],
+            out[0])
+        self.assertEqual([p for p in self.lc.rm.open_positions()
+                          if p["symbol"] == "SOLUSDT"], [])
 
     def test_exit_feed_down_pending_unconfirmed_never_claims_flat(self):
         rec = open_one(self.lc)

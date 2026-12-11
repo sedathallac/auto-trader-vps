@@ -258,6 +258,15 @@ class TFGateIntegrationTests(unittest.TestCase):
             self._try("ETHUSDT", 1, T0 + 4 * 3600_000, evidence=ev)[
                 "result"], "FILLED")
         self.clock.advance(TF_GATE_TOKEN_TTL_MS + 60_000)
+        # Mark tazele: saat ilerletmesi markları bayatlatır; canlı faz
+        # kapısı mark eksikliğinde LP_DB_ERROR ile RED verip TF_GATE
+        # nedenini gölgelerdi. Bu test TF kapısını İZOLE eder (mark
+        # bayatlığı etkileşimi test_blok28_1_risk_exit'te ayrıca
+        # kanıtlanır).
+        now = self.clock()
+        for s in self.ex.symbols:
+            self.ex.set_mark(s, 100.0)
+            self.lc.rm.update_mark(s, 100.0, now)
         with self.assertRaises(EntryNotAuthorized) as cm:
             self._direct_submit("BUY")
         self.assertEqual(cm.exception.code, "TF_GATE")
