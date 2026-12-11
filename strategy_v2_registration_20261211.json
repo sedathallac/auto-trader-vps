@@ -1,0 +1,50 @@
+{
+ "commit": "883d171c4f7bc5ab0b0824844e36b1cd59450ec1",
+ "components": {
+  "brain_integration_fail_closed": "canary_brain_runner.py",
+  "entry_execution_and_candidate_order": "canary_live.py",
+  "market_gates_and_cost_model": "canary_brain.py",
+  "risk_sizing_stops": "canary_risk.py",
+  "symbol_filters_universe": "contract_discovery.py",
+  "tf_triple_direction_gate_15m_1h_4h": "canary_tf_gate.py",
+  "universe_scanner_top_two": "canary_scanner.py"
+ },
+ "evaluation_status": {
+  "holdout": "TÜKETİLMEDİ — T2/δ kilidi sürüyor; bu kayıt yapılandırma dondurma adımıdır",
+  "oos_decision": "STRATEGY_NO_GO (sürdü)",
+  "v1_reference_gorev_c": "LCB_BELOW_COST (4/4 varyant; CANARY_BOLUM4_OOS_VE_H0_20261211.md)",
+  "v2_post_cost_performance": "NOT_RUN — 15m/1h gerçek veri mevcut DEĞİL; koşu veri erişimi gerektirir",
+  "v2_random_entry_benchmark": "NOT_RUN — aynı veri sınırı"
+ },
+ "file_hashes_sha256": {
+  "canary_brain.py": "56f47066f746d328c5c4c2a9934b141e55e12433249c1997f13c046cb6eb9cd1",
+  "canary_brain_runner.py": "fc732ea6479e39f9b33180018f80233c8bab8b06ae4327e8de282739f2e8d1d2",
+  "canary_live.py": "641909adf53243fb19fedd6bc1fbab0df4f97bf62766f6e3ec77f335f306f10f",
+  "canary_risk.py": "b5e8cb1500680c024a991c68aa98e3a5154151c142299a3bc4d4efb70859be54",
+  "canary_scanner.py": "8b247566ea8edb73f14ecd4d680e3954bee4ffe55e8a4ed0318fd2f35fc9c34a",
+  "canary_tf_gate.py": "ad80f7fb309a0d53fa93f60fa441b9504fdfda9868d6270655367ba7b17d1a40",
+  "contract_discovery.py": "de5646870ceba60f7561591bb1ea58d37f3f8bebeaa77d830092b9dc3a5ec246"
+ },
+ "fingerprint_method": "sha256 over canonical JSON (sort_keys, ensure_ascii=False, separators=(',',':')) of this record without fingerprint fields",
+ "fingerprint_sha256": "2303ad3b99bd8349e9114f6149a143c23bcd23052ab9f6c6d1aaf338e7f34dd8",
+ "hypothesis": "Tam USDT-M evreninde likidite/spread/funding/tazelik/borsa-süzgeci kapılarından geçen semboller deterministik sıralamayla (qv desc, spread asc, |funding| asc, symbol asc) üst-iki adaya iner; giriş yalnız 15m/1h/4h ÜÇÜNÜN DE aynı yönü işaret etmesiyle açılır (uyuşmazlık = RET, çoğunluk YOK). Hipotez: üç-TF tam uyum + maliyet-kanıtlı aday seçimi, maliyet sonrası net pozitif avantaj üretir. KANITLANMAMIŞ — OOS NO_GO sürüyor.",
+ "invariants": [
+  "15m/1h/4h üçlü yön uyumu ZORUNLU (2/3 çoğunluk YOK)",
+  "üst-iki aday; iki kaliteli aday yoksa işlem sayısı ZORLANMAZ",
+  "giriş aday sıralaması _brain_candidate_order_key (dondurulmuş)",
+  "429/418'de tarayıcı geri çekilir, artefakt dokunulmaz",
+  "tarayıcı RED/bayat => yeni aday ÜRETİLMEZ (fail-closed)"
+ ],
+ "mme_verification": {
+  "components_sum_check": "PASS — tam-duyaruk daily bileşen toplamı kayıtlı değere denk (fark <1e-9); pct bileşenleri 4-ondalık gösterim olduğu için toplam 1,5820 gösterir, kayıtlı 1,5821 yuvarlama farkı",
+  "daily_frac_per_equity": 9.7836e-06,
+  "mu_alt": "MME'ye eşit — küçültülmedi",
+  "pct_per_trade": 1.5821,
+  "source_json": "/home/reisfurkan/canary-realdata-20261205/pipeline_full/mme_mu_alt_20261206.json",
+  "source_json_mtime_utc": "2026-12-06T18:31:39.192205+00:00",
+  "source_json_sha256": "ce78ec2ff97db93124609f2ecf5cc784b93aa83e0e5c5f6bd3cd808fc7be030c",
+  "status": "PROPOSED_NOT_ADOPTED (benimseme operatör kararı)"
+ },
+ "registered_at_utc": "2026-12-11T06:14:52+00:00",
+ "strategy_version": "CANARY-STRATEGY-V2-20261211"
+}
