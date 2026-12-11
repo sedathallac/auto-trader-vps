@@ -20,6 +20,11 @@ Kullanım:
          [--db PATH] [--timeout S]                (AŞAMA 5.5 R9)
   python canary_control.py entry-auth revoke --reason "..." [--db PATH]
          [--timeout S]                            (AŞAMA 5.5 R9)
+  python canary_control.py live-phase status [--db PATH]
+  python canary_control.py live-phase set --end UTC_ISO --max-entries N
+         --max-loss USDT --reason "..."
+         --confirm "LIVE-PHASE <end-epoch-ms> ISLEM <N> KAYIP <USDT>"
+         [--db PATH] [--timeout S]         (AŞAMA 2 madde 8, 2026-12-11)
 
 Davranış sözleşmesi:
   status : salt-okunur (DB mode=ro); PAUSE + HALT + risk durumu + bekleyen
@@ -46,6 +51,15 @@ Davranış sözleşmesi:
            Etkileşimsiz/varsayılan grant YOKTUR — yanlış dize RED.
   entry-auth revoke : yetkiyi KAPATIR (güvenli yön). DB kilitliyse
            bağımsız marker dosyasıyla da çalışır (revoke kazanır).
+  live-phase status : salt-okunur (DB mode=ro) — canlı faz limitleri
+           (başlangıç/bitiş, azami yeni işlem, azami kümülatif net kayıp).
+  live-phase set    : faz limitlerini yazar (grant ÜRETMEZ). Onay dizesi
+           (--confirm) limitleri AÇIKÇA içermelidir:
+           "LIVE-PHASE <end-epoch-ms> ISLEM <N> KAYIP <USDT>". Limitler
+           TANIMSIZKEN entry-auth grant RED — pozitif ENTRY yetkisinin
+           tek yolu olan CLI grant (E6) bu önkoşulu zorunlu kılar
+           (require_live_phase). Limit aşımı yalnız YENİ GİRİŞİ durdurur;
+           EXIT/REDUCE/PROTECT bağımsız çalışır.
 
 Çıkış kodları: 0 başarı; 2 giriş kapısı kilidi timeout'u (durum DEĞİŞMEDİ);
 3 kullanım hatası.
@@ -354,7 +368,8 @@ def cmd_entry_auth_grant(args):
           "kalır; çıkışlar ve korumalar bu yetkiye bağımlı DEĞİLDİR.")
     r = store.grant(operator=_who(), reason=args.reason,
                     ttl_seconds=args.ttl, process_instance=inst,
-                    now_ms=now, timeout_s=args.timeout)
+                    now_ms=now, timeout_s=args.timeout,
+                    require_live_phase=True)
     if not r.get("ok"):
         print(f"HATA: {r.get('error')}")
         print("RESULT: FAILED — yetki değişmedi.")
@@ -368,6 +383,95 @@ def cmd_entry_auth_grant(args):
         print(f"UYARI                    : {r['warning']}")
     print("RESULT: OK — yeni ENTRY emirleri artık 7 kapının TAMAMINDAN "
           "geçtiklerinde değerlendirilecek (yetki tek başına yetmez).")
+    return EXIT_OK
+
+
+def cmd_live_phase_status(args):
+    """Canlı faz limitleri — salt-okunur görünüm (Aşama 2 madde 8)."""
+    store = EntryAuthStore(args.db)
+    lp = store.live_phase_status()
+    if lp is None:
+        print("canlı faz limitleri   : TANIMSIZ (grant RED — önce "
+              "'live-phase set' gerekir)")
+        print("RESULT: OK (salt-okunur)")
+        return EXIT_OK
+    if lp in ("DB_ERROR", "SCHEMA_INVALID"):
+        print(f"canlı faz limitleri   : OKUNAMADI ({lp}) — fail-closed")
+        print("RESULT: OK (salt-okunur; faz verisi doğrulanamıyor)")
+        return EXIT_OK
+    print("canlı faz limitleri   :")
+    print(f"  faz başlangıcı      : {_fmt_ts(lp['phase_start_ms'])}")
+    print(f"  faz bitişi          : {_fmt_ts(lp['phase_end_ms'])}")
+    print(f"  azami yeni işlem    : {lp['max_new_entries']}")
+    print(f"  azami küm. net kayıp: {lp['max_cum_net_loss_usdt']} USDT")
+    print(f"  yazan/neden         : {lp['set_by']!r} / {lp['reason']!r}")
+    print("RESULT: OK (salt-okunur)")
+    return EXIT_OK
+
+
+def _parse_utc_iso(s):
+    """'YYYY-MM-DD' veya 'YYYY-MM-DDTHH:MM' (UTC) → epoch ms; hata → None."""
+    for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            import datetime
+            dt = datetime.datetime.strptime(s, fmt).replace(
+                tzinfo=datetime.timezone.utc)
+            return int(dt.timestamp() * 1000)
+        except ValueError:
+            continue
+    return None
+
+
+def cmd_live_phase_set(args):
+    """Canlı faz limitlerini yaz — açık onay dizesi ZORUNLU.
+
+    Onay dizesi çalışma zamanında hesaplanır:
+      "LIVE-PHASE <end-epoch-ms> ISLEM <N> KAYIP <USDT>"
+    Operatör dizeyi birebir vermelidir; yanlış/etkileşimsiz dize RED."""
+    import time
+    end_ms = _parse_utc_iso(args.end)
+    if end_ms is None:
+        print("HATA: --end UTC ISO biçiminde olmalı "
+              "(YYYY-MM-DD veya YYYY-MM-DDTHH:MM).")
+        print("RESULT: FAILED — limitler değişmedi.")
+        return EXIT_USAGE
+    try:
+        n = int(args.max_entries)
+        loss = float(args.max_loss)
+    except ValueError:
+        print("HATA: --max-entries tam sayı, --max-loss sayı olmalı.")
+        print("RESULT: FAILED — limitler değişmedi.")
+        return EXIT_USAGE
+    if not args.reason or not str(args.reason).strip():
+        print("HATA: --reason ZORUNLU (audit kaydına yazılır).")
+        print("RESULT: FAILED — limitler değişmedi.")
+        return EXIT_USAGE
+    expected = f"LIVE-PHASE {end_ms} ISLEM {n} KAYIP {args.max_loss}"
+    if not args.confirm or args.confirm.strip() != expected:
+        print("HATA: açık onay dizesi eksik/yanlış. Beklenen dize:")
+        print(f"  --confirm \"{expected}\"")
+        print("(Limitler operatör kararıdır; ajan/kod uydurmaz — "
+              "talimat Aşama 7.)")
+        print("RESULT: FAILED — limitler değişmedi.")
+        return EXIT_USAGE
+    store = EntryAuthStore(args.db)
+    print(f"LIVE-PHASE isteği: bitiş {_fmt_ts(end_ms)}, azami {n} yeni "
+          f"işlem, azami kümülatif net kayıp {args.max_loss} USDT. "
+          "Limit aşımı yalnız YENİ GİRİŞİ durdurur; EXIT/koruma bağımsız.")
+    r = store.set_live_phase(
+        phase_end_ms=end_ms, max_new_entries=n, max_cum_net_loss_usdt=loss,
+        operator=_who(), reason=args.reason,
+        now_ms=int(time.time() * 1000), timeout_s=args.timeout)
+    if not r.get("ok"):
+        print(f"HATA: {r.get('error')}")
+        print("RESULT: FAILED — limitler değişmedi.")
+        return EXIT_USAGE
+    print(f"faz başlangıcı          : {_fmt_ts(r['phase_start_ms'])}")
+    print(f"faz bitişi              : {_fmt_ts(r['phase_end_ms'])}")
+    print("audit                   : entry_auth_audit → LIVE_PHASE_SET "
+          f"(operator={_who()!r} reason={args.reason!r})")
+    print("RESULT: OK — grant bu aşamadan sonra limitler tanımlıyken "
+          "verilebilir (require_live_phase).")
     return EXIT_OK
 
 
@@ -473,11 +577,41 @@ def main(argv=None):
                        help="revoke nedeni (audit kaydına yazılır)")
     p_ear.add_argument("--timeout", type=float, default=120.0,
                        help="giriş zinciri bekleme süresi sn")
+    # AŞAMA 2 madde 8 (2026-12-11): canlı faz limitleri CLI'sı
+    p_lp = sub.add_parser(
+        "live-phase", parents=[common],
+        help="canlı faz limitleri (bitiş/azami işlem/azami net kayıp) — "
+             "grant bu limitler TANIMLIYKEN verilebilir")
+    lp_sub = p_lp.add_subparsers(dest="lp_cmd", required=True)
+    lp_sub.add_parser("status", parents=[common],
+                      help="salt-okunur faz limiti görünümü")
+    p_lps = lp_sub.add_parser("set", parents=[common],
+                              help="faz limitlerini yaz "
+                                   "(grant ÜRETMEZ; açık onay dizesi "
+                                   "ZORUNLU)")
+    p_lps.add_argument("--end", required=True,
+                       help="faz bitişi UTC ISO "
+                            "(YYYY-MM-DD veya YYYY-MM-DDTHH:MM)")
+    p_lps.add_argument("--max-entries", required=True,
+                       help="azami yeni işlem sayısı (≥ 1)")
+    p_lps.add_argument("--max-loss", required=True,
+                       help="azami kümülatif net kayıp USDT (> 0)")
+    p_lps.add_argument("--reason", required=True,
+                       help="audit kaydına yazılacak operatör nedeni")
+    p_lps.add_argument("--confirm", default=None,
+                       help="açık onay dizesi: "
+                            "\"LIVE-PHASE <end-epoch-ms> ISLEM <N> "
+                            "KAYIP <USDT>\"")
+    p_lps.add_argument("--timeout", type=float, default=120.0,
+                       help="giriş zinciri bekleme süresi sn")
     args = ap.parse_args(argv)
     if args.cmd == "entry-auth":
         return {"status": cmd_entry_auth_status,
                 "grant": cmd_entry_auth_grant,
                 "revoke": cmd_entry_auth_revoke}[args.ea_cmd](args)
+    if args.cmd == "live-phase":
+        return {"status": cmd_live_phase_status,
+                "set": cmd_live_phase_set}[args.lp_cmd](args)
     return {"status": cmd_status, "pause": cmd_pause,
             "resume": cmd_resume, "direction": cmd_direction,
             "policy": cmd_policy}[args.cmd](args)

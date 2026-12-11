@@ -1133,6 +1133,15 @@ class TestCLI(unittest.TestCase):
         con.commit()
         con.close()
         self.inst = "1700000000000:4242"
+        # AŞAMA 2 madde 8 (2026-12-11): CLI grant (üretimde tek yol, E6)
+        # require_live_phase=True ister — mekanik CLI grant testleri de
+        # geçerli bir canlı faz satırıyla önkoşulu sağlar. Red bekleyen
+        # testler (onay dizesi/TTL cap) önkoşul sağlansa da RED kalır.
+        now = int(time.time() * 1000)
+        EntryAuthStore(self.db).set_live_phase(
+            phase_end_ms=now + 24 * 3600 * 1000, max_new_entries=5,
+            max_cum_net_loss_usdt=25.0, operator="e14-cli",
+            reason="madde 8 önkoşulu (test)", now_ms=now)
 
     def tearDown(self):
         self.tmp.cleanup()

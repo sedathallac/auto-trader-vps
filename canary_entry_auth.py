@@ -295,11 +295,97 @@ BEGIN SELECT RAISE(ABORT, 'entry_auth_audit append-only (UPDATE yasak)'); END;
 CREATE TRIGGER IF NOT EXISTS entry_auth_audit_no_delete
 BEFORE DELETE ON entry_auth_audit
 BEGIN SELECT RAISE(ABORT, 'entry_auth_audit append-only (DELETE yasak)'); END;
+CREATE TABLE IF NOT EXISTS live_phase_limits (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    phase_start_ms INTEGER NOT NULL,
+    phase_end_ms INTEGER NOT NULL,
+    max_new_entries INTEGER NOT NULL,
+    max_cum_net_loss_usdt REAL NOT NULL,
+    set_by TEXT,
+    set_at_ms INTEGER,
+    reason TEXT,
+    integrity_tag TEXT);
 """
 
 STATE_COLS = ("authorized", "grant_id", "nonce", "operator", "reason",
               "issued_at_ms", "expires_at_ms", "process_instance",
               "integrity_tag")
+
+# ---- canlı faz limitleri (Aşama 2 madde 8, 2026-12-11) ---------------------
+# Operatörün ÜÇ değerini (talimat Aşama 7: bitiş tarihi, azami yeni işlem,
+# azami kümülatif net kayıp) grant mekanizmasına bağlayan sözleşme.
+# Limitler girilmeden grant RED (canary_control require_live_phase=yolu);
+# faz aşımı yalnız YENİ GİRİŞİ durdurur — EXIT/REDUCE/PROTECT bağımsız.
+LP_COLS = ("phase_start_ms", "phase_end_ms", "max_new_entries",
+           "max_cum_net_loss_usdt", "set_by", "set_at_ms", "reason",
+           "integrity_tag")
+
+LP_NOT_SET = "LIVE_PHASE_NOT_SET"
+LP_EXPIRED = "LIVE_PHASE_EXPIRED"
+LP_MAX_ENTRIES = "LIVE_PHASE_MAX_ENTRIES"
+LP_MAX_LOSS = "LIVE_PHASE_MAX_LOSS"
+LP_DB_ERROR = "LIVE_PHASE_DB_ERROR"
+LP_INTEGRITY_FAIL = "LIVE_PHASE_INTEGRITY_FAIL"
+
+
+def live_phase_fields_repr(*, phase_start_ms, phase_end_ms, max_new_entries,
+                           max_cum_net_loss_usdt, set_by, set_at_ms, reason):
+    """Canlı faz satırının kanonik temsili (integrity etiketi tek kaynağı)."""
+    return json.dumps(
+        [int(phase_start_ms), int(phase_end_ms), int(max_new_entries),
+         float(max_cum_net_loss_usdt), str(set_by), int(set_at_ms),
+         str(reason)],
+        ensure_ascii=True, sort_keys=False, separators=(",", ":"))
+
+
+def compute_live_phase_tag(key, *, phase_start_ms, phase_end_ms,
+                           max_new_entries, max_cum_net_loss_usdt, set_by,
+                           set_at_ms, reason):
+    """Canlı faz satırı HMAC-SHA256 etiketi (grant durumuyla aynı anahtar)."""
+    return hmac.new(
+        key,
+        live_phase_fields_repr(
+            phase_start_ms=phase_start_ms, phase_end_ms=phase_end_ms,
+            max_new_entries=max_new_entries,
+            max_cum_net_loss_usdt=max_cum_net_loss_usdt, set_by=set_by,
+            set_at_ms=set_at_ms, reason=reason).encode(),
+        hashlib.sha256).hexdigest()
+
+
+def evaluate_live_phase(limits, now_ms, entries_used, net_loss):
+    """Saf karar işlevi — canlı faz limiti aşılırsa (False, kod, detay).
+
+    limits: live_phase_status() dönüşü (dict) veya None (faz tanımsız).
+    Tanımsız faz → (True, None, None): bu kapı sessiz (grant katmanı
+    limitleri ZORUNLU kılar). Tanımlı fazda her değer eksikse RED
+    (fail-closed — uydurulan değer YOK).
+    """
+    if limits is None:
+        return True, None, None
+    try:
+        end = int(limits["phase_end_ms"])
+        max_entries = int(limits["max_new_entries"])
+        max_loss = float(limits["max_cum_net_loss_usdt"])
+        start = int(limits["phase_start_ms"])
+    except (KeyError, TypeError, ValueError):
+        return False, LP_INTEGRITY_FAIL, "faz limit alanları eksik/bozuk"
+    if now_ms > end:
+        return False, LP_EXPIRED, (
+            f"canlı faz son tarihi geçti (now {now_ms} > end {end})")
+    if entries_used is None or net_loss is None:
+        return False, LP_DB_ERROR, (
+            "faz kullanımı hesaplanamıyor (mark/veri eksik) — fail-closed")
+    if entries_used >= max_entries:
+        return False, LP_MAX_ENTRIES, (
+            f"faz işlem limiti: {entries_used} >= {max_entries}")
+    if net_loss >= max_loss:
+        return False, LP_MAX_LOSS, (
+            f"faz kümülatif net kayıp sınırı: {net_loss:.4f} >= "
+            f"{max_loss:.4f} USDT")
+    if now_ms < start:
+        return False, LP_EXPIRED, (
+            f"faz başlangıcı gelecekte (now {now_ms} < start {start})")
+    return True, None, None
 
 
 def entry_auth_key_path(db_path):
@@ -615,15 +701,38 @@ class EntryAuthStore:
 
     # ---- grant (R6: audit + integrity + atomik commit; hepsi ya hiç) ---------
     def grant(self, *, operator, reason, ttl_seconds, process_instance,
-              now_ms=None, timeout_s=120.0):
+              now_ms=None, timeout_s=120.0, require_live_phase=False):
         """Yetkiyi ON yapabilen TEK yol. Başarı şartları: süreç örneği
         biliniyor, TTL [1, 7200], şema hazır, anahtar üretilebildi, audit
         yazılabildi, integrity etiketi hesaplandı, atomik commit. Her
         başarısızlıkta durum DEĞİŞMEZ (RED). Marker varsa bu YENİ operatör
-        kararıyla kaldırılır (eski grant zaten geçersizdi)."""
+        kararıyla kaldırılır (eski grant zaten geçersizdi).
+
+        require_live_phase=True (operatör CLI yolu): canlı faz limitleri
+        (bitiş tarihi / azami yeni işlem / azami kümülatif net kayıp)
+        tanımlı ve süresi dolmamış olmalıdır — limitler girilmeden grant
+        RED (Aşama 2 madde 8). Test bataryasının mekanik grant koşuları
+        (E14) bu önkoşulu kullanmaz; üretimde grant'ın TEK yolu CLI'dir
+        (E6 statik garanti) ve CLI bu bayrağı AÇIK geçirir."""
         now = now_ms if now_ms is not None else self._now_ms()
         if not operator or not str(reason or "").strip():
             return {"ok": False, "error": "operator ve reason ZORUNLU"}
+        if require_live_phase:
+            lp = self.live_phase_status(now_ms=now)
+            if lp is None:
+                return {"ok": False,
+                        "error": "canlı faz limitleri TANIMSIZ — "
+                                 "canary_control live-phase set olmadan "
+                                 "grant RED (Aşama 2 madde 8)"}
+            if lp == "DB_ERROR" or lp == "SCHEMA_INVALID":
+                return {"ok": False,
+                        "error": f"canlı faz limitleri okunamadı ({lp}) — "
+                                 "grant RED"}
+            ok, code, detail = evaluate_live_phase(lp, now, 0, 0.0)
+            if not ok and code != LP_MAX_ENTRIES and code != LP_MAX_LOSS:
+                return {"ok": False,
+                        "error": f"canlı faz limiti aşıldı ({code}): "
+                                 f"{detail} — grant RED"}
         try:
             ttl = int(ttl_seconds)
         except (TypeError, ValueError):
@@ -699,6 +808,135 @@ class EntryAuthStore:
         return {"ok": True, "grant_id": grant_id,
                 "expires_at_ms": expires_at, "ttl_seconds": ttl,
                 "process_instance": process_instance}
+
+    # ---- canlı faz limitleri (Aşama 2 madde 8, 2026-12-11) ------------------
+    def live_phase_status(self, now_ms=None):
+        """Canlı faz limitlerini oku (karar yolu — HER hata görünür).
+
+        Dönüş: dict | None (tanımsız) | "DB_ERROR" | "SCHEMA_INVALID".
+        Bütünlük: integrity_tag yeniden hesaplanıp karşılaştırılır —
+        uyuşmazlıkta "SCHEMA_INVALID" (fail-closed)."""
+        _ = now_ms  # okuma zamandan bağımsız; karar evaluate_live_phase'da
+        # DB dosyası yoksa limitler hiç yazılmamıştır → TANIMSIZ (None).
+        # (mode=ro mevcut olmayan dosyayı yaratmaz; bağlantı hatası verir.)
+        if not os.path.exists(self.db_path):
+            return None
+        try:
+            db = sqlite3.connect(
+                f"file:{self.db_path}?mode=ro", uri=True, timeout=10)
+            try:
+                row = db.execute(
+                    "SELECT phase_start_ms, phase_end_ms, max_new_entries,"
+                    " max_cum_net_loss_usdt, set_by, set_at_ms, reason,"
+                    " integrity_tag FROM live_phase_limits"
+                    " WHERE singleton=1").fetchone()
+            finally:
+                db.close()
+        except sqlite3.Error as e:
+            msg = str(e)
+            if "no such table" in msg:
+                return None
+            return "DB_ERROR"
+        if row is None:
+            return None
+        if len(row) != len(LP_COLS):
+            return "SCHEMA_INVALID"
+        (start, end, max_entries, max_loss, set_by, set_at, reason,
+         tag) = row
+        key = self._load_key()
+        if not key:
+            return "SCHEMA_INVALID"      # etiket doğrulanamaz → fail-closed
+        expected = compute_live_phase_tag(
+            key, phase_start_ms=start, phase_end_ms=end,
+            max_new_entries=max_entries, max_cum_net_loss_usdt=max_loss,
+            set_by=set_by, set_at_ms=set_at, reason=reason)
+        if not hmac.compare_digest(str(tag or ""), expected):
+            return "SCHEMA_INVALID"
+        return {"phase_start_ms": int(start), "phase_end_ms": int(end),
+                "max_new_entries": int(max_entries),
+                "max_cum_net_loss_usdt": float(max_loss),
+                "set_by": set_by, "set_at_ms": set_at, "reason": reason}
+
+    def set_live_phase(self, *, phase_end_ms, max_new_entries,
+                       max_cum_net_loss_usdt, operator, reason,
+                       now_ms=None, timeout_s=120.0):
+        """Canlı faz limitlerini YAZAN tek yol (operatör CLI).
+
+        Doğrulama: bitiş gelecekte; azami işlem >= 1; azami kayıp > 0.
+        Başarısızlıkta satır DEĞİŞMEZ (RED). Audit'e LIVE_PHASE_SET yazılır.
+        Bu yöntem grant ÜRETMEZ; yalnızca grant'ın önkoşul verisini yazar."""
+        now = now_ms if now_ms is not None else self._now_ms()
+        if not operator or not str(reason or "").strip():
+            return {"ok": False, "error": "operator ve reason ZORUNLU"}
+        try:
+            end = int(phase_end_ms)
+            max_entries = int(max_new_entries)
+            max_loss = float(max_cum_net_loss_usdt)
+        except (TypeError, ValueError):
+            return {"ok": False,
+                    "error": "limit değerleri sayı değil"}
+        if end <= now:
+            return {"ok": False,
+                    "error": f"bitiş tarihi geçmişte ({end} <= now {now})"}
+        if max_entries < 1:
+            return {"ok": False,
+                    "error": f"azami yeni işlem >= 1 olmalı ({max_entries})"}
+        if not (max_loss > 0):
+            return {"ok": False,
+                    "error": f"azami kümülatif net kayıp > 0 olmalı "
+                             f"({max_loss})"}
+        start = now
+        try:
+            self.ensure_schema()
+            key = self._ensure_key()
+        except OSError as e:
+            return {"ok": False, "error": f"anahtar dosyası: {e}"}
+        tag = compute_live_phase_tag(
+            key, phase_start_ms=start, phase_end_ms=end,
+            max_new_entries=max_entries, max_cum_net_loss_usdt=max_loss,
+            set_by=str(operator), set_at_ms=now, reason=str(reason))
+        try:
+            with entry_gate_flock(self.db_path, timeout_s=timeout_s):
+                db = sqlite3.connect(self.db_path, timeout=30)
+                try:
+                    db.execute("PRAGMA journal_mode=WAL")
+                    db.execute("BEGIN IMMEDIATE")
+                    old = db.execute(
+                        "SELECT phase_start_ms, phase_end_ms,"
+                        " max_new_entries, max_cum_net_loss_usdt, set_by,"
+                        " set_at_ms, reason FROM live_phase_limits"
+                        " WHERE singleton=1").fetchone()
+                    old_val = dict(zip(LP_COLS[:-1], old)) if old else None
+                    db.execute("DELETE FROM live_phase_limits")
+                    db.execute(
+                        "INSERT INTO live_phase_limits (singleton,"
+                        " phase_start_ms, phase_end_ms, max_new_entries,"
+                        " max_cum_net_loss_usdt, set_by, set_at_ms, reason,"
+                        " integrity_tag) VALUES (1,?,?,?,?,?,?,?,?)",
+                        (start, end, max_entries, max_loss, str(operator),
+                         now, str(reason), tag))
+                    self._append_audit(
+                        db, ts_ms=now, action="LIVE_PHASE_SET",
+                        operator=operator, reason=reason,
+                        grant_id=None, nonce=None, process_instance=None,
+                        old_value=old_val,
+                        new_value={"phase_end_ms": end,
+                                   "max_new_entries": max_entries,
+                                   "max_cum_net_loss_usdt": max_loss},
+                        result="OK")
+                    db.commit()
+                except Exception as e:
+                    db.rollback()
+                    return {"ok": False,
+                            "error": f"live-phase transaction başarısız — "
+                                     f"satır DEĞİŞMEDİ: {e}"}
+                finally:
+                    db.close()
+        except TimeoutError as e:
+            return {"ok": False, "error": f"kilit timeout: {e}"}
+        return {"ok": True, "phase_start_ms": start, "phase_end_ms": end,
+                "max_new_entries": max_entries,
+                "max_cum_net_loss_usdt": max_loss}
 
     # ---- revoke (R6: grant'ten ÖNCE gelirse kazanır; DB'ye bağımlı DEĞİL) ----
     def revoke(self, *, operator, reason, now_ms=None, timeout_s=120.0):

@@ -366,6 +366,28 @@ class RiskManager:
                 total += l
             return total
 
+    def phase_usage(self, phase_start_ms, now_ms):
+        """Canlı faz kullanımı (Aşama 2 madde 8, 2026-12-11): faz
+        başlangıcından beri AÇILAN pozisyonların sayısı ve net zararı
+        (pozitif = zarar; realized + uPnL + komisyon + funding —
+        position_net_loss ile AYNI muhasebe). Herhangi bir pozisyonun
+        zararı hesaplanamıyorsa (None, None) — fail-closed, uydurulan
+        değer YOK. EXIT/REDUCE/PROTECT akışını etkilemez; yalnızca
+        yeni-giriş kapısının faz denetimine girdi."""
+        with self._lock:
+            self.db.row_factory = sqlite3.Row
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT * FROM positions WHERE entry_ts >= ?",
+                (int(phase_start_ms),))]
+            count = len(rows)
+            total = 0.0
+            for pos in rows:
+                net = self.position_net_loss(pos, now_ms)
+                if net is None:
+                    return None, None
+                total += net
+            return count, total
+
     def position_notional(self, pos, now_ms):
         """Güncel fiyatla notional (görev §5: güncel fiyattan yeniden)."""
         if pos["status"] == "CLOSED":

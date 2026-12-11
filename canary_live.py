@@ -83,6 +83,8 @@ from canary_entry_auth import (AuthStatus, EntryAuthStore,
                                EntryNotAuthorized,
                                classify_order, evaluate_state_gates,
                                parse_flag_strict,
+                               evaluate_live_phase,
+                               LP_DB_ERROR, LP_INTEGRITY_FAIL,
                                ORDER_CLASS_ENTRY,
                                GATE_FINAL, GATE_RISK, GATE_STRATEGY,
                                GATE_PASS, GATE_RED, GATE_SKIPPED,
@@ -2133,6 +2135,13 @@ class LiveCanary:
         if self.entry_paused:
             reasons.append("ENTRY_PAUSED (operatör giriş duraklatması — "
                            "mevcut pozisyon yönetimi ve çıkışlar çalışır)")
+        # AŞAMA 2 madde 8 (2026-12-11): canlı faz limitleri — görünür engel
+        # (NİHAİ zorlayıcı kontrol _entry_submission_guard'da). Faz aşımı
+        # yalnız YENİ GİRİŞİ durdurur; EXIT/REDUCE/PROTECT bağımsız.
+        lp_block = self._live_phase_block(now_ms)
+        if lp_block is not None:
+            reasons.append(f"{lp_block[0]} ({lp_block[1]}) — canlı faz "
+                           "limiti aşıldı/okunamadı, yeni giriş fail-closed")
         # BLOK32 görev-2: yön canlı giriş kilidi — GERÇEK EMİR GÖNDERİLMEDEN
         # ÖNCE ortak kontrol. Flip ve quality target-following giriş
         # yollarının İKİSİ de try_entry → buraya ulaşır (sinyal katmanındaki
@@ -2399,6 +2408,38 @@ class LiveCanary:
                               f"depo beklenmedik dönüş: {type(st).__name__}")
         return st
 
+    def _live_phase_block(self, now_ms=None):
+        """Canlı faz limiti denetimi (Aşama 2 madde 8, 2026-12-11).
+
+        Operatörün yazdığı son tarih / azami yeni işlem / azami kümülatif
+        net kayıp. Dönüş: None (engel yok) veya (kod, detay). Faz
+        TANIMSIZSA sessiz-geçer (grant katmanı limitleri zorunlu kılar);
+        tanımlıyken okuma/hesap hatası RED (fail-closed). Yalnızca YENİ
+        GİRİŞİ etkiler — EXIT/REDUCE/PROTECT bağımsız (§6/§7 sözleşmesi).
+        """
+        try:
+            lp = self.entry_auth.live_phase_status()
+        except Exception as e:
+            return (LP_DB_ERROR, f"faz limiti okunamadı: "
+                                 f"{type(e).__name__}: {e}")
+        if lp is None:
+            return None                     # faz tanımsız → kapı sessiz
+        if lp in ("DB_ERROR", "SCHEMA_INVALID"):
+            return (LP_INTEGRITY_FAIL,
+                    f"faz limit satırı okunamadı/doğrulanamadı ({lp})")
+        now = now_ms if now_ms is not None else self._now()
+        try:
+            entries_used, net_loss = self.rm.phase_usage(
+                lp["phase_start_ms"], now)
+        except Exception as e:
+            return (LP_DB_ERROR, f"faz kullanımı hesaplanamadı: "
+                                 f"{type(e).__name__}: {e}")
+        ok, code, detail = evaluate_live_phase(lp, now, entries_used,
+                                               net_loss)
+        if ok:
+            return None
+        return (code, detail)
+
     def _evaluate_state_gate_records(self, direction, now_ms):
         """R2: 4 durum kapısının KISA DEVRESİZ değerlendirilmesi (pause /
         bağımsız yetki / yön kilidi / HALT) — biri RED olsa bile TAMAMI
@@ -2462,6 +2503,19 @@ class LiveCanary:
         if p != FLAG_FALSE:
             raise EntryNotAuthorized("ENTRY_PAUSE",
                                      f"pause durumu {p}")
+        # AŞAMA 2 madde 8 (2026-12-11): canlı faz limitleri — NİHAİ kelam.
+        # Operatörün yazdığı son tarih / azami yeni işlem / azami kümülatif
+        # net kayıp aşıldıysa (veya tanımlıyken okunamıyorsa) yeni ENTRY
+        # emri ÇIKMAZ. Yalnız ENTRY sınıfı — açık pozisyonun ÇIKIŞ/REDUCE/
+        # PROTECT akışı bağımsız kalır (§6/§7 sözleşmesi).
+        lp_block = self._live_phase_block()
+        if lp_block is not None:
+            try:
+                self.rm._event("ENTRY_LIVE_PHASE_BLOCKED",
+                               f"{symbol} {lp_block[0]}: {lp_block[1]}")
+            except Exception:
+                pass
+            raise EntryNotAuthorized(lp_block[0], lp_block[1])
         if self.entry_policy == cq.ENTRY_POLICY_QUALITY:
             d = parse_flag_strict(
                 self._get_state(_dir_enabled_key(direction)))
