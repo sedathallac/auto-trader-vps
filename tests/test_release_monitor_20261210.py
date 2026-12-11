@@ -471,3 +471,169 @@ class TestDeployPreflightAndDryRun:
         rc = dr.deploy(target, execute=False, renew_grant=True)
         out = capsys.readouterr().out
         assert rc == 0 and "OPERATÖR ONAYLI --renew-grant" in out
+
+
+# ---- AŞAMA 2 madde 5 (2026-12-11): heartbeat LAST_OK kalıcı çözümü -------
+#
+# KÖK NEDEN: eski LAST_OK yazım kuralı (yalnız HEALTHY/DEGRADED) monitorü
+# "son SORUNSUZ koşu"ya bağlamıştı. CRITICAL dizisi (ör. commit-pin
+# bayatlaması) LAST_OK'u bayatlatıyor → monitor:heartbeat CRIT → kök neden
+# çözülse bile monitor kendini iyileştiremiyordu (deploy adım 6 RED).
+# ÇÖZÜM A: LAST_OK HER tamamlanan koşuda yazılır (canlılık semantiği;
+# çözülmemiş CRITICAL'ı monitor:unresolved WARN taşır).
+
+class TestLastOkLivenessSemantics:
+    CRIT_ROWS = [("service:test", "OK", ""),
+                 ("git:commit", "CRIT", "beklenmeyen commit")]
+    OK_ROWS = [("service:test", "OK", ""),
+               ("git:commit", "OK", "abc123"),
+               ("runner:release", "OK", "abc123")]
+
+    def test_critical_run_writes_last_ok(self, env, monkeypatch):
+        """P0-B/madde 5 çözüm A: CRITICAL koşu da LAST_OK yazar (canlılık).
+        Eski davranışta bu koşu yazmıyordu → heartbeat kaskadı."""
+        rc, _, _ = _main(env, monkeypatch, ["--json"], self.CRIT_ROWS)
+        assert rc == 2
+        assert (env["logdir"] / "last_success_ts").exists()
+
+    def test_check_only_writes_last_ok(self, env, monkeypatch):
+        """--check-only koşusu da tamamlanmış bir koşudur — LAST_OK yazar
+        (deploy adım 6 bu koşuyla heartbeat'i tazeler; timer ilk turda
+        iyileşir)."""
+        rc, _, _ = _main(env, monkeypatch, ["--json", "--check-only"],
+                         self.CRIT_ROWS)
+        assert rc == 2
+        assert (env["logdir"] / "last_success_ts").exists()
+
+    def test_healthy_still_writes_last_ok(self, env, monkeypatch):
+        rc, _, _ = _main(env, monkeypatch, ["--json"], self.OK_ROWS)
+        assert rc == 0
+        assert (env["logdir"] / "last_success_ts").exists()
+
+
+# ---- AŞAMA 2 madde 5: deploy adım 6 kapısı (parse_blocking_crits) --------
+
+class TestParseBlockingCrits:
+    def _dr(self, env):
+        return _load_by_path("deploy_canary_release_test_m5",
+                             os.path.join(_REPO_ROOT, "deploy",
+                                          "deploy_canary_release.py"))
+
+    @staticmethod
+    def _json_line(checks):
+        rec = {"verdict": "CRITICAL" if any(
+            c[1] == "CRIT" for c in checks) else "HEALTHY",
+            "checks": [{"name": n, "status": s, "detail": d}
+                       for (n, s, d) in checks]}
+        return json.dumps(rec)
+
+    def test_empty_crits(self, env):
+        dr = self._dr(env)
+        out = self._json_line([("service:test", "OK", ""),
+                               ("monitor:heartbeat", "OK", "taze")])
+        assert dr.parse_blocking_crits(out) == []
+
+    def test_only_monitor_self_checks_filtered(self, env):
+        """Yalnız monitör-öz denetimleri CRIT → boş liste (deploy penceresi
+        artefaktı; LAST_OK bu koşuyla tazelendi)."""
+        dr = self._dr(env)
+        out = self._json_line(
+            [("git:commit", "OK", "abc"),
+             ("monitor:heartbeat", "CRIT", "bayat"),
+             ("monitor:unresolved", "CRIT", "çözülmemiş")])
+        assert dr.parse_blocking_crits(out) == []
+
+    def test_release_crit_blocks(self, env):
+        """Release kimliği CRIT → kapida RED (isimle döner)."""
+        dr = self._dr(env)
+        out = self._json_line(
+            [("git:commit", "CRIT", "beklenmeyen"),
+             ("monitor:heartbeat", "CRIT", "bayat")])
+        assert dr.parse_blocking_crits(out) == ["git:commit"]
+
+    def test_multiple_release_crits_sorted(self, env):
+        dr = self._dr(env)
+        out = self._json_line(
+            [("auth:grant", "CRIT", "x"),
+             ("runner:release", "CRIT", "y"),
+             ("monitor:heartbeat", "CRIT", "bayat")])
+        assert dr.parse_blocking_crits(out) == ["auth:grant",
+                                                "runner:release"]
+
+    def test_garbage_returns_none(self, env):
+        """JSON okunamıyorsa None — fail-closed (bilinemez → engel)."""
+        dr = self._dr(env)
+        assert dr.parse_blocking_crits("çöp metin\nikinci satır") is None
+
+    def test_empty_returns_none(self, env):
+        dr = self._dr(env)
+        assert dr.parse_blocking_crits("") is None
+        assert dr.parse_blocking_crits(None) is None
+
+    def test_json_with_trailing_noise(self, env):
+        """JSON son satırdaysa önündeki insan-okur satırlar sorun değil."""
+        dr = self._dr(env)
+        out = ("[12:00:00] 6/7 monitor doğrulaması…\n"
+               + self._json_line([("git:commit", "OK", "abc")]))
+        assert dr.parse_blocking_crits(out) == []
+
+
+# ---- AŞAMA 2 madde 10 (2026-12-11): release_manifest CLI (rollback) -------
+
+class TestReleaseManifestCLI:
+    """release_manifest.py --write: rollback runbook'unun manifest adımı.
+    Deploy aracının ATOMİK yazımını AYNI işlevle kullanır; HEAD uyuşmazsa
+    rc=2 (fail-closed — onaysız commit manifeste yazılsa da RED)."""
+
+    def _rm(self, env):
+        return _load_by_path("release_manifest_cli_test_m10",
+                             os.path.join(_REPO_ROOT, "deploy",
+                                          "release_manifest.py"))
+
+    def test_write_ok_and_verify(self, env):
+        rm = self._rm(env)
+        mpath = str(env["tmp"] / "m10.json")
+        rc = rm.main(["--write", "--commit", env["head"],
+                      "--label", "rollback-test",
+                      "--repo", str(env["repo"]), "--path", mpath])
+        assert rc == 0
+        got, reason = rm.expected_commit(mpath)
+        assert got == env["head"] and reason is None
+
+    def test_write_head_mismatch_fails_closed(self, env):
+        """Yazılan commit HEAD ile uyuşmuyorsa rc=2 (bilgi + RED)."""
+        rm = self._rm(env)
+        mpath = str(env["tmp"] / "m10b.json")
+        fake = "e" * 40
+        rc = rm.main(["--write", "--commit", fake,
+                      "--repo", str(env["repo"]), "--path", mpath])
+        assert rc == 2
+        # manifest yine ATOMİK yazıldı (runbook kontrolü okuyabilir)
+        got, _ = rm.expected_commit(mpath)
+        assert got == fake
+
+    def test_write_requires_commit(self, env):
+        rm = self._rm(env)
+        rc = rm.main(["--write", "--repo", str(env["repo"]),
+                      "--path", str(env["tmp"] / "m10c.json")])
+        assert rc == 2
+
+    def test_write_rejects_malformed_commit(self, env):
+        rm = self._rm(env)
+        rc = rm.main(["--write", "--commit", "kısa",
+                      "--repo", str(env["repo"]),
+                      "--path", str(env["tmp"] / "m10d.json")])
+        assert rc == 2
+        assert not (env["tmp"] / "m10d.json").exists()
+
+    def test_read_only_verify(self, env):
+        rm = self._rm(env)
+        mpath = str(env["tmp"] / "m10e.json")
+        rc = rm.main(["--write", "--commit", env["head"],
+                      "--repo", str(env["repo"]), "--path", mpath])
+        assert rc == 0
+        rc = rm.main(["--repo", str(env["repo"]), "--path", mpath])
+        assert rc == 0
+        rc = rm.main(["--repo", str(env["repo"]),
+                      "--path", str(env["tmp"] / "yok.json")])
+        assert rc == 2

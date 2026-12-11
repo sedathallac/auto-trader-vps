@@ -171,3 +171,58 @@ def verify_release(repo_path, manifest_path):
     if head == commit:
         return "OK", head[:12]
     return "CRIT", f"beklenmeyen commit {head[:12]} != {commit[:12]}"
+
+
+def main(argv=None):
+    """Minik CLI (AŞAMA 2 madde 10, 2026-12-11): rollback runbook'unun
+    manifest adımı için. Deploy aracı zaten write_manifest_atomic'i
+    çağırır — bu CLI yalnız İNSAN tarafından, operatör onaylı rollback
+    senaryosunda kullanılır. Emir yok, ağ yok.
+
+    Kullanım:
+      python3 release_manifest.py --write --commit <40-hex> \
+          [--label "<etiket>"] [--repo /opt/futures-canary] \
+          [--path /var/lib/futures-canary/release_manifest.json]
+    """
+    import argparse
+    ap = argparse.ArgumentParser(
+        description="CANARY release manifesti (oku/yaz — rollback runbook'u)")
+    ap.add_argument("--write", action="store_true",
+                    help="manifest YAZ (varsayılan: yalnız doğrula)")
+    ap.add_argument("--commit", help="yazılacak release commit'i (40-hex)")
+    ap.add_argument("--label", default="rollback",
+                    help="release etiketi (varsayılan: rollback)")
+    ap.add_argument("--repo", default=os.environ.get(
+        "CANARY_MONITOR_REPO", "/opt/futures-canary"),
+        help="repo yolu (HEAD doğrulaması için)")
+    ap.add_argument("--path", default=os.environ.get(
+        "CANARY_RELEASE_MANIFEST",
+        "/var/lib/futures-canary/release_manifest.json"),
+        help="manifest dosyası yolu")
+    args = ap.parse_args(argv)
+    if args.write:
+        if not args.commit:
+            print("RED: --write için --commit <40-hex> gerekir")
+            return 2
+        try:
+            obj = write_manifest_atomic(
+                args.path, args.commit, release_label=args.label,
+                deployed_by=f"release_manifest.py:pid={os.getpid()}",
+                source="release_manifest.py CLI (rollback)")
+        except ReleaseManifestError as e:
+            print(f"RED: manifest yazılamadı: {e}")
+            return 2
+        # yazılan commit HEAD ile uyuşmalı mı? (bilgi amaçlı — rollback
+        # penceresinde HEAD zaten o commit'e alınmış olmalı)
+        state, detail = verify_release(args.repo, args.path)
+        print(f"YAZILDI: {obj['release_commit'][:12]} ({obj['release_label']})")
+        print(f"HEAD uyumu: {state} ({detail})")
+        return 0 if state == "OK" else 2
+    state, detail = verify_release(args.repo, args.path)
+    print(f"{state}: {detail}")
+    return 0 if state == "OK" else 2
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())

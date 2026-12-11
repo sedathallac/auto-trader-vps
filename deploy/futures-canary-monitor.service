@@ -1,0 +1,31 @@
+# futures-canary-monitor.service — CANARY 15 dk güvenlik gözetimi
+# (tek seferlik; futures-canary-monitor.timer tetikler)
+#
+# AŞAMA 2 madde 6 (2026-12-11): VPS'te elle yaşayan unit ARTIK Git
+# yönetimli. ExecStart ESKİ /opt/futures-canary-monitor/canary_monitor.py
+# kopyasından (her deploy'da bayatlayan EXPECT_COMMIT sabiti — P0-A kök
+# nedeni) REPOnun deploy/canary_monitor.py sürümüne taşındı: monitor ve
+# CANARY aynı release kimliğini /var/lib/futures-canary/
+# release_manifest.json'dan doğrular. Yapılandırma (baseline.json,
+# alert.env, monitor.lock, events.jsonl) /opt/futures-canary-monitor/
+# altında KALIR — bu dosya yalnız ÇALIŞTIRILAN KODU sürümler.
+#
+# Kurulum (VPS, deploy prosedürü adımı — değişiklik operatör onayıyla):
+#   install -m 644 deploy/futures-canary-monitor.service \
+#     /etc/systemd/system/futures-canary-monitor.service
+#   install -m 644 deploy/futures-canary-monitor.timer \
+#     /etc/systemd/system/futures-canary-monitor.timer
+#   systemctl daemon-reload
+# Eski /opt/futures-canary-monitor/canary_monitor.py kopyası deploy
+# sonrası KALDIRILABİLİR (önce ExecStart'ın yeni yolu çalıştırıyor
+# doğrulanmalı: systemctl cat futures-canary-monitor.service).
+[Unit]
+Description=CANARY 15dk guvenlik gozetimi (tek seferlik; timer tetikler)
+After=futures-canary.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/futures-canary
+ExecStart=/opt/futures-canary/venv/bin/python /opt/futures-canary/deploy/canary_monitor.py
+TimeoutStartSec=180

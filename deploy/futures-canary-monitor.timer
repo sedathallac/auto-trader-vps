@@ -1,0 +1,13 @@
+# futures-canary-monitor.timer — 15 dakikalık gözetim kadansı.
+# AŞAMA 2 madde 6 (2026-12-11): Git yönetimli kanonik kopya (bkz.
+# deploy/futures-canary-monitor.service başlığındaki kurulum notu).
+[Unit]
+Description=CANARY 15 dakikalik guvenlik gozetim zamanlayicisi
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+Unit=futures-canary-monitor.service
+
+[Install]
+WantedBy=timers.target

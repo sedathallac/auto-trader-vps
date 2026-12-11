@@ -531,8 +531,17 @@ def main():
                 cfg, f"[CANARY] CRITICAL — güvenli durdurma ({run_id[:8]})",
                 body)
 
-    if verdict in ("HEALTHY", "DEGRADED"):
-        # gözetim ÇALIŞTI kanıtı (CRITICAL'da yazılmaz — gerçek sorun)
+    if verdict in ("HEALTHY", "DEGRADED", "CRITICAL"):
+        # P0-B düzeltmesi (AŞAMA 2 madde 5, 2026-12-11): LAST_OK artık HER
+        # tamamlanan koşuda yazılır (check-only dahil). Eski davranış
+        # (yalnız HEALTHY/DEGRADED) heartbeat'i "son sorunsuz koşu"ya
+        # bağlayıp kendini besleyen bir kaskad üretiyordu: bir CRITICAL
+        # dizisi (ör. commit-pin bayatlaması) LAST_OK'u bayatlatıyor,
+        # bayat heartbeat yeni CRITICAL ekliyor, kök neden çözülse bile
+        # monitor kendini asla HEALTHY'ye çıkaramıyordu ve deploy aracının
+        # 6. adımı timer'ı geri başlatamıyordu. Heartbeat'in işi MONİTÖR
+        # CANLILIĞIDIR (koşu tamamlanıyor mu); çözülmemiş CRITICAL ayrıca
+        # ve zaten monitor:unresolved (WARN) ile görünürdür.
         with open(LAST_OK, "w") as f:
             f.write(str(now_ms))
 

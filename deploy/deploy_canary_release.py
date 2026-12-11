@@ -20,8 +20,10 @@ BU PROSEDÜR (her deploy'da OTOMATİK ve ATOMİK):
                   bağlanır). Operatör talimatı v2 §4: grant üretme/
                   yenileme AYRI operatör onayı ister → varsayılan KAPALI;
                   bayraksız çalıştırmada yalnız operatör notu basılır.
-  7. Doğrulama  : monitor --check-only ÇALIŞTIRILIR; CRITICAL ise timer
-                  yeniden başlatılmaz ve rapor RED döner.
+  7. Doğrulama  : monitor --check-only ÇALIŞTIRILIR; RELEASE ile ilgili
+                  bir CRITICAL varsa timer yeniden başlatılmaz ve rapor
+                  RED döner (yalnız monitör-öz heartbeat/unresolved CRIT
+                  deploy penceresi artefaktıdır — kendini iyileştirir).
   8. Timer      : monitor timer yeniden başlatılır.
 
 GÜVENLİK SINIRLARI (değişmez):
@@ -38,6 +40,7 @@ Kullanım (VPS):
   python3 deploy/deploy_canary_release.py --verify                     # sadece doğrula
 """
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -58,6 +61,14 @@ MONITOR_TIMER = "futures-canary-monitor.timer"
 GRANT_SVC = "canary-grant-renew.service"
 MONITOR_SCRIPT = os.path.join(REPO, "deploy", "canary_monitor.py")
 VENV_PY = os.path.join(REPO, "venv", "bin", "python")
+# AŞAMA 2 madde 5: deploy 6. adım kapısında göz ardı edilen monitör-öz
+# denetimleri — heartbeat/unresolved monitorün KENDİ geçmişine bakar;
+# deploy penceresinde (timer durdurulmuş, önceki koşular CRITICAL)
+# bayat olmaları yeni release'in bir kusuru DEĞİLDİR ve bu koşunun
+# LAST_OK yazmasıyla kendiliğinden düzelir. Release kimliği (git:commit,
+# runner:release), servis, DB, pozisyon/emir/risk denetimleri KAPI DIŞI
+# BIRAKILMAZ — onlardan herhangi biri CRIT ise deploy RED kalır.
+MONITOR_SELF_CHECKS = {"monitor:heartbeat", "monitor:unresolved"}
 
 
 def sh(cmd, timeout=120, check=True, **kw):
@@ -73,6 +84,19 @@ def sh(cmd, timeout=120, check=True, **kw):
 
 def step(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def parse_blocking_crits(stdout_text):
+    """monitor --check-only --json çıktısından RELEASE ile ilgili CRIT
+    adlarını döndürür. Yalnız monitör-öz denetimleri (MONITOR_SELF_CHECKS)
+    filtrelenir; JSON okunamıyorsa None (fail-closed: bilinemez → engel)."""
+    try:
+        rec = json.loads((stdout_text or "").strip().splitlines()[-1])
+        return sorted(c["name"] for c in rec.get("checks", [])
+                      if c.get("status") == "CRIT"
+                      and c.get("name") not in MONITOR_SELF_CHECKS)
+    except (ValueError, IndexError, KeyError, TypeError):
+        return None
 
 
 def preflight(target):
@@ -182,15 +206,34 @@ def deploy(target, execute, restart_brain=False, renew_grant=False):
                   "grant yenileme OPERATÖR kararıdır (canary-grant-renew "
                   "servisi / canary_control.py entry-auth grant)")
         # 6 — monitor --check-only ile doğrulama
+        # AŞAMA 2 madde 5 (2026-12-11): kapı ARTIK check-only JSON'undan
+        # okunur ve MONİTÖR-ÖZ-DENETİMLERİ (heartbeat/unresolved) deploy
+        # penceresi artefaktı sayılır — bunlar yeni kodun ilk koşusunda
+        # kendini iyileştirir (LAST_OK artık HER tamamlanan koşuda yazılır;
+        # bkz. canary_monitor.py P0-B düzeltmesi). RELEASE kimliğiyle
+        # ilgisi OLAN her CRIT yine RED'dir — denetim ATLANMAZ.
         step("6/7 monitor --check-only doğrulaması…")
-        r = sh([VENV_PY, MONITOR_SCRIPT, "--check-only"], check=False,
-               timeout=300)
+        r = sh([VENV_PY, MONITOR_SCRIPT, "--check-only", "--json"],
+               check=False, timeout=300)
         print((r.stdout or "").strip())
-        if r.returncode == 2:
-            print("RED: monitor --check-only CRITICAL — monitor timer "
-                  "YENİDEN BAŞLATILMADI; sorun çözülünce elle başlatın: "
+        blocking_crits = parse_blocking_crits(r.stdout)
+        if r.returncode == 2 and blocking_crits is None:
+            print("RED: monitor --check-only CRITICAL (JSON okunamadı — "
+                  "fail-closed) — monitor timer YENİDEN BAŞLATILMADI; "
+                  "sorun çözülünce elle başlatın: "
                   f"systemctl start {MONITOR_TIMER}")
             return 2
+        if blocking_crits:
+            print(f"RED: monitor --check-only blocking CRITICAL — "
+                  f"{', '.join(blocking_crits)} — monitor timer YENİDEN "
+                  "BAŞLATILMADI; sorun çözülünce elle başlatın: "
+                  f"systemctl start {MONITOR_TIMER}")
+            return 2
+        if r.returncode == 2:
+            print("NOT: yalnız monitör-öz denetimleri (heartbeat/"
+                  "unresolved) CRITICAL çıktı — deploy penceresi "
+                  "artefaktı; bu koşu LAST_OK yazdı, timer ilk turda "
+                  "kendini iyileştirir")
         # 7 — monitor timer geri başlat
         step(f"7/7 monitor timer başlatılıyor ({MONITOR_TIMER})…")
         sh(["systemctl", "start", MONITOR_TIMER])
