@@ -33,10 +33,14 @@ her alan kaydı GEÇERSİZ kılar; eksik kayıtla canlı faz BAŞLATILAMAZ
 
 | Alan | Değer (operatör eli yazsın) |
 |---|---|
-| Canlı faz bitiş tarihi (ISO, UTC) | ______________________ |
-| Azami yeni işlem sayısı | ______________________ |
-| Azami kümülatif net kayıp (USDT) | ______________________ |
-| STRATEGY_NO_GO'yu okuduğumu ve yukarıdaki riskleri kabul ettiğimi beyan ederim | imza/tarih: ______________________ |
+| Canlı faz bitiş tarihi (ISO, UTC) | 2027-03-11T00:00:00Z |
+| Azami yeni işlem sayısı | 40 |
+| Azami kümülatif net kayıp (USDT) | 150 |
+| STRATEGY_NO_GO'yu okuduğumu ve yukarıdaki riskleri kabul ettiğimi beyan ederim | imza/tarih: Cumali, 2026-12-11 |
+
+Değerler operatör (Cumali) tarafından 2026-12-11 tarihli doğrudan mesajla
+bildirildi; TF manifest aktivasyon onayı da aynı mesajda verildi:
+`AKTIVE b0dc63e6d107 OPERATOR Cumali`.
 
 ## 3. Mekanik bağlantı (kod, bu kaydın üzerine inşa edilmiştir)
 
@@ -85,3 +89,13 @@ başlatması. Talimatla gelen somut kararlar:
 yazılamaz → grant verilemez (fail-closed zincir) → ENTRY açılamaz.
 Bu, talimatın kendisinin koruduğu zorunlu duruştur; ajan tarafından
 aşılamaz.
+
+### 2026-12-11 — §2 operatör beyanı alındı ("gerçek para ile işlemi başlat")
+
+Operatör (Cumali) 2026-12-11 tarihli mesajıyla §2'nin üç değerini ve risk
+kabul beyanını bildirdi (yukarıdaki tabloya işlendi) ve aynı mesajda TF
+manifest aktivasyon onay dizesini verdi. Ajan bu değerleri aynen
+uyguladı: `live-phase set` (onay dizesiyle) + TF manifest aktivasyonu
+(`AKTIVE b0dc63e6d107 OPERATOR Cumali`) + grant + kontrollü ENTRY resume.
+Strateji kararı DEĞİŞMEDİ: STRATEGY_NO_GO, yeni OOS kanıtı gelene kadar
+her raporda aynen tekrarlanır.
