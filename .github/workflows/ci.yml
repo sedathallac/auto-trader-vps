@@ -69,3 +69,25 @@ jobs:
           grep -q "_canary55_test_guard = True" tests/guard/sitecustomize.py
           grep -q "addaudithook" tests/guard/sitecustomize.py
           grep -q "opt/futures-canary" tests/guard/sitecustomize.py
+
+  lint:
+    # Flake8 RATCHET kapısı (talimat 2026-12-11 §2): G1'in 670 legacy
+    # ihlali scripts/lint_baseline.json'da (dosya, kod) anahtarlarına
+    # bağlıdır. YENİ anahtar/sayı artışı RED; borç ödendiyse baseline
+    # küçültülmeden RED (silinen borç geri gelmez). Toplam sayım PASS
+    # sebebi DEĞİLDİR. Sürüm pini baseline'daki tool_versions ile
+    # birebir eşleşmeli — sapma da RED.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Flake8 pin (scripts/lint_baseline.json tool_versions ile aynı)
+        run: pip install flake8==7.5.0 pycodestyle==2.15.0 pyflakes==4.1.0 mccabe==0.7.0
+
+      - name: Ratchet denetimi — yeni ihlal RED
+        run: python scripts/lint_ratchet.py --check
