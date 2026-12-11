@@ -85,8 +85,11 @@ sıralaması dondurulmuş kaldı: (missing, −net_edge, −sinyal, decision_id)
 
 ## Paket
 
-- `~/canary-final-teslim-20261211/canary-feed-reconcile-36f4355.bundle`
-  (yalnız yerel commit'ler; push YOK) + `SHA256SUM` dosyası.
+- `~/canary-final-teslim-20261211/canary-feed-reconcile-*.bundle` — bu
+  teslimatın tüm yerel commit'lerini (d50fec2..teslim HEAD, son rapor
+  düzeltmesi dahil) içerir; push YOK. SHA256 değeri aynı dizindeki
+  `SHA256SUM` dosyasındadır (bundle en son teslim commit'i sonrası
+  üretildiği için hash burada tekrar edilmez — tek kaynak SHA256SUM).
 
 ## Bilinçli sınırlar / açık kapılar (operatör)
 
