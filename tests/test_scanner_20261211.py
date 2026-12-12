@@ -1,15 +1,17 @@
 """test_scanner_20261211.py — AŞAMA 3: full futures evreni tarayıcı.
 
-Kapsam (operatör talimatı v2 AŞAMA 3):
+Kapsam (operatör talimatı v2 AŞAMA 3 + P0 2026-12-12 tam evren):
   - SAF tarama katmanı: keşif→kapılar (likidite/spread/funding/tazelik),
     borsa filtreleri + stop kurulabilirliği (parse_symbol_filters),
     aşırı funding eleme, maliyet kanıtı (roundtrip_cost_pct).
-  - Dönürülmüş sıralama + ÜST-İKİ seçimi: "iki kaliteli aday yoksa işlem
-    sayısını zorla ikiye çıkarma" (0/1/2 geçerli).
-  - Artefakt sözleşmesi: atomik yazım, şema, integrity_tag (tahrif RED),
-    bayatlık (load_valid_artifact fail-closed).
+  - Dönürülmüş sıralama + TAM EVREN seçimi (P0 2026-12-12): üst-iki
+    sınırı KALDIRILDI — kapı geçen TÜM semboller + elenen kayıtlar
+    (neden listesiyle; sessiz eleme YOK) artefakta girer.
+  - Artefakt sözleşmesi (v2): atomik yazım, şema, integrity_tag (tahrif
+    RED), bayatlık (load_valid_artifact fail-closed), eligible/reasons
+    tutarlılık kuralları, v1 artefakt RED.
   - 429/418 geri çekilme: artefakt ÜZERİNE YAZILMAZ.
-  - Beyin entegrasyonu: artefakt geçerli → evren = üst-iki ∪ tutulan;
+  - Beyin entegrasyonu: artefakt geçerli → evren = TAM EVREN ∪ tutulan;
     RED → yeni aday YOK (fail-closed); path YOK → eski davranış.
 Ağ YOK: bütün veriler fixture; PublicMarketClient sahte session ile.
 """
@@ -24,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from canary_scanner import (EXIT_BACKOFF, EXIT_OK, PublicMarketClient,  # noqa: E402
                             build_artifact, load_valid_artifact,
                             rank_rows, run_scan, scan_universe,
-                            select_top_two, validate_artifact,
+                            select_universe, validate_artifact,
                             write_artifact_atomic)
 
 
@@ -188,7 +190,7 @@ class TestScanUniverse(unittest.TestCase):
 
 
 class TestRankAndSelect(unittest.TestCase):
-    """Dönürülmüş sıralama + üst-iki sözleşmesi."""
+    """Dönürülmüş sıralama + TAM EVREN seçimi (P0 2026-12-12)."""
 
     @staticmethod
     def _rows(spec):
@@ -225,34 +227,54 @@ class TestRankAndSelect(unittest.TestCase):
         ranked = rank_rows(rows)
         self.assertEqual([r["symbol"] for r in ranked], ["AAAUSDT"])
 
-    def test_top_two_max_two(self):
+    def test_select_universe_no_cap(self):
+        """P0: üst-iki sınırı YOK — 5 kapı-geçen sembolün TAMAMI girer."""
         rows = self._rows([(f"S{i}USDT", (60 - i) * 1e6, 0.02, 0.0001)
                            for i in range(5)])
-        sel = select_top_two(rank_rows(rows))
-        self.assertEqual(len(sel), 2)
-        self.assertEqual([c["rank"] for c in sel], [1, 2])
-        self.assertEqual(sel[0]["symbol"], "S0USDT")
+        uni = select_universe(rows)
+        self.assertEqual(len(uni), 5)
+        self.assertEqual([c["rank"] for c in uni], [1, 2, 3, 4, 5])
+        self.assertEqual(uni[0]["symbol"], "S0USDT")
+        self.assertTrue(all(c["eligible"] for c in uni))
 
-    def test_fewer_than_two_not_forced(self):
-        """İki kaliteli aday yoksa işlem sayısı ZORLA ikiye çıkarılmaz."""
+    def test_select_universe_keeps_ineligible_with_reasons(self):
+        """Elenen sembol SİLİNMEZ — eligible=False + neden listesiyle
+        artefakta kalır (sessiz eleme YOK)."""
         rows = self._rows([("AAAUSDT", 50e6, 0.02, 0.0001),
                            ("ILLUSDT", 1e6, 0.02, 0.0001)])
-        sel = select_top_two(rank_rows(rows))
-        self.assertEqual([c["symbol"] for c in sel], ["AAAUSDT"])
+        uni = select_universe(rows)
+        self.assertEqual([c["symbol"] for c in uni],
+                         ["AAAUSDT", "ILLUSDT"])
+        ill = uni[1]
+        self.assertFalse(ill["eligible"])
+        self.assertTrue(ill["reasons"])
+        self.assertTrue(any("BR_ILLIQUID_24H" in x for x in ill["reasons"]))
 
-    def test_zero_candidates_valid(self):
-        rows = self._rows([("ILLUSDT", 1e6, 0.02, 0.0001)])
-        self.assertEqual(select_top_two(rank_rows(rows)), [])
+    def test_select_universe_ineligible_sorted_after_eligible(self):
+        """Kapı geçenler dondurulmuş sıralamayla önde; elenenler sembol
+        sırasıyla arkada."""
+        rows = self._rows([("AAAUSDT", 10e6, 0.02, 0.0001),
+                           ("BBBUSDT", 50e6, 0.02, 0.0001),
+                           ("ZILLUSDT", 1e6, 0.02, 0.0001),
+                           ("AILLUSDT", 2e6, 0.02, 0.0001)])
+        uni = select_universe(rows)
+        self.assertEqual([c["symbol"] for c in uni],
+                         ["BBBUSDT", "AAAUSDT", "AILLUSDT", "ZILLUSDT"])
 
     def test_selected_carries_cost_and_filter_evidence(self):
         rows = self._rows([("AAAUSDT", 50e6, 0.02, 0.0001)])
-        sel = select_top_two(rank_rows(rows))
-        c = sel[0]
+        c = select_universe(rows)[0]
         for k in ("symbol", "quote_volume_24h", "spread_pct",
                   "last_funding_rate", "price", "tick_size", "step_size",
-                  "roundtrip_cost_pct"):
+                  "roundtrip_cost_pct", "eligible", "reasons"):
             self.assertIn(k, c)
         self.assertIsNotNone(c["roundtrip_cost_pct"])
+
+
+def _uni_entry(rank, symbol, eligible=True, reasons=None):
+    """v2 universe girdisi (eligible/reasons kuralları dahil)."""
+    return {"rank": rank, "symbol": symbol, "eligible": eligible,
+            "reasons": list(reasons or [])}
 
 
 class _TmpBase(unittest.TestCase):
@@ -261,9 +283,9 @@ class _TmpBase(unittest.TestCase):
         self.path = os.path.join(self.tmp.name, "scanner_ranking.json")
         self.addCleanup(self.tmp.cleanup)
 
-    def _artifact(self, selected=None, stats=None, now_ms=NOW, **kw):
+    def _artifact(self, universe=None, stats=None, now_ms=NOW, **kw):
         return build_artifact(
-            selected if selected is not None else [], stats or
+            universe if universe is not None else [], stats or
             {"universe_eligible": 0, "filter_pass": 0,
              "contracts_trading_fapi": 0, "market_data_covered": 0,
              "eliminated_by_reason": {}},
@@ -273,7 +295,7 @@ class _TmpBase(unittest.TestCase):
 class TestArtifact(_TmpBase):
     def test_roundtrip_write_load(self):
         art = self._artifact(
-            selected=[{"rank": 1, "symbol": "AAAUSDT"}])
+            universe=[_uni_entry(1, "AAAUSDT")])
         write_artifact_atomic(self.path, art)
         got, reason = load_valid_artifact(self.path, now_ms=NOW + 1000)
         self.assertIsNone(reason)
@@ -299,10 +321,10 @@ class TestArtifact(_TmpBase):
 
     def test_tamper_detected(self):
         art = self._artifact(
-            selected=[{"rank": 1, "symbol": "AAAUSDT"}])
+            universe=[_uni_entry(1, "AAAUSDT")])
         write_artifact_atomic(self.path, art)
         obj = json.load(open(self.path))
-        obj["selected"][0]["symbol"] = "HHHACKUSDT"
+        obj["universe"][0]["symbol"] = "HHHACKUSDT"
         with open(self.path, "w") as f:
             json.dump(obj, f)
         got, reason = load_valid_artifact(self.path, now_ms=NOW + 1000)
@@ -332,16 +354,40 @@ class TestArtifact(_TmpBase):
         self.assertIsNone(got)
         self.assertIn("gelecek", reason)
 
-    def test_schema_rejects_three_selected(self):
-        with self.assertRaises(ValueError):
-            validate_artifact(self._artifact(selected=[
-                {"rank": 1, "symbol": "A"}, {"rank": 2, "symbol": "B"},
-                {"rank": 3, "symbol": "C"}]))
+    def test_schema_accepts_more_than_two(self):
+        """P0: üst-iki sınırı KALDIRILDI — 3+ sembol geçerli artefakt."""
+        art = self._artifact(universe=[
+            _uni_entry(1, "A"), _uni_entry(2, "B"), _uni_entry(3, "C")])
+        validate_artifact(art)          # ValueError YOK
 
     def test_schema_rejects_bad_rank(self):
         with self.assertRaises(ValueError):
-            validate_artifact(self._artifact(selected=[
-                {"rank": 2, "symbol": "A"}]))
+            validate_artifact(self._artifact(universe=[
+                {"rank": 2, "symbol": "A", "eligible": True,
+                 "reasons": []}]))
+
+    def test_schema_rejects_duplicate_symbol(self):
+        with self.assertRaises(ValueError):
+            validate_artifact(self._artifact(universe=[
+                _uni_entry(1, "A"), _uni_entry(2, "A")]))
+
+    def test_schema_rejects_eligible_with_reasons(self):
+        """Eligible kayıt ret nedeni taşıyamaz (çelişki)."""
+        with self.assertRaises(ValueError):
+            validate_artifact(self._artifact(universe=[
+                _uni_entry(1, "A", eligible=True,
+                           reasons=["BR_ILLIQUID_24H"])]))
+
+    def test_schema_rejects_ineligible_without_reasons(self):
+        """Elenen kayıt neden ZORUNLU (sessiz eleme YOK)."""
+        with self.assertRaises(ValueError):
+            validate_artifact(self._artifact(universe=[
+                _uni_entry(1, "A", eligible=False, reasons=[])]))
+
+    def test_schema_rejects_missing_eligible_flag(self):
+        with self.assertRaises(ValueError):
+            validate_artifact(self._artifact(universe=[
+                {"rank": 1, "symbol": "A", "reasons": []}]))
 
     def test_schema_rejects_missing_fields(self):
         art = self._artifact()
@@ -354,6 +400,21 @@ class TestArtifact(_TmpBase):
         art["schema_version"] = 99
         with self.assertRaises(ValueError):
             validate_artifact(art)
+
+    def test_v1_artifact_rejected_fail_closed(self):
+        """v1 ('selected' alanlı) artefakt RED — eski biçim sessizce
+        işlenmez (beyin fail-closed scanner_red görür)."""
+        art = self._artifact(universe=[_uni_entry(1, "AAAUSDT")])
+        v1 = {k: v for k, v in art.items() if k != "universe"}
+        v1["schema_version"] = 1
+        v1["selected"] = [{"rank": 1, "symbol": "AAAUSDT"}]
+        del v1["integrity_tag"]
+        v1["integrity_tag"] = "0" * 64
+        with open(self.path, "w") as f:
+            json.dump(v1, f)
+        got, reason = load_valid_artifact(self.path, now_ms=NOW + 1000)
+        self.assertIsNone(got)
+        self.assertIn("şema", reason)
 
 
 class _FakeResponse:
@@ -415,7 +476,7 @@ class TestBackoffAndRunScan(_TmpBase):
         self.assertEqual(rc, EXIT_BACKOFF)
         self.assertFalse(os.path.exists(self.path))
 
-    def test_successful_scan_writes_artifact(self):
+    def test_successful_scan_writes_full_universe(self):
         spec = [("AAAUSDT", 50e6, 0.02, 0.0001),
                 ("BBBUSDT", 40e6, 0.03, 0.0001),
                 ("CCCUSDT", 30e6, 0.04, 0.0001)]
@@ -423,25 +484,31 @@ class TestBackoffAndRunScan(_TmpBase):
         rc, art = run_scan(artifact_path=self.path, now_ms=NOW,
                            client=PublicMarketClient(session=sess))
         self.assertEqual(rc, EXIT_OK)
-        self.assertEqual([c["symbol"] for c in art["selected"]],
-                         ["AAAUSDT", "BBBUSDT"])
+        # P0: TAM evren — 3 kapı-geçen sembolün TAMAMI (üst-iki DEĞİL)
+        self.assertEqual([c["symbol"] for c in art["universe"]],
+                         ["AAAUSDT", "BBBUSDT", "CCCUSDT"])
+        self.assertTrue(all(c["eligible"] for c in art["universe"]))
         got, reason = load_valid_artifact(self.path, now_ms=NOW + 1000)
         self.assertIsNone(reason)
-        self.assertEqual(len(got["selected"]), 2)
+        self.assertEqual(len(got["universe"]), 3)
         # yalnız 4 toplu public GET — sembol başına istek YOK
         self.assertEqual(len(sess.calls), 4)
         for url in sess.calls:
             self.assertNotIn("?", url)     # per-symbol parametreli uç yok
 
-    def test_no_candidates_scan_still_writes_empty_artifact(self):
-        spec = [("ILLUSDT", 1e6, 0.02, 0.0001)]
+    def test_scan_keeps_illiquid_with_reasons(self):
+        spec = [("AAAUSDT", 50e6, 0.02, 0.0001),
+                ("ILLUSDT", 1e6, 0.02, 0.0001)]
         sess = _FakeSession(self._ok_responses(spec))
         rc, art = run_scan(artifact_path=self.path, now_ms=NOW,
                            client=PublicMarketClient(session=sess))
         self.assertEqual(rc, EXIT_OK)
-        self.assertEqual(art["selected"], [])
-        got, _ = load_valid_artifact(self.path, now_ms=NOW + 1000)
-        self.assertEqual(got["selected"], [])
+        uni = {c["symbol"]: c for c in art["universe"]}
+        self.assertEqual(len(uni), 2)      # elenen sembol SİLİNMEDİ
+        self.assertTrue(uni["AAAUSDT"]["eligible"])
+        self.assertFalse(uni["ILLUSDT"]["eligible"])
+        self.assertTrue(any("BR_ILLIQUID_24H" in x
+                            for x in uni["ILLUSDT"]["reasons"]))
 
 
 class TestBrainUniverseIntegration(_TmpBase):
@@ -469,21 +536,28 @@ class TestBrainUniverseIntegration(_TmpBase):
         r._now_ms = lambda: NOW + 1000
         return r
 
-    def test_valid_artifact_universe_is_top_two(self):
-        art = self._artifact(selected=[
-            {"rank": 1, "symbol": "AAAUSDT"},
-            {"rank": 2, "symbol": "BBBUSDT"}])
+    def test_valid_artifact_universe_is_full(self):
+        """P0: TAM evren — artefakt TÜM sembolleri beyne taşır (elinen
+        dahil; brain kendi kapılarıyla yeniden değerlendirir)."""
+        art = self._artifact(universe=[
+            _uni_entry(1, "AAAUSDT"), _uni_entry(2, "BBBUSDT"),
+            _uni_entry(3, "CCCUSDT"), _uni_entry(4, "ILLUSDT",
+                                                 eligible=False,
+                                                 reasons=["BR_ILLIQUID_24H"])])
         write_artifact_atomic(self.path, art)
         r = self._runner(self.path)
         symbols, discovery, info = r._universe()
-        self.assertEqual(symbols, ["AAAUSDT", "BBBUSDT"])
+        self.assertEqual(symbols,
+                         ["AAAUSDT", "BBBUSDT", "CCCUSDT", "ILLUSDT"])
         self.assertIsNone(discovery)
         self.assertIn("scanner_ok", info)
+        self.assertEqual(info["scanner_ok"]["universe_n"], 4)
+        self.assertEqual(info["scanner_ok"]["eligible_n"], 3)
         self.assertEqual(r._net_calls, [])
 
     def test_stale_artifact_fail_closed_no_candidates(self):
-        art = self._artifact(selected=[
-            {"rank": 1, "symbol": "AAAUSDT"}], now_ms=NOW)
+        art = self._artifact(universe=[
+            _uni_entry(1, "AAAUSDT")], now_ms=NOW)
         write_artifact_atomic(self.path, art)
         r = self._runner(self.path)
         r._now_ms = lambda: NOW + art["max_age_ms"] + 1
@@ -499,16 +573,32 @@ class TestBrainUniverseIntegration(_TmpBase):
         self.assertIn("scanner_red", info)
 
     def test_tampered_artifact_fail_closed(self):
-        art = self._artifact(selected=[{"rank": 1, "symbol": "AAAUSDT"}])
+        art = self._artifact(universe=[_uni_entry(1, "AAAUSDT")])
         write_artifact_atomic(self.path, art)
         obj = json.load(open(self.path))
-        obj["selected"][0]["symbol"] = "HHHACKUSDT"
+        obj["universe"][0]["symbol"] = "HHHACKUSDT"
         with open(self.path, "w") as f:
             json.dump(obj, f)
         r = self._runner(self.path)
         symbols, _, info = r._universe()
         self.assertEqual(symbols, [])
         self.assertIn("integrity_tag", info["scanner_red"])
+
+    def test_v1_artifact_fail_closed(self):
+        """v1 ('selected') artefakt → beyin aday ÜRETMEZ (fail-closed);
+        eski biçim sessizce 'üst-iki'miş gibi işlenmez."""
+        art = self._artifact(universe=[_uni_entry(1, "AAAUSDT")])
+        v1 = {k: v for k, v in art.items() if k != "universe"}
+        v1["schema_version"] = 1
+        v1["selected"] = [{"rank": 1, "symbol": "AAAUSDT"}]
+        del v1["integrity_tag"]
+        v1["integrity_tag"] = "0" * 64
+        with open(self.path, "w") as f:
+            json.dump(v1, f)
+        r = self._runner(self.path)
+        symbols, _, info = r._universe()
+        self.assertEqual(symbols, [])
+        self.assertIn("scanner_red", info)
 
     def test_none_path_legacy_full_scan(self):
         """Path YOK → eski tam-keşif davranışı (test/replay uyumluluğu)."""
@@ -526,10 +616,9 @@ class TestBrainUniverseIntegration(_TmpBase):
 
     def test_held_positions_merged_into_universe(self):
         """Tutulan pozisyon sembolü korelasyon/boyutlama için evrende
-        KALIR (üst-ikide olmasa bile)."""
-        art = self._artifact(selected=[
-            {"rank": 1, "symbol": "AAAUSDT"},
-            {"rank": 2, "symbol": "BBBUSDT"}])
+        KALIR (artefakta olmasa bile)."""
+        art = self._artifact(universe=[
+            _uni_entry(1, "AAAUSDT"), _uni_entry(2, "BBBUSDT")])
         write_artifact_atomic(self.path, art)
         r = self._runner(self.path)
         r._held_positions = lambda: (["HELDUSDT"], None)
@@ -537,9 +626,8 @@ class TestBrainUniverseIntegration(_TmpBase):
         self.assertEqual(symbols, ["AAAUSDT", "BBBUSDT", "HELDUSDT"])
 
     def test_held_not_duplicated(self):
-        art = self._artifact(selected=[
-            {"rank": 1, "symbol": "AAAUSDT"},
-            {"rank": 2, "symbol": "BBBUSDT"}])
+        art = self._artifact(universe=[
+            _uni_entry(1, "AAAUSDT"), _uni_entry(2, "BBBUSDT")])
         write_artifact_atomic(self.path, art)
         r = self._runner(self.path)
         r._held_positions = lambda: (["AAAUSDT"], None)

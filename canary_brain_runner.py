@@ -315,11 +315,12 @@ class BrainRunner:
         self.canary_db_path = canary_db_path
         self.account_key = account_key
         self.account_secret = account_secret
-        # AŞAMA 3 (2026-12-11): ayrı tarayıcı servisi (canary_scanner.py /
-        # futures-canary-scanner.timer) dondurulmuş üst-iki artefaktı.
+        # AŞAMA 3 (2026-12-11) + P0 (2026-12-12): ayrı tarayıcı servisi
+        # (canary_scanner.py / futures-canary-scanner.timer) dondurulmuş
+        # TAM EVREN artefaktı (v2 — üst-iki sınırı kaldırıldı).
         # None → eski tam-keşif davranışı (test/replay uyumluluğu);
         # ayarlıysa artefakt GEÇERSİZ/bayatsa yeni aday ÜRETİLMEZ
-        # (fail-closed — "en iyi iki aday" sözleşmesi tarayıcıdan gelir).
+        # (fail-closed — evren sözleşmesi tarayıcıdan gelir).
         self.scanner_artifact_path = scanner_artifact_path
         self.db = BrainDB(db_path)
         self.log_dir = log_dir
@@ -355,14 +356,17 @@ class BrainRunner:
 
     # ---- döngü adımları ------------------------------------------------------
     def _universe(self):
-        """AŞAMA 3 (2026-12-11): evren kaynağı.
+        """Evren kaynağı — P0 DÜZELTME (2026-12-12): TAM EVREN.
 
         1) scanner_artifact_path AYARLIYSA (üretim: CANARY_SCANNER_ARTIFACT):
-           evren = tarayıcının dondurulmuş üst-ikisi ∪ tutulan pozisyon
-           sembolleri (korelasyon/boyutlama gözlemi). Artefakt YOK/bayat/
-           bozuksa → ([], None, red-bilgisi): yeni aday ÜRETİLMEZ
-           (fail-closed), tutulan semboller de işlenemez — koşu kaydı
-           gerekçeyi taşır. 8 sembole sessiz geri dönüş YOK.
+           evren = artefaktın TAM evreni (kapı geçenler VE nedenleriyle
+           işaretlenmiş elenenler — sessiz eleme YOK) ∪ tutulan pozisyon
+           sembolleri (korelasyon/boyutlama gözlemi). Artefakt v2 şeması
+           TAM evreni taşır; sayı sınırı YOK (eski üst-iki sözleşmesi
+           kaldırıldı). Artefakt YOK/bayat/bozuksa/eski şema → ([], None,
+           red-bilgisi): yeni aday ÜRETİLMEZ (fail-closed), tutulan
+           semboller de işlenemez — koşu kaydı gerekçeyi taşır. 8 sembole
+           sessiz geri dönüş YOK.
         2) ayarlı DEĞİLSE: eski tam-keşif davranışı AYNEN (exchangeInfo →
            discover_contracts → eligible_symbols; test/replay uyumluluğu).
         Dönen: (symbols, discovery | None, scanner_info | None).
@@ -373,14 +377,17 @@ class BrainRunner:
                 self.scanner_artifact_path, self._now_ms())
             if art is None:
                 return [], None, {"scanner_red": reason}
-            sel = [c["symbol"] for c in art["selected"]]
+            uni = art["universe"]
+            sym_list = [c["symbol"] for c in uni]
             held, _ = self._held_positions()
-            symbols = list(dict.fromkeys(sel + held))
+            symbols = list(dict.fromkeys(sym_list + held))
             return symbols, None, {
                 "scanner_ok": {
                     "tag": art["integrity_tag"][:12],
                     "generated_at_ms": art["generated_at_ms"],
-                    "selected": sel,
+                    "universe_n": len(uni),
+                    "eligible_n": sum(1 for c in uni if c.get("eligible")),
+                    "universe": sym_list,
                     "stats": art["stats"],
                 }}
         info = self._get("/fapi/v1/exchangeInfo", None, W_EXCHANGE_INFO)
@@ -503,8 +510,8 @@ class BrainRunner:
         cycle_id = self.db.next_cycle_id()
         notes = []
 
-        # 1) evren (AŞAMA 3: tarayıcı artefaktı AYARLIYSA dondurulmuş
-        # üst-iki ∪ tutulan semboller; red → boş evren, fail-closed)
+        # 1) evren (P0 2026-12-12: tarayıcı artefaktı AYARLIYSA dondurulmuş
+        # TAM EVREN ∪ tutulan semboller; red → boş evren, fail-closed)
         symbols, discovery, scanner_info = self._universe()
         if scanner_info and "scanner_red" in scanner_info:
             notes.append(f"tarayıcı artefaktı RED — yeni aday ÜRETİLMEDİ "
@@ -714,6 +721,14 @@ class BrainRunner:
             "rejection_reason_counts": dict(sorted(
                 reason_counts.items(), key=lambda kv: -kv[1])),
             "eliminated_by_reason": eliminated_by_reason,
+            # P0 (2026-12-12) §4: global kalite sıralaması — analiz
+            # edilen TÜM kayıtlar (aday + elenen) tek ortak sıralamada;
+            # ilk 20 yalnızca GÖRÜNTÜLEME çıktısıdır, aday sayısını
+            # sınırlamaz. strategy_engines: bu döngüde her sembolü
+            # değerlendiren mevcut motorların envanteri (§3).
+            "strategy_engines": [MODEL_VERSION],
+            "global_ranking_n": len(records),
+            "global_ranking_top20": global_ranking_top(records),
             # GÖREV 9 §8 (2026-12-02) — tarama gözlemlenebilirliği.
             # Yalnız KAYIT eklenir; API çağrı sayısı DEĞİŞMEZ.
             "scan_started_ms": t_start,
@@ -861,6 +876,49 @@ def cq_model_hold_bars(direction: int) -> float:
     girdisi (canary_brain.CALIBRATION_8SYM tek kaynak)."""
     from canary_brain import CALIBRATION_8SYM
     return CALIBRATION_8SYM[direction]["oos_hold_bars"]
+
+
+# P0 (2026-12-12) §4: global kalite sıralaması — GÖRÜNTÜLEME/sıralama
+# çıktısı. Anahtar, canary_live._brain_candidate_order_key'in dondurulmuş
+# mantığını AYNEN yansıtır (yeni ağırlık/eşik icat EDİLMEZ): (1) eksik
+# metrik → sona; (2) expected_net_return_pct azalan; (3) signal_score
+# azalan; (4) deterministik tie-break (sembol, yön — canary_live'daki
+# decision_id eşdeğeri: aynı döngüde bar/symbol/dir birebir karşılık).
+# Bu sıralama HİÇBİR adayı elemez/sınırlamaz: adayların tamamı brain ve
+# risk akışına aynen iletilir; işlem sayısı sınırını risk kapıları koyar.
+GLOBAL_RANKING_DISPLAY_N = 20
+
+
+def _global_ranking_key(r):
+    exp = r.expected_net_return_pct
+    score = r.signal_score
+    missing = exp is None or score is None
+    return (1 if missing else 0,
+            -(exp if isinstance(exp, (int, float)) else 0.0),
+            -(score if isinstance(score, (int, float)) else 0.0),
+            r.symbol, r.direction)
+
+
+def global_ranking(records):
+    """Analiz edilen TÜM kayıtları (sembol+yön) dondurulmuş sıralama
+    anahtarıyla sıralı döndürür — aday + elenen ayrımı olmaksızın tek
+    ortak sıralama (§4)."""
+    return sorted(records, key=_global_ranking_key)
+
+
+def global_ranking_top(records, n=GLOBAL_RANKING_DISPLAY_N):
+    """Sıralamanın ilk n girişi (yalnızca görüntüleme çıktısı)."""
+    out = []
+    for i, r in enumerate(global_ranking(records)[:n], start=1):
+        out.append({
+            "rank": i, "symbol": r.symbol, "direction": r.direction,
+            "signal_score": r.signal_score,
+            "expected_net_return_pct": r.expected_net_return_pct,
+            "decision": r.decision,
+            "reason": (r.rejection_reasons[0]
+                       if r.rejection_reasons else "PASS"),
+        })
+    return out
 
 
 def serve_next_action(now_ms, last_cycled_data_bar=-1):
