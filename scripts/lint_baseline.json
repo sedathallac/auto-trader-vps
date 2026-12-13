@@ -35,7 +35,6 @@
   "canary_live.py::E265": 1,
   "canary_live.py::E501": 2,
   "canary_live.py::F401": 4,
-  "canary_live.py::F841": 3,
   "canary_research/exit_models/research_exit_models_20261210.py::E114": 2,
   "canary_research/exit_models/research_exit_models_20261210.py::E116": 2,
   "canary_research/exit_models/research_exit_models_20261210.py::E741": 2,

@@ -587,7 +587,10 @@ def main():
     run_id = str(uuid.uuid4())
     now_ms = int(time.time() * 1000)
     ck = Check()
-    keys = run_checks(ck, now_ms)
+    # run_checks yan etkisiyle ck'yı doldurur; döndürdüğü duruş anahtarları
+    # yalnız kendi içindeki baseline-sapma kontrollerinde kullanılır
+    # (2026-12-14 lint taraması: ölü atama kaldırıldı)
+    run_checks(ck, now_ms)
     verdict = ck.verdict
     actions = []
     alert_result = None

@@ -2177,8 +2177,9 @@ class LiveCanary:
                 f"UNIVERSE_SYMBOL_NOT_TRADABLE: {symbol} güncel keşif "
                 "evreninde değil (delist/askıda) — yeni giriş fail-closed "
                 "(BÖLÜM 2; açık pozisyon varsa çıkış/risk yönetimi SÜRER)")
-        # likidasyon kapısı (§6)
-        mark = self.rm._mark(symbol, now_ms)
+        # likidasyon kapısı (§6) — mark okuması rm.check_order CROSS
+        # kapısında yapılır (buradaki ölü atama 2026-12-14 lint taramasıyla
+        # kaldırıldı; liq.verify kendi model verisini kullanır)
         ok, reason = self.liq.verify(symbol)
         if not ok:
             reasons.append(reason)
@@ -4037,7 +4038,6 @@ class LiveCanary:
     def _submit_exit(self, pos_id, qty, reason):
         """Reduce-only MARKET çıkış — yeni idempotent intent (yalnızca
         DOĞRULANMIŞ kalan miktar için). Körlemesine tekrar POST edilmez."""
-        now = self._now()
         pos = self.rm._pos(pos_id)
         symbol, direction = pos["symbol"], pos["direction"]
         side = "SELL" if direction > 0 else "BUY"
@@ -4948,7 +4948,6 @@ class LiveCanary:
     def run_halt_sequence(self):
         """-10 USDT HALT zinciri. Her risk tick ilerler; restart güvenli
         (durum kalıcı). Bilinmeyen emir/pozisyon varsa HALT DEVAM EDER."""
-        now = self._now()
         state = self.halt_state
         halted = self.rm.status == STATUS_HALTED
         if state == HALT_ACTIVE:
