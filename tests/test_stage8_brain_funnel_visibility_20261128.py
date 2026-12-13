@@ -99,7 +99,10 @@ class TestFunnelEliminationVisibility(BrainFunnelVisibilityBase):
         r._klines_closed = _kl
         return r
 
-    # 1) gate elenen semboller neden-prefix'iyle funnel'da görünür
+    # 1) elenen/engellenen semboller neden-prefix'iyle funnel'da görünür.
+    #    P0-B (2026-12-13): spread (BBB) ve likidite (CCC) artık ANALİZİ
+    #    engellemez — skorlanır ve execution_blocked_by_reason'da görünür;
+    #    yalnız veri bütünlüğü (FFF stale) eliminated_by_reason'da kalır.
     def test_gate_rejected_symbols_with_reasons(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = self._setup(tmp)
@@ -108,10 +111,13 @@ class TestFunnelEliminationVisibility(BrainFunnelVisibilityBase):
             finally:
                 r.db.close()
             elim = summary["funnel"]["eliminated_by_reason"]
-            self.assertIn(BR_SPREAD_TOO_WIDE, elim)
-            self.assertIn("BBBUSDT", elim[BR_SPREAD_TOO_WIDE])
-            self.assertIn(BR_ILLIQUID_24H, elim)
-            self.assertIn("CCCUSDT", elim[BR_ILLIQUID_24H])
+            self.assertNotIn(BR_SPREAD_TOO_WIDE, elim)   # erken eleme YOK
+            self.assertNotIn(BR_ILLIQUID_24H, elim)      # erken eleme YOK
+            blocked = summary["funnel"]["execution_blocked_by_reason"]
+            self.assertIn(BR_SPREAD_TOO_WIDE, blocked)
+            self.assertIn("BBBUSDT", blocked[BR_SPREAD_TOO_WIDE])
+            self.assertIn(BR_ILLIQUID_24H, blocked)
+            self.assertIn("CCCUSDT", blocked[BR_ILLIQUID_24H])
             self.assertIn(BR_STALE_MARKET_DATA, elim)
             self.assertIn("FFFUSDT", elim[BR_STALE_MARKET_DATA])
 
@@ -151,7 +157,7 @@ class TestFunnelEliminationVisibility(BrainFunnelVisibilityBase):
             for syms in elim.values():
                 self.assertNotIn("AAAUSDT", syms)
 
-    # 5) REGRESYON — mevcut funnel sayıları ve kayıtlar DEĞİŞMEZ
+    # 5) REGRESYON — funnel sayıları (P0-B v3 semantiği: BBB/CCC skorlanır)
     def test_funnel_counts_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = self._setup(tmp)
@@ -163,11 +169,16 @@ class TestFunnelEliminationVisibility(BrainFunnelVisibilityBase):
                 r.db.close()
             f = summary["funnel"]
             self.assertEqual(f["universe_eligible"], 6)
-            self.assertEqual(f["liquid"], 3)          # AAA/DDD/EEE
-            self.assertEqual(f["kline_errors"], 1)    # EEE
-            self.assertEqual(f["history_warm"], 1)    # AAA
-            self.assertEqual(f["records"], 2)         # AAA iki yön
-            self.assertEqual(n, 2)                    # eleme kayıt üretMEZ
+            self.assertEqual(f["analysis_universe"], 5)   # FFF stale hariç
+            self.assertEqual(f["liquid"], 3)              # AAA/DDD/EEE
+            self.assertEqual(f["kline_errors"], 1)        # EEE
+            self.assertEqual(f["history_warm"], 3)        # AAA/BBB/CCC
+            self.assertEqual(f["scored_symbols"], 3)
+            self.assertEqual(f["execution_eligible"], 1)  # AAA
+            self.assertEqual(f["scored_execution_blocked"], 2)  # BBB/CCC
+            self.assertEqual(f["data_insufficient"], 3)   # DDD/EEE/FFF
+            self.assertEqual(f["records"], 6)             # 3 sembol × 2 yön
+            self.assertEqual(n, 6)                        # engelliler DE kayıt
 
     # 6) tamamen temiz tek sembol — boş eleme sözlüğü
     def test_clean_run_empty_eliminated(self):

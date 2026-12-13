@@ -1,15 +1,17 @@
 """test_scanner_20261211.py — AŞAMA 3: full futures evreni tarayıcı.
 
-Kapsam (operatör talimatı v2 AŞAMA 3 + P0 2026-12-12 tam evren):
-  - SAF tarama katmanı: keşif→kapılar (likidite/spread/funding/tazelik),
-    borsa filtreleri + stop kurulabilirliği (parse_symbol_filters),
-    aşırı funding eleme, maliyet kanıtı (roundtrip_cost_pct).
+Kapsam (operatör talimatı v2 AŞAMA 3 + P0 2026-12-12 tam evren +
+P0-B 2026-12-13 analiz/execution ayrımı):
+  - SAF tarama katmanı: keşif→İKİ AYRI kapı (P0-B): veri bütünlüğü/
+    tazelik (analiz engeli) ve likidite/spread/funding/filtre
+    (execution engeli — analiz engeli DEĞİLDİR).
   - Dönürülmüş sıralama + TAM EVREN seçimi (P0 2026-12-12): üst-iki
     sınırı KALDIRILDI — kapı geçen TÜM semboller + elenen kayıtlar
     (neden listesiyle; sessiz eleme YOK) artefakta girer.
-  - Artefakt sözleşmesi (v2): atomik yazım, şema, integrity_tag (tahrif
-    RED), bayatlık (load_valid_artifact fail-closed), eligible/reasons
-    tutarlılık kuralları, v1 artefakt RED.
+  - Artefakt sözleşmesi (v3): atomik yazım, şema, integrity_tag (tahrif
+    RED), bayatlık (load_valid_artifact fail-closed), analysis/
+    execution_eligible/status + ayrı neden listeleri tutarlılık
+    kuralları, v1/v2 artefakt RED (senkron deploy).
   - 429/418 geri çekilme: artefakt ÜZERİNE YAZILMAZ.
   - Beyin entegrasyonu: artefakt geçerli → evren = TAM EVREN ∪ tutulan;
     RED → yeni aday YOK (fail-closed); path YOK → eski davranış.
@@ -79,7 +81,7 @@ def _snapshot_set(symbols_spec, now_ms=NOW):
 
 
 class TestScanUniverse(unittest.TestCase):
-    """SAF tarama: kapılar, filtreler, eleme nedenleri, maliyet kanıtı."""
+    """SAF tarama: İKİ AYRI kapı (P0-B), filtreler, nedenler, maliyet."""
 
     def _scan(self, spec, **kw):
         info, t, b, p = _snapshot_set(spec)
@@ -89,54 +91,75 @@ class TestScanUniverse(unittest.TestCase):
         res = self._scan([("AAAUSDT", 50e6, 0.02, 0.0001)])
         rows = {r["symbol"]: r for r in res["rows"]}
         r = rows["AAAUSDT"]
-        self.assertTrue(r["eligible"])
-        self.assertEqual(r["reasons"], ())
+        self.assertTrue(r["analysis"])
+        self.assertTrue(r["execution_eligible"])
+        self.assertEqual(r["status"], "EXECUTION_ELIGIBLE")
+        self.assertEqual(r["data_reasons"], ())
+        self.assertEqual(r["execution_reasons"], ())
         self.assertIsNotNone(r["tick_size"])
         self.assertIsNotNone(r["roundtrip_cost_pct"])
         self.assertEqual(res["stats"]["filter_pass"], 1)
+        self.assertEqual(res["stats"]["execution_eligible_n"], 1)
         self.assertEqual(res["stats"]["universe_eligible"], 1)
 
-    def test_liquidity_filter(self):
+    def test_liquidity_is_execution_block_not_analysis(self):
+        """P0-B: düşük likidite analiz engeli DEĞİLDİR — sembol analiz
+        evreninde KALIR (skor beyinde üretilecek), yalnız execution
+        engellenir (SCORED_EXECUTION_BLOCKED)."""
         res = self._scan([("AAAUSDT", 1e6, 0.02, 0.0001)])
         r = res["rows"][0]
-        self.assertFalse(r["eligible"])
+        self.assertTrue(r["analysis"])
+        self.assertFalse(r["execution_eligible"])
+        self.assertEqual(r["status"], "SCORED_EXECUTION_BLOCKED")
+        self.assertEqual(r["data_reasons"], ())
         self.assertTrue(any("BR_ILLIQUID_24H" in x
-                            for x in r["reasons"]))
-        self.assertIn("BR_ILLIQUID_24H",
-                      res["stats"]["eliminated_by_reason"])
+                            for x in r["execution_reasons"]))
+        self.assertNotIn("BR_ILLIQUID_24H",
+                         res["stats"]["eliminated_by_reason"])
+        self.assertEqual(res["stats"]["scored_execution_blocked_n"], 1)
+        self.assertEqual(res["stats"]["analysis_universe"], 1)
 
-    def test_spread_filter(self):
+    def test_spread_is_execution_block_not_analysis(self):
+        """P0-B: geniş spread analiz engeli DEĞİLDİR."""
         res = self._scan([("AAAUSDT", 50e6, 0.5, 0.0001)])
-        self.assertFalse(res["rows"][0]["eligible"])
+        r = res["rows"][0]
+        self.assertTrue(r["analysis"])
+        self.assertEqual(r["status"], "SCORED_EXECUTION_BLOCKED")
         self.assertTrue(any("BR_SPREAD_TOO_WIDE" in x
-                            for x in res["rows"][0]["reasons"]))
+                            for x in r["execution_reasons"]))
 
-    def test_freshness_filter(self):
+    def test_freshness_is_data_insufficient(self):
+        """Veri bayatlığı VERİ sorunu → DATA_INSUFFICIENT (skor YOK)."""
         info, t, b, p = _snapshot_set([("AAAUSDT", 50e6, 0.02, 0.0001)],
                                       now_ms=NOW - 10 * 60 * 1000)
         res = scan_universe(info, t, b, p, now_ms=NOW,
                             market_max_age_ms=120_000)
-        self.assertFalse(res["rows"][0]["eligible"])
+        r = res["rows"][0]
+        self.assertFalse(r["analysis"])
+        self.assertEqual(r["status"], "DATA_INSUFFICIENT")
         self.assertTrue(any("BR_STALE_MARKET_DATA" in x
-                            for x in res["rows"][0]["reasons"]))
+                            for x in r["data_reasons"]))
+        self.assertEqual(res["stats"]["data_insufficient_n"], 1)
 
-    def test_extreme_funding_scanner_elimination(self):
-        """|rate| > eşik → tarayıcı-özel eleme (sinyal katmanı değişmez;
-        gate'in finite kontrolü üstünde ayrı bir kural)."""
+    def test_extreme_funding_is_execution_block(self):
+        """|rate| > eşik → execution engeli (P0-B: analiz engeli DEĞİL;
+        sinyal katmanı değişmez; skor üretilir, emir öncesi engellenir)."""
         res = self._scan([("AAAUSDT", 50e6, 0.02, 0.05)])
         r = res["rows"][0]
-        self.assertFalse(r["eligible"])
+        self.assertTrue(r["analysis"])
+        self.assertEqual(r["status"], "SCORED_EXECUTION_BLOCKED")
         self.assertTrue(any(x.startswith("SC_FUNDING_EXTREME")
-                            for x in r["reasons"]))
-        self.assertIn("SC_FUNDING_EXTREME",
-                      res["stats"]["eliminated_by_reason"])
+                            for x in r["execution_reasons"]))
+        self.assertNotIn("SC_FUNDING_EXTREME",
+                         res["stats"]["eliminated_by_reason"])
 
-    def test_normal_funding_not_eliminated(self):
+    def test_normal_funding_not_blocked(self):
         res = self._scan([("AAAUSDT", 50e6, 0.02, 0.0001)])
-        self.assertTrue(res["rows"][0]["eligible"])
+        self.assertEqual(res["rows"][0]["status"], "EXECUTION_ELIGIBLE")
 
-    def test_missing_price_lot_filters(self):
-        """PRICE_FILTER/LOT_SIZE eksik → stop kurulabilirliği YOK → eleme."""
+    def test_missing_price_lot_filters_is_execution_block(self):
+        """PRICE_FILTER/LOT_SIZE eksik → stop kurulabilirliği YOK →
+        execution engeli (P0-B: analiz engeli DEĞİL)."""
         row = _sym_row("AAAUSDT")
         row["filters"] = [row["filters"][0]]      # LOT_SIZE yok
         info = _exchange_info([row])
@@ -144,9 +167,11 @@ class TestScanUniverse(unittest.TestCase):
         b = [_book("AAAUSDT", 0.02)]
         p = [_premium("AAAUSDT", 0.0001, NOW)]
         res = scan_universe(info, t, b, p, now_ms=NOW)
-        self.assertFalse(res["rows"][0]["eligible"])
+        r = res["rows"][0]
+        self.assertTrue(r["analysis"])
+        self.assertEqual(r["status"], "SCORED_EXECUTION_BLOCKED")
         self.assertTrue(any(x.startswith("SC_FILTERS")
-                            for x in res["rows"][0]["reasons"]))
+                            for x in r["execution_reasons"]))
 
     def test_invalid_tick_step_values(self):
         row = _sym_row("AAAUSDT")
@@ -156,9 +181,11 @@ class TestScanUniverse(unittest.TestCase):
         b = [_book("AAAUSDT", 0.02)]
         p = [_premium("AAAUSDT", 0.0001, NOW)]
         res = scan_universe(info, t, b, p, now_ms=NOW)
-        self.assertFalse(res["rows"][0]["eligible"])
+        r = res["rows"][0]
+        self.assertTrue(r["analysis"])
+        self.assertEqual(r["status"], "SCORED_EXECUTION_BLOCKED")
         self.assertTrue(any(x == "SC_FILTERS_INVALID"
-                            for x in res["rows"][0]["reasons"]))
+                            for x in r["execution_reasons"]))
 
     def test_non_perpetual_excluded_from_universe(self):
         row = _sym_row("QQQUSDT")
@@ -170,11 +197,15 @@ class TestScanUniverse(unittest.TestCase):
         res = scan_universe(info, t, b, p, now_ms=NOW)
         self.assertEqual([r["symbol"] for r in res["rows"]],
                          ["AAAUSDT"])
+        # INELIGIBLE_CONTRACT sayımı (operatör kabul kriteri)
+        self.assertEqual(res["stats"]["ineligible_contract"], 1)
 
     def test_missing_market_data_fail_closed(self):
         info = _exchange_info([_sym_row("AAAUSDT")])
         res = scan_universe(info, [], [], [], now_ms=NOW)
-        self.assertFalse(res["rows"][0]["eligible"])
+        r = res["rows"][0]
+        self.assertFalse(r["analysis"])
+        self.assertEqual(r["status"], "DATA_INSUFFICIENT")
         self.assertIn("BR_STALE_MARKET_DATA",
                       res["stats"]["eliminated_by_reason"])
 
@@ -221,11 +252,14 @@ class TestRankAndSelect(unittest.TestCase):
         b = [r["symbol"] for r in rank_rows(list(reversed(rows)))]
         self.assertEqual(a, b)
 
-    def test_rank_excludes_ineligible(self):
+    def test_rank_includes_execution_blocked(self):
+        """P0-B: execution engelli (düşük likidite) sembol DE sıralanır —
+        sıralama ANALİZ evreninin tamamını kapsar."""
         rows = self._rows([("AAAUSDT", 50e6, 0.02, 0.0001),
                            ("ILLUSDT", 1e6, 0.02, 0.0001)])
         ranked = rank_rows(rows)
-        self.assertEqual([r["symbol"] for r in ranked], ["AAAUSDT"])
+        self.assertEqual([r["symbol"] for r in ranked],
+                         ["AAAUSDT", "ILLUSDT"])
 
     def test_select_universe_no_cap(self):
         """P0: üst-iki sınırı YOK — 5 kapı-geçen sembolün TAMAMI girer."""
@@ -235,46 +269,78 @@ class TestRankAndSelect(unittest.TestCase):
         self.assertEqual(len(uni), 5)
         self.assertEqual([c["rank"] for c in uni], [1, 2, 3, 4, 5])
         self.assertEqual(uni[0]["symbol"], "S0USDT")
-        self.assertTrue(all(c["eligible"] for c in uni))
+        self.assertTrue(all(c["status"] == "EXECUTION_ELIGIBLE"
+                            for c in uni))
 
-    def test_select_universe_keeps_ineligible_with_reasons(self):
-        """Elenen sembol SİLİNMEZ — eligible=False + neden listesiyle
-        artefakta kalır (sessiz eleme YOK)."""
+    def test_select_universe_keeps_blocked_with_reasons(self):
+        """P0-B: execution engelli sembol SİLİNMEZ — analiz evreninde
+        kalır, execution neden listesiyle artefakta girer (sessiz eleme
+        YOK); sıralamaya DAHİL edilir (skorlanacak)."""
         rows = self._rows([("AAAUSDT", 50e6, 0.02, 0.0001),
                            ("ILLUSDT", 1e6, 0.02, 0.0001)])
         uni = select_universe(rows)
         self.assertEqual([c["symbol"] for c in uni],
                          ["AAAUSDT", "ILLUSDT"])
         ill = uni[1]
-        self.assertFalse(ill["eligible"])
-        self.assertTrue(ill["reasons"])
-        self.assertTrue(any("BR_ILLIQUID_24H" in x for x in ill["reasons"]))
+        self.assertTrue(ill["analysis"])
+        self.assertFalse(ill["execution_eligible"])
+        self.assertEqual(ill["status"], "SCORED_EXECUTION_BLOCKED")
+        self.assertTrue(ill["execution_reasons"])
+        self.assertTrue(any("BR_ILLIQUID_24H" in x
+                            for x in ill["execution_reasons"]))
 
-    def test_select_universe_ineligible_sorted_after_eligible(self):
-        """Kapı geçenler dondurulmuş sıralamayla önde; elenenler sembol
-        sırasıyla arkada."""
+    def test_select_universe_order_ok_blocked_datainsufficient(self):
+        """P0-B sırası: EXECUTION_ELIGIBLE (dondurulmuş sıralama) →
+        SCORED_EXECUTION_BLOCKED (dondurulmuş sıralama) →
+        DATA_INSUFFICIENT (sembol sırası)."""
         rows = self._rows([("AAAUSDT", 10e6, 0.02, 0.0001),
                            ("BBBUSDT", 50e6, 0.02, 0.0001),
                            ("ZILLUSDT", 1e6, 0.02, 0.0001),
                            ("AILLUSDT", 2e6, 0.02, 0.0001)])
+        # STALEUSDT: bayat veri → DATA_INSUFFICIENT (ayrı taranır)
+        info, t, b, p = _snapshot_set(
+            [("STALEUSDT", 50e6, 0.02, 0.0001)], now_ms=NOW - 10 * 60_000)
+        stale_res = scan_universe(info, t, b, p, now_ms=NOW,
+                                  market_max_age_ms=120_000)
+        rows = rows + stale_res["rows"]
         uni = select_universe(rows)
         self.assertEqual([c["symbol"] for c in uni],
-                         ["BBBUSDT", "AAAUSDT", "AILLUSDT", "ZILLUSDT"])
+                         ["BBBUSDT", "AAAUSDT", "AILLUSDT", "ZILLUSDT",
+                          "STALEUSDT"])
+        self.assertEqual(uni[4]["status"], "DATA_INSUFFICIENT")
 
     def test_selected_carries_cost_and_filter_evidence(self):
         rows = self._rows([("AAAUSDT", 50e6, 0.02, 0.0001)])
         c = select_universe(rows)[0]
         for k in ("symbol", "quote_volume_24h", "spread_pct",
                   "last_funding_rate", "price", "tick_size", "step_size",
-                  "roundtrip_cost_pct", "eligible", "reasons"):
+                  "roundtrip_cost_pct", "analysis", "execution_eligible",
+                  "status", "data_reasons", "execution_reasons"):
             self.assertIn(k, c)
         self.assertIsNotNone(c["roundtrip_cost_pct"])
 
 
-def _uni_entry(rank, symbol, eligible=True, reasons=None):
-    """v2 universe girdisi (eligible/reasons kuralları dahil)."""
-    return {"rank": rank, "symbol": symbol, "eligible": eligible,
-            "reasons": list(reasons or [])}
+def _uni_entry(rank, symbol, status="EXECUTION_ELIGIBLE",
+               data_reasons=None, execution_reasons=None):
+    """v3 universe girdisi (analysis/execution_eligible/status kuralları
+    dahil — bayraklar status'tan TÜRETİLİR, tutarlılık korunur)."""
+    if status == "EXECUTION_ELIGIBLE":
+        analysis, exec_elig = True, True
+        data_reasons, execution_reasons = [], []
+    elif status == "SCORED_EXECUTION_BLOCKED":
+        analysis, exec_elig = True, False
+        data_reasons = []
+        execution_reasons = list(execution_reasons or
+                                 ["BR_ILLIQUID_24H:qv=1000000<5000000"])
+    else:                                   # DATA_INSUFFICIENT
+        analysis, exec_elig = False, False
+        execution_reasons = []
+        data_reasons = list(data_reasons or
+                            ["BR_STALE_MARKET_DATA:missing=24hr"])
+    return {"rank": rank, "symbol": symbol, "analysis": analysis,
+            "execution_eligible": exec_elig, "status": status,
+            "data_reasons": data_reasons,
+            "execution_reasons": execution_reasons}
 
 
 class _TmpBase(unittest.TestCase):
@@ -363,8 +429,10 @@ class TestArtifact(_TmpBase):
     def test_schema_rejects_bad_rank(self):
         with self.assertRaises(ValueError):
             validate_artifact(self._artifact(universe=[
-                {"rank": 2, "symbol": "A", "eligible": True,
-                 "reasons": []}]))
+                {"rank": 2, "symbol": "A", "analysis": True,
+                 "execution_eligible": True,
+                 "status": "EXECUTION_ELIGIBLE",
+                 "data_reasons": [], "execution_reasons": []}]))
 
     def test_schema_rejects_duplicate_symbol(self):
         with self.assertRaises(ValueError):
@@ -372,22 +440,56 @@ class TestArtifact(_TmpBase):
                 _uni_entry(1, "A"), _uni_entry(2, "A")]))
 
     def test_schema_rejects_eligible_with_reasons(self):
-        """Eligible kayıt ret nedeni taşıyamaz (çelişki)."""
+        """EXECUTION_ELIGIBLE kayıt neden taşıyamaz (çelişki)."""
         with self.assertRaises(ValueError):
             validate_artifact(self._artifact(universe=[
-                _uni_entry(1, "A", eligible=True,
-                           reasons=["BR_ILLIQUID_24H"])]))
+                {"rank": 1, "symbol": "A", "analysis": True,
+                 "execution_eligible": True,
+                 "status": "EXECUTION_ELIGIBLE",
+                 "data_reasons": [], "execution_reasons": ["X"]}]))
 
-    def test_schema_rejects_ineligible_without_reasons(self):
-        """Elenen kayıt neden ZORUNLU (sessiz eleme YOK)."""
+    def test_schema_rejects_datainsufficient_without_reasons(self):
+        """DATA_INSUFFICIENT kayıt veri nedeni ZORUNLU (sessiz eleme
+        YOK; eksik veri sahte skor olarak değerlendirilMEZ)."""
         with self.assertRaises(ValueError):
             validate_artifact(self._artifact(universe=[
-                _uni_entry(1, "A", eligible=False, reasons=[])]))
+                {"rank": 1, "symbol": "A", "analysis": False,
+                 "execution_eligible": False,
+                 "status": "DATA_INSUFFICIENT",
+                 "data_reasons": [], "execution_reasons": []}]))
 
-    def test_schema_rejects_missing_eligible_flag(self):
+    def test_schema_rejects_blocked_without_exec_reasons(self):
+        """SCORED_EXECUTION_BLOCKED kayıt execution nedeni ZORUNLU."""
         with self.assertRaises(ValueError):
             validate_artifact(self._artifact(universe=[
-                {"rank": 1, "symbol": "A", "reasons": []}]))
+                {"rank": 1, "symbol": "A", "analysis": True,
+                 "execution_eligible": False,
+                 "status": "SCORED_EXECUTION_BLOCKED",
+                 "data_reasons": [], "execution_reasons": []}]))
+
+    def test_schema_rejects_status_flag_contradiction(self):
+        """status ile bayraklar çelişirse RED (fail-closed)."""
+        with self.assertRaises(ValueError):
+            validate_artifact(self._artifact(universe=[
+                {"rank": 1, "symbol": "A", "analysis": True,
+                 "execution_eligible": True,
+                 "status": "DATA_INSUFFICIENT",
+                 "data_reasons": ["BR_STALE_MARKET_DATA:x"],
+                 "execution_reasons": []}]))
+
+    def test_schema_rejects_unknown_status(self):
+        with self.assertRaises(ValueError):
+            validate_artifact(self._artifact(universe=[
+                {"rank": 1, "symbol": "A", "analysis": True,
+                 "execution_eligible": True, "status": "MAYBE",
+                 "data_reasons": [], "execution_reasons": []}]))
+
+    def test_schema_rejects_missing_status(self):
+        with self.assertRaises(ValueError):
+            validate_artifact(self._artifact(universe=[
+                {"rank": 1, "symbol": "A", "analysis": True,
+                 "execution_eligible": True,
+                 "data_reasons": [], "execution_reasons": []}]))
 
     def test_schema_rejects_missing_fields(self):
         art = self._artifact()
@@ -412,6 +514,22 @@ class TestArtifact(_TmpBase):
         v1["integrity_tag"] = "0" * 64
         with open(self.path, "w") as f:
             json.dump(v1, f)
+        got, reason = load_valid_artifact(self.path, now_ms=NOW + 1000)
+        self.assertIsNone(got)
+        self.assertIn("şema", reason)
+
+    def test_v2_artifact_rejected_fail_closed(self):
+        """v2 ('eligible' alanlı, P0) artefakt RED — P0-B v3 sözleşmesi
+        ile SENKRON deploy (eski biçim sessizce işlenmez)."""
+        art = self._artifact(universe=[_uni_entry(1, "AAAUSDT")])
+        v2 = {k: v for k, v in art.items() if k != "universe"}
+        v2["schema_version"] = 2
+        v2["universe"] = [{"rank": 1, "symbol": "AAAUSDT",
+                           "eligible": True, "reasons": []}]
+        del v2["integrity_tag"]
+        v2["integrity_tag"] = "0" * 64
+        with open(self.path, "w") as f:
+            json.dump(v2, f)
         got, reason = load_valid_artifact(self.path, now_ms=NOW + 1000)
         self.assertIsNone(got)
         self.assertIn("şema", reason)
@@ -487,7 +605,8 @@ class TestBackoffAndRunScan(_TmpBase):
         # P0: TAM evren — 3 kapı-geçen sembolün TAMAMI (üst-iki DEĞİL)
         self.assertEqual([c["symbol"] for c in art["universe"]],
                          ["AAAUSDT", "BBBUSDT", "CCCUSDT"])
-        self.assertTrue(all(c["eligible"] for c in art["universe"]))
+        self.assertTrue(all(c["status"] == "EXECUTION_ELIGIBLE"
+                            for c in art["universe"]))
         got, reason = load_valid_artifact(self.path, now_ms=NOW + 1000)
         self.assertIsNone(reason)
         self.assertEqual(len(got["universe"]), 3)
@@ -505,10 +624,13 @@ class TestBackoffAndRunScan(_TmpBase):
         self.assertEqual(rc, EXIT_OK)
         uni = {c["symbol"]: c for c in art["universe"]}
         self.assertEqual(len(uni), 2)      # elenen sembol SİLİNMEDİ
-        self.assertTrue(uni["AAAUSDT"]["eligible"])
-        self.assertFalse(uni["ILLUSDT"]["eligible"])
+        self.assertEqual(uni["AAAUSDT"]["status"], "EXECUTION_ELIGIBLE")
+        # P0-B: düşük likidite ANALİZİ engellemez — sembol skorlanır,
+        # yalnız execution aşamasında engellenir
+        self.assertEqual(uni["ILLUSDT"]["status"], "SCORED_EXECUTION_BLOCKED")
+        self.assertTrue(uni["ILLUSDT"]["analysis"])
         self.assertTrue(any("BR_ILLIQUID_24H" in x
-                            for x in uni["ILLUSDT"]["reasons"]))
+                            for x in uni["ILLUSDT"]["execution_reasons"]))
 
 
 class TestBrainUniverseIntegration(_TmpBase):
@@ -537,13 +659,14 @@ class TestBrainUniverseIntegration(_TmpBase):
         return r
 
     def test_valid_artifact_universe_is_full(self):
-        """P0: TAM evren — artefakt TÜM sembolleri beyne taşır (elinen
-        dahil; brain kendi kapılarıyla yeniden değerlendirir)."""
+        """P0: TAM evren — artefakt TÜM sembolleri beyne taşır (execution
+        engelli dahil; brain kendi kapılarıyla yeniden değerlendirir).
+        P0-B: engelli sembolün execution nedenleri beyne TAŞINIR
+        (skoru değil yalnız emir öncesini etkiler)."""
         art = self._artifact(universe=[
             _uni_entry(1, "AAAUSDT"), _uni_entry(2, "BBBUSDT"),
-            _uni_entry(3, "CCCUSDT"), _uni_entry(4, "ILLUSDT",
-                                                 eligible=False,
-                                                 reasons=["BR_ILLIQUID_24H"])])
+            _uni_entry(3, "CCCUSDT"),
+            _uni_entry(4, "ILLUSDT", status="SCORED_EXECUTION_BLOCKED")])
         write_artifact_atomic(self.path, art)
         r = self._runner(self.path)
         symbols, discovery, info = r._universe()
@@ -553,6 +676,10 @@ class TestBrainUniverseIntegration(_TmpBase):
         self.assertIn("scanner_ok", info)
         self.assertEqual(info["scanner_ok"]["universe_n"], 4)
         self.assertEqual(info["scanner_ok"]["eligible_n"], 3)
+        self.assertEqual(info["scanner_ok"]["analysis_n"], 4)
+        aer = info["scanner_ok"]["artifact_exec_reasons"]
+        self.assertTrue(any("BR_ILLIQUID_24H" in x for x in aer["ILLUSDT"]))
+        self.assertEqual(aer["AAAUSDT"], [])
         self.assertEqual(r._net_calls, [])
 
     def test_stale_artifact_fail_closed_no_candidates(self):

@@ -124,12 +124,16 @@ class TestKanit1FullUniverseReachesBrain(unittest.TestCase):
         self.assertEqual(rc, EXIT_OK)
         # TAM evren: 8 sembolün TAMAMI (5 eligible + 1 elenen + BTC/ETH)
         self.assertEqual(len(art["universe"]), 8)
-        eligible = [c["symbol"] for c in art["universe"] if c["eligible"]]
-        ineligible = [c for c in art["universe"] if not c["eligible"]]
+        eligible = [c["symbol"] for c in art["universe"]
+                    if c["status"] == "EXECUTION_ELIGIBLE"]
+        blocked = [c for c in art["universe"]
+                   if c["status"] == "SCORED_EXECUTION_BLOCKED"]
         self.assertEqual(len(eligible), 7)      # üst-iki DEĞİL — TAMAMI
-        self.assertEqual(len(ineligible), 1)
-        self.assertEqual(ineligible[0]["symbol"], "ILLUSDT")
-        self.assertTrue(ineligible[0]["reasons"])   # sessiz eleme YOK
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["symbol"], "ILLUSDT")
+        # P0-B: düşük likidite analizi DEĞİL yalnız execution'u engeller
+        self.assertTrue(blocked[0]["analysis"])
+        self.assertTrue(blocked[0]["execution_reasons"])  # sessiz eleme YOK
 
     def test_brain_receives_all_symbols(self):
         """Beyin _universe() TAM evreni alır — 8 sembolün TAMAMI beyin

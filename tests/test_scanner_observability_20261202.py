@@ -154,10 +154,12 @@ class TestErrorAndDataQualityCounts(ScannerObservabilityBase):
     def test_quality_and_signal_scored_counts(self):
         summary, _ = self._cycle()
         f = summary["funnel"]
-        # yalnız AAA warm → feature hesap 1 sembolde başarılı
-        self.assertEqual(f["quality_computed_symbols"], 1)
-        self.assertEqual(f["signal_scored_symbols"], 1)
-        self.assertEqual(f["history_warm"], 1)
+        # P0-B (2026-12-13): BBB (spread) ve CCC (hacim) erken elenmediği
+        # için feature/skor hesabı onlarda DA çalışır → AAA+BBB+CCC = 3
+        # (DDD/FFF unwarm; EEE kline hatası)
+        self.assertEqual(f["quality_computed_symbols"], 3)
+        self.assertEqual(f["signal_scored_symbols"], 3)
+        self.assertEqual(f["history_warm"], 3)
 
 
 class TestNoExtraApiCalls(ScannerObservabilityBase):
