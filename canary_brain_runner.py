@@ -52,10 +52,13 @@ import requests
 
 from contract_discovery import (discover_contracts, LIVE_ELIGIBLE,
                                 VENUE_FAPI)
-from canary_brain import (BrainScanner, gate_market_data,
+from canary_brain import (BrainScanner,
+                          gate_market_data_integrity,
+                          gate_execution_reasons,
                           eligible_symbols, cycle_decision,
                           DECISION_CANDIDATE, DECISION_REJECTED,
                           BR_STALE_MARKET_DATA,
+                          EXECUTION_STATUS_ELIGIBLE,
                           roundtrip_cost_pct,
                           calibration_confidence, MODEL_VERSION)
 from canary_brain_sizing import SizingBrain
@@ -315,11 +318,12 @@ class BrainRunner:
         self.canary_db_path = canary_db_path
         self.account_key = account_key
         self.account_secret = account_secret
-        # AŞAMA 3 (2026-12-11): ayrı tarayıcı servisi (canary_scanner.py /
-        # futures-canary-scanner.timer) dondurulmuş üst-iki artefaktı.
+        # AŞAMA 3 (2026-12-11) + P0 (2026-12-12): ayrı tarayıcı servisi
+        # (canary_scanner.py / futures-canary-scanner.timer) dondurulmuş
+        # TAM EVREN artefaktı (v2 — üst-iki sınırı kaldırıldı).
         # None → eski tam-keşif davranışı (test/replay uyumluluğu);
         # ayarlıysa artefakt GEÇERSİZ/bayatsa yeni aday ÜRETİLMEZ
-        # (fail-closed — "en iyi iki aday" sözleşmesi tarayıcıdan gelir).
+        # (fail-closed — evren sözleşmesi tarayıcıdan gelir).
         self.scanner_artifact_path = scanner_artifact_path
         self.db = BrainDB(db_path)
         self.log_dir = log_dir
@@ -355,14 +359,21 @@ class BrainRunner:
 
     # ---- döngü adımları ------------------------------------------------------
     def _universe(self):
-        """AŞAMA 3 (2026-12-11): evren kaynağı.
+        """Evren kaynağı — P0-B (2026-12-13): TAM EVREN, analiz/execution AYRI.
 
         1) scanner_artifact_path AYARLIYSA (üretim: CANARY_SCANNER_ARTIFACT):
-           evren = tarayıcının dondurulmuş üst-ikisi ∪ tutulan pozisyon
-           sembolleri (korelasyon/boyutlama gözlemi). Artefakt YOK/bayat/
-           bozuksa → ([], None, red-bilgisi): yeni aday ÜRETİLMEZ
-           (fail-closed), tutulan semboller de işlenemez — koşu kaydı
-           gerekçeyi taşır. 8 sembole sessiz geri dönüş YOK.
+           evren = artefaktın TAM evreni (v3: her kayıt analysis /
+           execution_eligible / status + AYRI neden listeleri taşır) ∪
+           tutulan pozisyon sembolleri (korelasyon/boyutlama gözlemi).
+           Sayı sınırı YOK. ANALİZ evreninin TAMAMI (analysis=True —
+           execution engelliler DAHİL) işlenir ve skorlanır; tarayıcının
+           execution nedenleri (SC_FILTERS_*/SC_FUNDING_EXTREME) sembol
+           başına scanner_ok.artifact_exec_reasons içinde run_cycle'a
+           taşınır — bunlar skoru DEĞİL, yalnız emir öncesini etkiler.
+           Artefakt YOK/bayat/bozuksa/eski şema → ([], None, red-bilgisi):
+           yeni aday ÜRETİLMEZ (fail-closed), tutulan semboller de
+           işlenemez — koşu kaydı gerekçeyi taşır. 8 sembole sessiz
+           geri dönüş YOK.
         2) ayarlı DEĞİLSE: eski tam-keşif davranışı AYNEN (exchangeInfo →
            discover_contracts → eligible_symbols; test/replay uyumluluğu).
         Dönen: (symbols, discovery | None, scanner_info | None).
@@ -373,14 +384,26 @@ class BrainRunner:
                 self.scanner_artifact_path, self._now_ms())
             if art is None:
                 return [], None, {"scanner_red": reason}
-            sel = [c["symbol"] for c in art["selected"]]
+            uni = art["universe"]
+            sym_list = [c["symbol"] for c in uni]
             held, _ = self._held_positions()
-            symbols = list(dict.fromkeys(sel + held))
+            symbols = list(dict.fromkeys(sym_list + held))
             return symbols, None, {
                 "scanner_ok": {
                     "tag": art["integrity_tag"][:12],
                     "generated_at_ms": art["generated_at_ms"],
-                    "selected": sel,
+                    "universe_n": len(uni),
+                    "eligible_n": sum(
+                        1 for c in uni
+                        if c.get("status") == EXECUTION_STATUS_ELIGIBLE),
+                    "analysis_n": sum(1 for c in uni if c.get("analysis")),
+                    "universe": sym_list,
+                    # P0-B: tarayıcının execution nedenleri — beyin kendi
+                    # likidite/spread kontrolünü karar-anı anlık görüntüsünden
+                    # YENİDEN hesaplar; SC_* nedenleri yalnız buradan gelir
+                    "artifact_exec_reasons": {
+                        c["symbol"]: list(c.get("execution_reasons") or [])
+                        for c in uni},
                     "stats": art["stats"],
                 }}
         info = self._get("/fapi/v1/exchangeInfo", None, W_EXCHANGE_INFO)
@@ -503,8 +526,8 @@ class BrainRunner:
         cycle_id = self.db.next_cycle_id()
         notes = []
 
-        # 1) evren (AŞAMA 3: tarayıcı artefaktı AYARLIYSA dondurulmuş
-        # üst-iki ∪ tutulan semboller; red → boş evren, fail-closed)
+        # 1) evren (P0 2026-12-12: tarayıcı artefaktı AYARLIYSA dondurulmuş
+        # TAM EVREN ∪ tutulan semboller; red → boş evren, fail-closed)
         symbols, discovery, scanner_info = self._universe()
         if scanner_info and "scanner_red" in scanner_info:
             notes.append(f"tarayıcı artefaktı RED — yeni aday ÜRETİLMEDİ "
@@ -513,30 +536,55 @@ class BrainRunner:
         tickers, books, premium = self._market_snapshots()
         now_ms = self._now_ms()
 
-        # 3) kapılar + funnel
+        # 3) VERİ BÜTÜNLÜĞÜ kapısı — P0-B (2026-12-13): analiz evreni.
+        #    Likidite/spread burada KONTROL EDİLMEZ (operatör talimatı:
+        #    düşük likidite/yüksek spread/aşırı funding analiz öncesi
+        #    eleme nedeni DEĞİLDİR). Yalnız veri bütünlüğü/tazelik RED
+        #    eder → sembol DATA_INSUFFICIENT (skor ÜRETİLMEZ).
         gates = {}
-        liquid = []
+        analysis = []
         for s in symbols:
-            g = gate_market_data(
+            g = gate_market_data_integrity(
                 s, ticker=tickers.get(s), book=books.get(s),
                 premium=premium.get(s), now_ms=now_ms,
-                max_age_ms=self.market_max_age_ms,
-                min_quote_volume_24h=self.scanner.min_quote_volume_24h,
-                max_spread_pct=self.scanner.max_spread_pct)
+                max_age_ms=self.market_max_age_ms)
             gates[s] = g
             if g.eligible:
-                liquid.append(s)
+                analysis.append(s)
 
-        # 4) kline replay (yalnız likit semboller — kontrolsüz polling YOK)
-        engine = H1SignalEngine(symbols=liquid)
+        # P0-B: EXECUTION nedenleri — strateji skorundan BAĞIRSIZ
+        # hesaplanır (karar-anı anlık görüntüsünden likidite/spread +
+        # tarayıcının SC_* nedenleri) ve SKORLAMADAN SONRA yalnız emir
+        # öncesi engele bağlanır. Held semboller için de hesaplanır
+        # (gözlem/korelasyon akışı etkilenmez; engel yalnız YENİ giriş
+        # adaylığına uygulanır).
+        artifact_exec = ((scanner_info or {}).get("scanner_ok", {})
+                         .get("artifact_exec_reasons", {}))
+        exec_reasons = {}
+        for s in analysis:
+            # Karar-anı anlık görüntüsü (taze) önce; tarayıcı artefaktındaki
+            # AYNI kategori nedeni (tarama-anı ölçümü) tekilleştirilir —
+            # kayıtta/neden sayımında çift satır YOK (karar değişmez).
+            live = tuple(gate_execution_reasons(
+                gates[s],
+                min_quote_volume_24h=self.scanner.min_quote_volume_24h,
+                max_spread_pct=self.scanner.max_spread_pct))
+            seen_prefix = {r.split(":")[0] for r in live}
+            exec_reasons[s] = live + tuple(
+                r for r in (artifact_exec.get(s) or ())
+                if r.split(":")[0] not in seen_prefix)
+
+        # 4) kline replay — ANALİZ evreninin TAMAMI (execution engelliler
+        #    DAHİL; kontrolsüz polling YOK — evren kaynağı dondurulmuş)
+        engine = H1SignalEngine(symbols=analysis)
         quality = cq.QualityModel(engine)
         warm = {}
         fetch_errors = {}
         # EK AŞAMA B (K2): bar timestamp'leri closes ile 1:1 paralel
         # toplanır (engine.end_bar koşulsuz append eder — h1_adapter).
         # Korelasyon hizalaması bunları kullanır.
-        bar_ts = {s: [] for s in liquid}
-        for s in liquid:
+        bar_ts = {s: [] for s in analysis}
+        for s in analysis:
             try:
                 bars = self._klines_closed(s, now_ms)
             except Exception as e:
@@ -551,7 +599,7 @@ class BrainRunner:
                 quality.feed(s, qv, sig)
             warm[s] = engine.warm(s)
 
-        warm_syms = [s for s in liquid if warm.get(s)]
+        warm_syms = [s for s in analysis if warm.get(s)]
 
         # 5) hesap + tutulan pozisyonlar (boyutlama girdileri)
         account = self._account_snapshot()
@@ -605,10 +653,13 @@ class BrainRunner:
                     if q.get("quality_score") is not None:
                         signal_scored_syms.add(s)
                 sizing_out = None
-                # aday olabilecek yönlerde (kalite geçti + veri tamam)
-                # maliyet/boyutlama hesapla — kayda denetim izi olarak girer
+                # aday olabilecek yönlerde (kalite geçti + veri tamam +
+                # P0-B: execution engelli DEĞİL) maliyet/boyutlama hesapla
+                # — kayda denetim izi olarak girer. Execution engelli
+                # sembollerde boyutlama HESAPLANMAZ (emir hazırlığı YOK;
+                # skor ve global sıralama yine üretilir).
                 if q is not None and q.get("quality_pass") and \
-                        gates[s].eligible and sigma_bar:
+                        not exec_reasons.get(s) and sigma_bar:
                     costs = roundtrip_cost_pct(
                         gates[s].spread_pct, gates[s].last_funding_rate,
                         cq_model_hold_bars(d))
@@ -645,7 +696,8 @@ class BrainRunner:
                 rec = self.scanner.evaluate(
                     s, d, cycle_id=cycle_id, now_ms=now_ms, gate=gates[s],
                     quality=q, sigma_bar=sigma_bar, momentum=m,
-                    warm=warm.get(s, False), sizing=sizing_out)
+                    warm=warm.get(s, False), sizing=sizing_out,
+                    execution_reasons=exec_reasons.get(s, ()))
                 records.append(rec)
                 if rec.decision == DECISION_CANDIDATE:
                     candidates.append(rec)
@@ -667,13 +719,15 @@ class BrainRunner:
                 key = reason.split(":")[0]
                 reason_counts[key] = reason_counts.get(key, 0) + 1
 
-        # AŞAMA 8 (S8-1) 2026-11-28: sembol-düzeyi elenme görünürlüğü.
-        # Eskiden gate elenen (spread/hacim/stale) ve warm olmayan
-        # semboller funnel'da YALNIZ aggregate sayı olarak görünürdü;
-        # prediction_records yalnız warm sembollere yazılır. Özet cycle
-        # kaydına neden-prefix → sembol listesi eklenir (kayıt satırı
-        # patlaması YOK). Gate çok-nedenli reddinde İLK neden esas
-        # alınır (tam neden zinciri kayıtlı sembollerde mevcuttur).
+        # AŞAMA 8 (S8-1) 2026-11-28 + P0-B (2026-12-13): sembol-düzeyi
+        # elenme görünürlüğü. Eskiden gate elenen (spread/hacim/stale) ve
+        # warm olmayan semboller funnel'da YALNIZ aggregate sayı olarak
+        # görünürdü; prediction_records yalnız warm sembollere yazılır.
+        # P0-B ile bu harita YALNIZ DATA_INSUFFICIENT sembolleri taşır
+        # (veri bütünlüğü RED / kline hatası / geçmiş yetersiz) —
+        # execution engelli semboller artık elenmez, skorlanır.
+        # Gate çok-nedenli reddinde İLK neden esas alınır (tam neden
+        # zinciri kayıtlı sembollerde mevcuttur).
         eliminated = {}
         for s in symbols:
             if s in warm_syms:
@@ -684,10 +738,24 @@ class BrainRunner:
             elif s in fetch_errors:
                 key = "BR_DATA_FETCH_ERROR"
             else:
-                key = "BR_INSUFFICIENT_HISTORY"   # likit ama warm değil
+                key = "BR_INSUFFICIENT_HISTORY"   # veri tamam ama warm değil
             eliminated.setdefault(key, []).append(s)
         eliminated_by_reason = {k: sorted(v)
                                 for k, v in sorted(eliminated.items())}
+
+        # P0-B sayımları (operatör kabul kriterleri — her taramada ayrı):
+        #   analysis_universe        — veri bütünlüğü geçen (skorlanabilir)
+        #   execution_eligible       — skorlandı + işlem yapılabilir
+        #   scored_execution_blocked — skor ÜRETİLDİ, emir öncesi engelli
+        #   data_insufficient        — veri yok/geçmiş yetersiz (skor YOK)
+        exec_blocked_syms = sorted(
+            s for s in scored_syms if exec_reasons.get(s))
+        exec_ok_syms = sorted(
+            s for s in scored_syms if not exec_reasons.get(s))
+        exec_blocked_by_reason = {}
+        for s in exec_blocked_syms:
+            key = exec_reasons[s][0].split(":")[0]
+            exec_blocked_by_reason.setdefault(key, []).append(s)
 
         funnel = {
             # AŞAMA 3: tarayıcı modunda keşif bu süreçte yapılmaz —
@@ -701,7 +769,11 @@ class BrainRunner:
             "market_data_covered": len([s for s in symbols
                                         if s in tickers and s in books
                                         and s in premium]),
-            "liquid": len(liquid),
+            # eski anahtar (süreklilik): execution-geçen sembol sayısı —
+            # P0-B ile skordan SONRA hesaplanır (anlam değişmedi:
+            # likidite+spread+funding+filtre geçen)
+            "liquid": len([s for s in analysis
+                           if not exec_reasons.get(s)]),
             "kline_fetched": len(warm) + len(fetch_errors),
             "kline_errors": len(fetch_errors),
             "history_warm": len(warm_syms),
@@ -714,6 +786,23 @@ class BrainRunner:
             "rejection_reason_counts": dict(sorted(
                 reason_counts.items(), key=lambda kv: -kv[1])),
             "eliminated_by_reason": eliminated_by_reason,
+            # P0-B (2026-12-13) — analiz/execution ayrımı sayımları
+            "analysis_universe": len(analysis),
+            "execution_eligible": len(exec_ok_syms),
+            "scored_execution_blocked": len(exec_blocked_syms),
+            "data_insufficient": (len(symbols) - len(warm_syms)),
+            "execution_blocked_by_reason": {k: sorted(v) for k, v
+                                            in sorted(
+                                                exec_blocked_by_reason
+                                                .items())},
+            # P0 (2026-12-12) §4: global kalite sıralaması — analiz
+            # edilen TÜM kayıtlar (aday + elenen) tek ortak sıralamada;
+            # ilk 20 yalnızca GÖRÜNTÜLEME çıktısıdır, aday sayısını
+            # sınırlamaz. strategy_engines: bu döngüde her sembolü
+            # değerlendiren mevcut motorların envanteri (§3).
+            "strategy_engines": [MODEL_VERSION],
+            "global_ranking_n": len(records),
+            "global_ranking_top20": global_ranking_top(records),
             # GÖREV 9 §8 (2026-12-02) — tarama gözlemlenebilirliği.
             # Yalnız KAYIT eklenir; API çağrı sayısı DEĞİŞMEZ.
             "scan_started_ms": t_start,
@@ -747,7 +836,8 @@ class BrainRunner:
         summary = {"cycle_id": cycle_id, "ts": now_ms, "decision": decision,
                    "universe_eligible": len(symbols),
                    "market_data_covered": funnel["market_data_covered"],
-                   "liquid": len(liquid), "history_warm": len(warm_syms),
+                   "liquid": funnel["liquid"],
+                   "history_warm": len(warm_syms),
                    "scored": len(scored_syms), "candidates": len(candidates),
                    "long_candidates": n_long, "short_candidates": n_short,
                    "rejected": n_rej, "no_trade_symbols": n_noTrade_syms,
@@ -861,6 +951,49 @@ def cq_model_hold_bars(direction: int) -> float:
     girdisi (canary_brain.CALIBRATION_8SYM tek kaynak)."""
     from canary_brain import CALIBRATION_8SYM
     return CALIBRATION_8SYM[direction]["oos_hold_bars"]
+
+
+# P0 (2026-12-12) §4: global kalite sıralaması — GÖRÜNTÜLEME/sıralama
+# çıktısı. Anahtar, canary_live._brain_candidate_order_key'in dondurulmuş
+# mantığını AYNEN yansıtır (yeni ağırlık/eşik icat EDİLMEZ): (1) eksik
+# metrik → sona; (2) expected_net_return_pct azalan; (3) signal_score
+# azalan; (4) deterministik tie-break (sembol, yön — canary_live'daki
+# decision_id eşdeğeri: aynı döngüde bar/symbol/dir birebir karşılık).
+# Bu sıralama HİÇBİR adayı elemez/sınırlamaz: adayların tamamı brain ve
+# risk akışına aynen iletilir; işlem sayısı sınırını risk kapıları koyar.
+GLOBAL_RANKING_DISPLAY_N = 20
+
+
+def _global_ranking_key(r):
+    exp = r.expected_net_return_pct
+    score = r.signal_score
+    missing = exp is None or score is None
+    return (1 if missing else 0,
+            -(exp if isinstance(exp, (int, float)) else 0.0),
+            -(score if isinstance(score, (int, float)) else 0.0),
+            r.symbol, r.direction)
+
+
+def global_ranking(records):
+    """Analiz edilen TÜM kayıtları (sembol+yön) dondurulmuş sıralama
+    anahtarıyla sıralı döndürür — aday + elenen ayrımı olmaksızın tek
+    ortak sıralama (§4)."""
+    return sorted(records, key=_global_ranking_key)
+
+
+def global_ranking_top(records, n=GLOBAL_RANKING_DISPLAY_N):
+    """Sıralamanın ilk n girişi (yalnızca görüntüleme çıktısı)."""
+    out = []
+    for i, r in enumerate(global_ranking(records)[:n], start=1):
+        out.append({
+            "rank": i, "symbol": r.symbol, "direction": r.direction,
+            "signal_score": r.signal_score,
+            "expected_net_return_pct": r.expected_net_return_pct,
+            "decision": r.decision,
+            "reason": (r.rejection_reasons[0]
+                       if r.rejection_reasons else "PASS"),
+        })
+    return out
 
 
 def serve_next_action(now_ms, last_cycled_data_bar=-1):

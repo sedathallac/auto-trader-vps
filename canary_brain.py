@@ -53,6 +53,20 @@ DECISION_CANDIDATE = "CANDIDATE"     # bütün kapılar + net edge pozitif
 DECISION_NO_TRADE = "NO_TRADE"       # değerlendirildi; kenar YOK (sinyal yok)
 DECISION_REJECTED = "REJECTED"       # kapı başarısızlığı (veri/likidite/skor)
 
+# ---- P0-B (2026-12-13): analiz/execution ayrımı — sembol durum etiketleri ------
+# Operatör talimatı: likidite/spread/aşırı funding ANALİZ ÖNCESİ eleme nedeni
+# olamaz; bunlar yalnız GERÇEK EMİR öncesi işlem engelidir. Durum etiketleri:
+#   DATA_INSUFFICIENT        — veri bütünlüğü/tazelik/geçmiş yetersiz (skor YOK;
+#                              eksik veri ASLA sıfır skor/sahte sinyal olmaz)
+#   SCORED_EXECUTION_BLOCKED — strateji analizi + skor ÜRETİLDİ, işlem engellendi
+#   EXECUTION_ELIGIBLE       — skorlandı ve işlem yapılabilir
+#   INELIGIBLE_CONTRACT      — PERPETUAL/USDT/TRADING dışı (analiz evreni DIŞI;
+#                              yalnız sayım — canary_scanner stats)
+EXECUTION_STATUS_ELIGIBLE = "EXECUTION_ELIGIBLE"
+EXECUTION_STATUS_BLOCKED = "SCORED_EXECUTION_BLOCKED"
+DATA_STATUS_INSUFFICIENT = "DATA_INSUFFICIENT"
+CONTRACT_STATUS_INELIGIBLE = "INELIGIBLE_CONTRACT"
+
 # ---- ret kodları (makinece okunabilir; BR_ = brain reject) --------------------
 BR_NOT_IN_UNIVERSE = "BR_NOT_IN_UNIVERSE"
 BR_DATA_FETCH_ERROR = "BR_DATA_FETCH_ERROR"
@@ -252,6 +266,9 @@ class PredictionRecord:
     sigma_bar: Optional[float] = None
     sizing: Optional[dict] = None             # SizingBrain çıktısı (adaylar)
     notes: Tuple[str, ...] = ()
+    # P0-B (2026-12-13): analiz/execution ayrımı — skor ÜRETİLDİKTEN sonra
+    # belirlenen işlem yapılabilirlik durumu (None = eski akış/uyumluluk).
+    execution_status: Optional[str] = None
 
     def to_dict(self) -> dict:
         d = {"symbol": self.symbol, "direction": self.direction,
@@ -287,7 +304,8 @@ class PredictionRecord:
              "volume_confirmation": self.volume_confirmation,
              "sigma_annualized": self.sigma_annualized,
              "sigma_bar": self.sigma_bar,
-             "sizing": self.sizing, "notes": list(self.notes)}
+             "sizing": self.sizing, "notes": list(self.notes),
+             "execution_status": self.execution_status}
         return d
 
 
@@ -407,16 +425,23 @@ def eligible_symbols(discovery: DiscoveryResult) -> list:
     return sorted(seen)
 
 
-def gate_market_data(symbol: str, *, ticker: Optional[dict],
-                     book: Optional[dict], premium: Optional[dict],
-                     now_ms: int, max_age_ms: int,
-                     min_quote_volume_24h: float,
-                     max_spread_pct: float) -> UniverseGateResult:
-    """Piyasa kalitesi kapısı (fail-closed: veri yok/eski → RED).
+def gate_market_data_integrity(symbol: str, *, ticker: Optional[dict],
+                               book: Optional[dict], premium: Optional[dict],
+                               now_ms: int,
+                               max_age_ms: int) -> UniverseGateResult:
+    """P0-B (2026-12-13) İŞLEV 1: veri bütünlüğü + tazelik kontrolü.
 
-    ticker  : /fapi/v1/ticker/24hr satırı (quoteVolume, lastPrice)
-    book    : /fapi/v1/ticker/bookTicker satırı (bidPrice, askPrice)
-    premium : /fapi/v1/premiumIndex satırı (markPrice, lastFundingRate, time)
+    Bu kapı YALNIZCA veri sorunlarını belirler (eksik uç, parse hatası,
+    ±inf/NaN fiyat-oran-hacim, geçersiz/gelecek/bayat timestamp). Sonuç
+    `eligible=False` ise sembol o taramada ANALİZ EDİLEMEZ (veri yoksa
+    skor ÜRETİLMEZ — sıfır skor / sahte sinyal YOK). Likidite ve spread
+    burada KONTROL EDİLMEZ (P0-B: bunlar execution engelidir, analiz
+    engeli değildir).
+
+    Dönen sonuç başarı durumunda ayrıştırılmış price/spread_pct/
+    quote_volume_24h/last_funding_rate/market_data_age_ms taşır —
+    execution kontrolü (gate_execution_reasons) bunların ÜZERİNDE
+    çalışır.
     """
     reasons = []
     if ticker is None or book is None or premium is None:
@@ -477,17 +502,69 @@ def gate_market_data(symbol: str, *, ticker: Optional[dict],
                            f"{max_age_ms}ms")
 
     spread_pct = (ask - bid) / last * 100.0 if last > 0 else None
-    if qv < min_quote_volume_24h:
-        reasons.append(f"{BR_ILLIQUID_24H}:qv={qv:.0f}<"
-                       f"{min_quote_volume_24h:.0f}")
-    if spread_pct is not None and spread_pct > max_spread_pct:
-        reasons.append(f"{BR_SPREAD_TOO_WIDE}:spread={spread_pct:.5f}>"
-                       f"{max_spread_pct:.5f}")
-
     return UniverseGateResult(
         symbol, not reasons, tuple(reasons), price=last,
         spread_pct=spread_pct, quote_volume_24h=qv,
         last_funding_rate=rate, market_data_age_ms=age)
+
+
+def gate_execution_reasons(gate: UniverseGateResult, *,
+                           min_quote_volume_24h: float,
+                           max_spread_pct: float) -> Tuple[str, ...]:
+    """P0-B (2026-12-13) İŞLEV 2: işlem yapılabilirlik kontrolü (SAF).
+
+    Likidite (24h qv) ve spread kontrolü — strateji skorlaması TAMAMLANIP
+    global sıralamaya GİRDİKTEN SONRA çağrılır; sonucu kaydın
+    SCORED_EXECUTION_BLOCKED / EXECUTION_ELIGIBLE durumunu belirler.
+    Bu işlev strateji analizini ASLA engellemez (analiz tarafı bu
+    işlevin çıktısını skora DEĞİL, yalnızca emir öncesi engele bağlar).
+
+    Veri bütünlüğü zaten gate içinde doğrulanmış varsayılır; bütünlük
+    RED ise metrikler None olabilir → işlev sessizce boş döner (analiz
+    tarafı o sembolü zaten DATA_INSUFFICIENT olarak işaretlemiştir).
+    """
+    reasons = []
+    qv = gate.quote_volume_24h
+    spread = gate.spread_pct
+    if qv is not None and qv < min_quote_volume_24h:
+        reasons.append(f"{BR_ILLIQUID_24H}:qv={qv:.0f}<"
+                       f"{min_quote_volume_24h:.0f}")
+    if spread is not None and spread > max_spread_pct:
+        reasons.append(f"{BR_SPREAD_TOO_WIDE}:spread={spread:.5f}>"
+                       f"{max_spread_pct:.5f}")
+    return tuple(reasons)
+
+
+def gate_market_data(symbol: str, *, ticker: Optional[dict],
+                     book: Optional[dict], premium: Optional[dict],
+                     now_ms: int, max_age_ms: int,
+                     min_quote_volume_24h: float,
+                     max_spread_pct: float) -> UniverseGateResult:
+    """Piyasa kalitesi kapısı — P0-B (2026-12-13) ile İKİ işlevin bileşimi.
+
+    = gate_market_data_integrity (veri bütünlüğü/tazelik)
+    + gate_execution_reasons     (likidite/spread — execution engeli)
+
+    Üretim analiz akışı artık bu bileşimi KULLANMAZ: tarayıcı ve beyin
+    önce bütünlük kapısıyla ANALİZ evrenini belirler, strateji skorunu
+    üretir, execution nedenlerini SKORLAMADAN SONRA uygular (operatör
+    talimatı P0-B 2026-12-13). Bu sarmalayıcı, bileşik semantiğe bağlı
+    eski çağıranlar (test/replay uyumluluğu) için korunur; neden sırası
+    eski davranışla aynıdır (veri → likidite → spread).
+    """
+    g = gate_market_data_integrity(
+        symbol, ticker=ticker, book=book, premium=premium, now_ms=now_ms,
+        max_age_ms=max_age_ms)
+    exec_reasons = gate_execution_reasons(
+        g, min_quote_volume_24h=min_quote_volume_24h,
+        max_spread_pct=max_spread_pct)
+    reasons = tuple(g.reasons) + exec_reasons
+    return UniverseGateResult(
+        symbol, g.eligible and not exec_reasons, reasons,
+        price=g.price, spread_pct=g.spread_pct,
+        quote_volume_24h=g.quote_volume_24h,
+        last_funding_rate=g.last_funding_rate,
+        market_data_age_ms=g.market_data_age_ms)
 
 
 # ---- tarayıcı ------------------------------------------------------------------
@@ -514,7 +591,8 @@ class BrainScanner:
                  now_ms: int, gate: UniverseGateResult,
                  quality: Optional[dict], sigma_bar: Optional[float],
                  momentum: Optional[float], warm: bool,
-                 sizing: Optional[dict] = None) -> PredictionRecord:
+                 sizing: Optional[dict] = None,
+                 execution_reasons: Tuple[str, ...] = ()) -> PredictionRecord:
         assert direction in (1, -1)
         reasons = []
         cal = CALIBRATION_8SYM[direction]
@@ -553,7 +631,12 @@ class BrainScanner:
         uncertainty = calibration_uncertainty_pct(direction)
         prob = cal["oos_win_rate"]
 
-        # --- kapılar (sıra: veri → kalite → maliyet) ---
+        # --- kapılar (sıra: veri → kalite → maliyet → execution) ---
+        # P0-B (2026-12-13): `gate` artık VERİ BÜTÜNLÜĞÜ sonucudur (likidite/
+        # spread YOK); execution nedenleri `execution_reasons` parametresiyle
+        # STRATEJİ SKORU ÜRETİLDİKTEN SONRA buraya gelir — skor her durumda
+        # hesaplanır ve kayda girer, execution engeli yalnız CANDIDATE
+        # olmayı ve emir öncesini etkiler.
         if not gate.eligible:
             reasons.extend(gate.reasons)
         # EK AŞAMA A (K7) 2026-11-29: provenance — eligible kapı MUTLAKA
@@ -614,6 +697,11 @@ class BrainScanner:
                            f"return_basis_unknown="
                            f"{CALIBRATION_RETURN_BASIS!r}")
 
+        # P0-B (2026-12-13): execution engelleri STRATEJİ KAPILARINDAN SONRA
+        # uygulanır — kayıt skorlanmış ve global sıralamaya girmiştir; bu
+        # nedenler yalnız CANDIDATE olmayı ve gerçek emir öncesini etkiler.
+        reasons.extend(execution_reasons)
+
         if reasons:
             decision = DECISION_REJECTED
         else:
@@ -622,6 +710,15 @@ class BrainScanner:
         # AŞAMA 5.1 (2026-12-04): aday kaydında getiri tabanı şeffaflık notu
         # (COST_BASIS_NOTE) — karar gerekçesi loglarda/kayıtta görünür.
         notes = (COST_BASIS_NOTE,) if decision == DECISION_CANDIDATE else ()
+
+        # P0-B: skor ÜRETİLDİKTEN sonraki işlem yapılabilirlik durumu.
+        # execution_reasons verilmişse (yeni akış) durum her zaman kesin;
+        # verilmemişse None (eski çağıranlar — uyumluluk).
+        execution_status = None
+        if execution_reasons or gate.eligible:
+            execution_status = (EXECUTION_STATUS_BLOCKED
+                                if execution_reasons
+                                else EXECUTION_STATUS_ELIGIBLE)
 
         return PredictionRecord(
             symbol=symbol, direction=direction, ts=now_ms, cycle_id=cycle_id,
@@ -651,7 +748,7 @@ class BrainScanner:
             volume_confirmation=vol_conf, sigma_bar=sigma_bar,
             sigma_annualized=(sigma_bar * math.sqrt(6.0 * 365.0)
                               if sigma_bar else None),
-            sizing=sizing, notes=notes)
+            sizing=sizing, notes=notes, execution_status=execution_status)
 
 
 def cycle_decision(records) -> str:

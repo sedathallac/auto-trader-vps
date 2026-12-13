@@ -6,6 +6,13 @@ TAMAMINI dinamik tara; eski 8 sembollük sınıra DÖNME. Tarayıcı AYRI system
 CPUQuota/MemoryMax — risk, koruma ve EXIT döngülerinin kaynak önceliği
 KORUNUR; bkz. unit dosyası).
 
+P0 DÜZELTME (operatör talimatı 2026-12-12): eski "üst-iki" sözleşmesi
+(select_top_two; artefakta en fazla 2 sembol) KALDIRILDI — evren BTC+ETH
+veya hacme göre ilk iki coine SABİTLENEMEZ. Artefakt artık TAM evreni
+taşır: keşfedilen bütün LIVE_ELIGIBLE semboller, kapı geçenler dondurulmuş
+sıralamayla önde, ELENENLER nedenleriyle birlikte (sessiz eleme YOK).
+Beyin tarafı (_universe) bu tam listeyi analiz hattına alır.
+
 MİMARİ (katman sözleşmesi):
   1. KEŞİF      : exchangeInfo → contract_discovery.discover_contracts →
                   LIVE_ELIGIBLE (PERPETUAL + USDT quote + USDT margin +
@@ -15,24 +22,34 @@ MİMARİ (katman sözleşmesi):
                   stop fiyatı hizalanamaz).
   2. ANLIK VERİ : /fapi/v1/ticker/24hr + bookTicker + premiumIndex
                   (3 toplu public GET — sembol başına istek YOK).
-  3. KAPILAR    : canary_brain.gate_market_data AYNEN (likidite
-                  min_quote_volume_24h, spread max_spread_pct, tazelik
-                  max_age_ms, funding/hacim finite; fail-closed) +
-                  tarayıcı-özel AŞIRI FUNDING eleme (|rate| > max —
-                  maliyet felci; sinyal katmanı DEĞİŞMEZ).
+  3. KAPILAR    : P0-B (2026-12-13) İKİ AYRI uygunluk kavramı:
+                  a) ANALİZ — canary_brain.gate_market_data_integrity
+                     (veri bütünlüğü/tazelik; fail-closed). RED →
+                     DATA_INSUFFICIENT (skor ÜRETİLMEZ).
+                  b) EXECUTION — gate_execution_reasons (likidite
+                     min_quote_volume_24h, spread max_spread_pct) +
+                     borsa filtreleri (PRICE_FILTER/LOT_SIZE — stop
+                     kurulabilirliği) + tarayıcı-özel AŞIRI FUNDING
+                     engeli (|rate| > max — maliyet felci). Bunlar
+                     strateji analizini ENGELLEMEZ; skor beyinde
+                     üretilir, sembol SCORED_EXECUTION_BLOCKED olarak
+                     kayda girer ve yalnız GERÇEK EMİR öncesinde
+                     engellenir (operatör talimatı P0-B 2026-12-13).
   4. MALİYET    : canary_brain.roundtrip_cost_pct AYNEN (fee+slippage+
                   funding) — aday başına KANIT olarak artefakta yazılır;
                   maliyet kararı (expected_net_return) BEYİNDEDİR,
                   tarayıcı icat ETMEZ.
   5. SIRALAMA   : deterministik evren-kalite sırası (qv azalan, spread
-                  artan, |funding| artan, sembol artan). GİRİŞ aday
-                  işleniş sırası (_brain_candidate_order_key, canary_live)
-                  DEĞİŞMEDİ — bu sıralama yalnız hangi İKİ sembolün
-                  beyin tarafından sinyal değerlendirmesine alınacağını
-                  belirler.
-  6. ÜST-İKİ    : en fazla 2 geçerli aday DONDURULMUŞ artefakta yazılır.
-                  İki kaliteli aday YOKSA işlem sayısı İKİYE ÇIKARILMAZ
-                  (selected 0/1/2 olabilir — brain tarafı fail-closed).
+                  artan, |funding| artan, sembol artan). Bu sıralama
+                  YALNIZCA artefakt içindeki işleniş/görüntüleme
+                  sırasıdır; GİRİŞ aday işleniş sırası
+                  (_brain_candidate_order_key, canary_live) DEĞİŞMEDİ ve
+                  global kalite sıralaması beyinde (sinyal skorlarıyla)
+                  üretilir. Sıralama HİÇBİR sembolü elemez.
+  6. TAM EVREN  : DONDURULMUŞ artefakt TAM evreni taşır (sayı sınırı
+                  YOK). İşlem sayısı sınırını risk kapıları koyar
+                  (2 pozisyon cap'i, döngü başına 1 yeni giriş — bunlar
+                  canary_live'dadır, tarayıcı dokunmaz).
 
 429/418 GERİ ÇEKİLME: public GET'lerde 429/418 → ScannerBackoff; koşu
 İPTAL edilir (artefakt ÜZERİNE YAZILMAZ → eski artefakt bayatlar →
@@ -41,10 +58,10 @@ Ban penceresinde üstüne vurmak IP ban'ını uzatır (Binance general-info
 DOC; canary_exchange 418=tam-ban semantiğiyle aynı gerekçe).
 
 BEYİN ENTEGRASYONU (canary_brain_runner._universe): artefakt geçerliyse
-(taze + hash doğru) evren = selected ∪ tutulan pozisyon sembolleri
-(korelasyon/çıkış gözlemi için). Artefakt YOK/bayat/bozuksa → yeni aday
-ÜRETİLMEZ (fail-closed; evren BOŞ — tutulan semboller de işlenmez, koşu
-gerekçeyi taşır; EXIT/koruma ayrı süreçte etkilenmez).
+(taze + hash doğru) evren = artefaktın TAM evreni ∪ tutulan pozisyon
+sembolleri (korelasyon/çıkış gözlemi). Artefakt YOK/bayat/bozuksa → yeni
+aday ÜRETİLMEZ (fail-closed; evren BOŞ — tutulan semboller de işlenmez,
+koşu gerekçeyi taşır; EXIT/koruma ayrı süreçte etkilenmez).
 CANARY_SCANNER_ARTIFACT ayarlanmadıysa beyin eski tam-keşif davranışıyla
 çalışır (test/replay uyumluluğu).
 
@@ -65,13 +82,19 @@ import sys
 import tempfile
 import time
 
-from canary_brain import (eligible_symbols, gate_market_data,
+from canary_brain import (DATA_STATUS_INSUFFICIENT, EXECUTION_STATUS_BLOCKED,
+                          EXECUTION_STATUS_ELIGIBLE, eligible_symbols,
+                          gate_execution_reasons, gate_market_data_integrity,
                           roundtrip_cost_pct)
-from contract_discovery import discover_contracts, parse_symbol_filters
+from contract_discovery import (LIVE_ELIGIBLE, discover_contracts,
+                                parse_symbol_filters)
 
 # ---- sürüm/sabitler ---------------------------------------------------------
-SCANNER_VERSION = "canary_scanner-v1-20261211"
-ARTIFACT_SCHEMA_VERSION = 1
+# P0 (2026-12-12): v2 — tam evren artefaktı (üst-iki sözleşmesi kaldırıldı).
+# P0-B (2026-12-13): v3 — analiz/execution ayrımı (likidite/spread/aşırı
+# funding analiz öncesi eleme DEĞİLDİR; yalnız emir öncesi execution engeli).
+SCANNER_VERSION = "canary_scanner-v3-analysisgate-20261213"
+ARTIFACT_SCHEMA_VERSION = 3
 DEFAULT_SCAN_INTERVAL_MS = 15 * 60 * 1000          # timer kadansı (15 dk)
 DEFAULT_ARTIFACT_MAX_AGE_MS = 2 * DEFAULT_SCAN_INTERVAL_MS   # 2 koşu kaçırma
 # Aşırı funding eleme eşiği (8h oranı, mutlak): 1%/8h — tipik 0,01%/8h'nin
@@ -108,8 +131,17 @@ def scan_universe(exchange_info, tickers, books, premium, *, now_ms,
                   hold_bars=2.0):
     """Tam evren taraması (SAF — ağ YOK; veriler parametre).
 
+    P0-B (2026-12-13): ANALİZ ve EXECUTION uygunluğu BİRBİRİNDEN AYRI.
+    Likidite (BR_ILLIQUID_24H), spread (BR_SPREAD_TOO_WIDE) ve aşırı
+    funding (SC_FUNDING_EXTREME) analiz öncesi eleme nedeni DEĞİLDİR —
+    bunlar execution nedenidir; sembol yine de ANALİZ evreninde kalır
+    (skor beyinde üretilir) ve yalnız gerçek emir öncesinde engellenir.
+    Veri bütünlüğü/tazelik hatası → DATA_INSUFFICIENT (skor ÜRETİLMEZ;
+    sıfır skor / sahte sinyal YOK).
+
     Dönen: {"rows": [sembol başına değerlendirme], "stats": {...}}.
-    rows: {"symbol", "eligible", "reasons", "price", "spread_pct",
+    rows: {"symbol", "analysis", "execution_eligible", "status",
+           "data_reasons", "execution_reasons", "price", "spread_pct",
            "quote_volume_24h", "last_funding_rate", "market_data_age_ms",
            "tick_size", "step_size", "roundtrip_cost_pct"}.
     """
@@ -126,47 +158,68 @@ def scan_universe(exchange_info, tickers, books, premium, *, now_ms,
     rows = []
     eliminated = {}
     for s in eligible:
-        reasons = []
+        data_reasons = []
+        exec_reasons = []
         f = filters.get(s)
         # stop kurulabilirliği: tick/step yoksa STOP_MARKET stop fiyatı
-        # hizalanamaz → eleme (fail-closed; None güvenli varsayım YOK).
+        # hizalanamaz → EXECUTION engeli (P0-B: analiz engeli DEĞİL —
+        # sembol analiz evreninde kalır, skor üretilir).
         # parse_symbol_filters Binance'in DİZE değerlerini döndürür
         # (tickSize/stepSize) — sayıma çevrilmeden karşılaştırılamaz.
         tick = step = None
         if f is None:
-            reasons.append("SC_FILTERS_MISSING")
+            exec_reasons.append("SC_FILTERS_MISSING")
         else:
             try:
                 tick = float(f["tickSize"])
                 step = float(f["stepSize"])
             except (KeyError, TypeError, ValueError):
-                reasons.append("SC_FILTERS_INVALID")
+                exec_reasons.append("SC_FILTERS_INVALID")
                 tick = step = None
             else:
                 if not (tick > 0 and step > 0):
-                    reasons.append("SC_FILTERS_INVALID")
+                    exec_reasons.append("SC_FILTERS_INVALID")
                     tick = step = None
-        g = gate_market_data(
+        # P0-B İŞLEV 1: veri bütünlüğü/tazelik — yalnız bu kapı ANALİZ
+        # engeli koyar (likidite/spread burada YOK).
+        g = gate_market_data_integrity(
             s, ticker=tickers_by.get(s), book=books_by.get(s),
             premium=premium_by.get(s), now_ms=now_ms,
-            max_age_ms=market_max_age_ms,
-            min_quote_volume_24h=min_quote_volume_24h,
-            max_spread_pct=max_spread_pct)
-        reasons.extend(g.reasons)
-        # tarayıcı-özel aşırı funding eleme (gate finite kontrolü üstüne)
-        if (g.eligible and g.last_funding_rate is not None
-                and abs(g.last_funding_rate) > max_abs_funding_rate):
-            reasons.append(
-                f"SC_FUNDING_EXTREME:|rate|={abs(g.last_funding_rate):.6f}>"
-                f"{max_abs_funding_rate}")
-        # maliyet kanıtı (kapı değil — beyin kararı): fee+slippage+funding
+            max_age_ms=market_max_age_ms)
+        data_reasons.extend(g.reasons)
+        analysis_ok = g.eligible
+        if analysis_ok:
+            # P0-B İŞLEV 2: execution nedenleri — skorlamadan BAĞIMSIZ
+            # hesaplanır, yalnız emir öncesi engele bağlanır.
+            exec_reasons.extend(gate_execution_reasons(
+                g, min_quote_volume_24h=min_quote_volume_24h,
+                max_spread_pct=max_spread_pct))
+            # tarayıcı-özel aşırı funding engeli (execution; maliyet
+            # felci — sinyal/maliyet modeli DEĞİŞMEZ)
+            if (g.last_funding_rate is not None
+                    and abs(g.last_funding_rate) > max_abs_funding_rate):
+                exec_reasons.append(
+                    f"SC_FUNDING_EXTREME:|rate|="
+                    f"{abs(g.last_funding_rate):.6f}>"
+                    f"{max_abs_funding_rate}")
+        execution_eligible = analysis_ok and not exec_reasons
+        if not analysis_ok:
+            status = DATA_STATUS_INSUFFICIENT
+        elif execution_eligible:
+            status = EXECUTION_STATUS_ELIGIBLE
+        else:
+            status = EXECUTION_STATUS_BLOCKED
+        # maliyet kanıtı (kapı değil — beyin kararı): fee+slippage+funding;
+        # analiz evrenindeki TÜM semboller için hesaplanır (engelliler dahil)
         cost = None
-        if g.eligible and g.spread_pct is not None:
+        if analysis_ok and g.spread_pct is not None:
             cost = roundtrip_cost_pct(g.spread_pct, g.last_funding_rate,
                                       hold_bars=hold_bars)
-        ok = g.eligible and not reasons
         row = {
-            "symbol": s, "eligible": ok, "reasons": tuple(reasons),
+            "symbol": s, "analysis": analysis_ok,
+            "execution_eligible": execution_eligible, "status": status,
+            "data_reasons": tuple(data_reasons),
+            "execution_reasons": tuple(exec_reasons),
             "price": g.price, "spread_pct": g.spread_pct,
             "quote_volume_24h": g.quote_volume_24h,
             "last_funding_rate": g.last_funding_rate,
@@ -175,19 +228,36 @@ def scan_universe(exchange_info, tickers, books, premium, *, now_ms,
             "roundtrip_cost_pct": cost,
         }
         rows.append(row)
-        if not ok:
-            key = reasons[0].split(":")[0] if reasons else "SC_UNKNOWN"
+        if not analysis_ok:
+            key = (data_reasons[0].split(":")[0] if data_reasons
+                   else "SC_UNKNOWN")
             eliminated.setdefault(key, []).append(s)
 
     stats = {
         "contracts_trading_fapi": sum(
             1 for coin in discovery.coins for c in coin.contracts
             if c.venue == "fapi"),
+        # INELIGIBLE_CONTRACT: TRADING fapi sözleşmesi ama PERPETUAL/USDT/
+        # USDT-marjin DEĞİL → analiz evreni DIŞI (yalnız sayım)
+        "ineligible_contract": sum(
+            1 for coin in discovery.coins for c in coin.contracts
+            if c.venue == "fapi" and c.category != LIVE_ELIGIBLE),
         "universe_eligible": len(eligible),
         "market_data_covered": len([s for s in eligible
                                     if s in tickers_by and s in books_by
                                     and s in premium_by]),
-        "filter_pass": len([r for r in rows if r["eligible"]]),
+        # P0-B sayımları (her taramada ayrı — operatör kabul kriterleri)
+        "analysis_universe": len([r for r in rows if r["analysis"]]),
+        "execution_eligible_n": len([r for r in rows
+                                     if r["execution_eligible"]]),
+        "data_insufficient_n": len([r for r in rows
+                                    if r["status"]
+                                    == DATA_STATUS_INSUFFICIENT]),
+        "scored_execution_blocked_n": len([r for r in rows
+                                           if r["status"]
+                                           == EXECUTION_STATUS_BLOCKED]),
+        # eski anahtar (süreklilik): execution-geçen sayısı
+        "filter_pass": len([r for r in rows if r["execution_eligible"]]),
         "eliminated_by_reason": {k: sorted(v)
                                  for k, v in sorted(eliminated.items())},
     }
@@ -195,12 +265,17 @@ def scan_universe(exchange_info, tickers, books, premium, *, now_ms,
 
 
 def rank_rows(rows):
-    """Geçerli adayları DETERMİNİSTİK evren-kalite sırasına koy.
+    """ANALİZ evrenini DETERMİNİSTİK evren-kalite sırasına koy.
 
+    P0-B (2026-12-13): sıralama ANALİZ evreninin TAMAMINI kapsar —
+    execution engelli (düşük likidite/spread/aşırı funding) semboller
+    DE sıralanır (skor beyinde üretilir; yalnız emir öncesi engellenir).
     Anahtar: (qv azalan, spread artan, |funding| artan, sembol artan).
     GİRİŞ işleniş sırası (_brain_candidate_order_key) DEĞİŞMEDİ — bu
-    sıralama yalnız tarayıcı seçimi içindir. Eksik metrik → SONA (missing
-    bayrağı; sessiz terfi YOK — brain sıralama disipliniyle aynı ilke).
+    sıralama yalnızca artefakt içi işleniş/görüntüleme sırasıdır (P0
+    2026-12-12: seçim DEĞİL — hiçbir sembol bu sıralamayla elenmez).
+    Eksik metrik → SONA (missing bayrağı; sessiz terfi YOK — brain
+    sıralama disipliniyle aynı ilke).
     """
     def key(r):
         missing = (r.get("quote_volume_24h") is None
@@ -212,17 +287,37 @@ def rank_rows(rows):
         fr = r.get("last_funding_rate")
         fr = abs(fr) if fr is not None else float("inf")
         return (1 if missing else 0, -qv, spread, fr, r["symbol"])
-    return sorted([r for r in rows if r["eligible"]], key=key)
+    return sorted([r for r in rows if r.get("analysis")], key=key)
 
 
-def select_top_two(ranked, max_candidates=2):
-    """En iyi N (≤2) aday. İki kaliteli aday yoksa işlem sayısı ZORLA
-    ikiye çıkarılmaz — 0/1/2 geçerli sonuçtur (operatör talimatı)."""
+def select_universe(rows):
+    """TAM evren artefakt girdisi (P0 2026-12-12): sayı sınırı YOK.
+
+    P0-B (2026-12-13) sıra: EXECUTION_ELIGIBLE (dondurulmuş sıralama) →
+    SCORED_EXECUTION_BLOCKED (dondurulmuş sıralama) → DATA_INSUFFICIENT
+    (sembol sırası). Execution engelli kayıtlar da analiz evrenindedir
+    (skor üretilecek); veri yetersiz kayıt neden listesi taşır (sessiz
+    eleme YOK). İşlem sayısı sınırını bu katman KOYMAZ; risk kapıları
+    (canary_live) koyar.
+    """
+    ranked = rank_rows(rows)
+    exec_blocked = [r for r in ranked
+                    if r["status"] == EXECUTION_STATUS_BLOCKED]
+    exec_ok = [r for r in ranked
+               if r["status"] == EXECUTION_STATUS_ELIGIBLE]
+    data_insuf = sorted((r for r in rows
+                         if r["status"] == DATA_STATUS_INSUFFICIENT),
+                        key=lambda r: r["symbol"])
     out = []
-    for i, r in enumerate(ranked[:max_candidates], start=1):
+    for i, r in enumerate(exec_ok + exec_blocked + data_insuf, start=1):
         out.append({
             "rank": i,
             "symbol": r["symbol"],
+            "analysis": bool(r["analysis"]),
+            "execution_eligible": bool(r["execution_eligible"]),
+            "status": r["status"],
+            "data_reasons": list(r["data_reasons"]),
+            "execution_reasons": list(r["execution_reasons"]),
             "quote_volume_24h": r["quote_volume_24h"],
             "spread_pct": r["spread_pct"],
             "last_funding_rate": r["last_funding_rate"],
@@ -230,6 +325,7 @@ def select_top_two(ranked, max_candidates=2):
             "tick_size": r["tick_size"],
             "step_size": r["step_size"],
             "roundtrip_cost_pct": r["roundtrip_cost_pct"],
+            "market_data_age_ms": r["market_data_age_ms"],
         })
     return out
 
@@ -240,7 +336,7 @@ def _artifact_core(artifact):
     """integrity_tag'in kapsadığı çekirdek alanlar (kanonik JSON)."""
     core = {k: artifact[k] for k in ("schema_version", "scanner_version",
                                      "generated_at_ms", "max_age_ms",
-                                     "selected", "stats")}
+                                     "universe", "stats")}
     return json.dumps(core, sort_keys=True, ensure_ascii=False)
 
 
@@ -249,17 +345,17 @@ def _artifact_tag(artifact):
         _artifact_core(artifact).encode("utf-8")).hexdigest()
 
 
-def build_artifact(selected, stats, *, now_ms,
+def build_artifact(universe, stats, *, now_ms,
                    scan_interval_ms=DEFAULT_SCAN_INTERVAL_MS,
                    max_age_ms=DEFAULT_ARTIFACT_MAX_AGE_MS):
-    """Dondurulmuş sıralama artefaktı (yazılmadan önce doğrulanır)."""
+    """Dondurulmuş TAM EVREN artefaktı (yazılmadan önce doğrulanır)."""
     art = {
         "schema_version": ARTIFACT_SCHEMA_VERSION,
         "scanner_version": SCANNER_VERSION,
         "generated_at_ms": int(now_ms),
         "scan_interval_ms": int(scan_interval_ms),
         "max_age_ms": int(max_age_ms),
-        "selected": selected,
+        "universe": universe,
         "stats": stats,
         "source": "canary_scanner.py",
     }
@@ -269,23 +365,86 @@ def build_artifact(selected, stats, *, now_ms,
 
 
 def validate_artifact(art):
-    """Şema doğrulaması (yazımda ve okumada AYNI sözleşme). Hata → ValueError."""
+    """Şema doğrulaması (yazımda ve okumada AYNI sözleşme). Hata → ValueError.
+
+    P0-B (2026-12-13) v3 sözleşmesi: `universe` TAM evren listesidir —
+    sayı üst sınırı YOK. Her kayıt `analysis` (veri bütünlüğü) ve
+    `execution_eligible` (likidite/spread/funding/filtre) bayraklarını
+    AYRI taşır + `status` etiketi:
+      EXECUTION_ELIGIBLE       ⟺ analysis=True ∧ execution_eligible=True
+                                 ∧ iki neden listesi de boş
+      SCORED_EXECUTION_BLOCKED ⟺ analysis=True ∧ execution_eligible=False
+                                 ∧ execution_reasons dolu (skor beyinde
+                                 üretilecek; yalnız emir öncesi engelli)
+      DATA_INSUFFICIENT        ⟺ analysis=False ∧ data_reasons dolu
+    Çelişkiler RED (fail-closed): yanlış status, dolu/boş neden
+    tutarsızlığı, execution_eligible=True ama execution_reasons dolu.
+    """
     if not isinstance(art, dict):
         raise ValueError("artefakt dict değil")
     for k in ("schema_version", "scanner_version", "generated_at_ms",
-              "max_age_ms", "selected", "stats", "integrity_tag"):
+              "max_age_ms", "universe", "stats", "integrity_tag"):
         if k not in art:
             raise ValueError(f"alan eksik: {k}")
     if art["schema_version"] != ARTIFACT_SCHEMA_VERSION:
         raise ValueError(f"bilinmeyen schema_version: {art['schema_version']}")
-    if not isinstance(art["selected"], list) or len(art["selected"]) > 2:
-        raise ValueError("selected liste değil veya >2 (üst-iki sözleşmesi)")
-    for i, c in enumerate(art["selected"]):
+    if not isinstance(art["universe"], list):
+        raise ValueError("universe liste değil")
+    seen = set()
+    for i, c in enumerate(art["universe"]):
         if not isinstance(c, dict) or not c.get("symbol"):
-            raise ValueError(f"selected[{i}] geçersiz")
+            raise ValueError(f"universe[{i}] geçersiz")
         if c.get("rank") != i + 1:
-            raise ValueError(f"selected[{i}].rank={c.get('rank')} "
+            raise ValueError(f"universe[{i}].rank={c.get('rank')} "
                              f"!= {i + 1}")
+        if c["symbol"] in seen:
+            raise ValueError(f"universe[{i}] mükerrer sembol: "
+                             f"{c['symbol']}")
+        seen.add(c["symbol"])
+        analysis = c.get("analysis")
+        exec_elig = c.get("execution_eligible")
+        status = c.get("status")
+        data_reasons = c.get("data_reasons")
+        exec_reasons = c.get("execution_reasons")
+        if not isinstance(analysis, bool):
+            raise ValueError(f"universe[{i}].analysis bool değil: "
+                             f"{analysis!r}")
+        if not isinstance(exec_elig, bool):
+            raise ValueError(f"universe[{i}].execution_eligible bool "
+                             f"değil: {exec_elig!r}")
+        if not isinstance(data_reasons, list):
+            raise ValueError(f"universe[{i}].data_reasons liste değil")
+        if not isinstance(exec_reasons, list):
+            raise ValueError(f"universe[{i}].execution_reasons liste değil")
+        if status == EXECUTION_STATUS_ELIGIBLE:
+            if not (analysis and exec_elig):
+                raise ValueError(f"universe[{i}] {status} ama bayraklar "
+                                 f"çelişkili (analysis={analysis}, "
+                                 f"execution_eligible={exec_elig})")
+            if data_reasons or exec_reasons:
+                raise ValueError(f"universe[{i}] {status} ama neden "
+                                 "taşıyor (çelişki)")
+        elif status == EXECUTION_STATUS_BLOCKED:
+            if not (analysis and not exec_elig):
+                raise ValueError(f"universe[{i}] {status} ama bayraklar "
+                                 f"çelişkili (analysis={analysis}, "
+                                 f"execution_eligible={exec_elig})")
+            if not exec_reasons:
+                raise ValueError(f"universe[{i}] {status} ama execution "
+                                 "nedeni yok (sessiz eleme YOK)")
+            if data_reasons:
+                raise ValueError(f"universe[{i}] {status} ama veri nedeni "
+                                 "taşıyor (çelişki — DATA_INSUFFICIENT olmalı)")
+        elif status == DATA_STATUS_INSUFFICIENT:
+            if analysis:
+                raise ValueError(f"universe[{i}] {status} ama "
+                                 f"analysis=True (çelişki)")
+            if not data_reasons:
+                raise ValueError(f"universe[{i}] {status} ama veri nedeni "
+                                 "yok (sessiz eleme YOK)")
+        else:
+            raise ValueError(f"universe[{i}] bilinmeyen status: "
+                             f"{status!r}")
     if not isinstance(art["stats"], dict):
         raise ValueError("stats dict değil")
     for k in ("generated_at_ms", "max_age_ms"):
@@ -383,7 +542,7 @@ def run_scan(*, artifact_path=DEFAULT_ARTIFACT_PATH, now_ms=None,
              market_max_age_ms=120_000,
              max_abs_funding_rate=DEFAULT_MAX_ABS_FUNDING_RATE,
              client=None, json_out=False):
-    """Bir tarama koşusu: veri topla → tara → sırala → üst-iki → artefakt.
+    """Bir tarama koşusu: veri topla → tara → sırala → TAM EVREN artefaktı.
 
     Dönüş: (exit_code, artifact_or_none). 429/418'de artefakt
     ÜZERİNE YAZILMAZ (bayat artefakt → beyin fail-closed).
@@ -402,25 +561,32 @@ def run_scan(*, artifact_path=DEFAULT_ARTIFACT_PATH, now_ms=None,
         max_spread_pct=max_spread_pct,
         market_max_age_ms=market_max_age_ms,
         max_abs_funding_rate=max_abs_funding_rate)
-    ranked = rank_rows(res["rows"])
-    selected = select_top_two(ranked)
-    art = build_artifact(selected, res["stats"], now_ms=now_ms)
+    universe = select_universe(res["rows"])
+    art = build_artifact(universe, res["stats"], now_ms=now_ms)
     write_artifact_atomic(artifact_path, art)
     st = res["stats"]
     if json_out:
         print(json.dumps(art, ensure_ascii=False, indent=1))
     else:
         print(f"evren: {st['universe_eligible']} uygun / "
-              f"{st['contracts_trading_fapi']} fapi sözleşme; "
-              f"kapı geçen: {st['filter_pass']}")
-        for c in selected:
-            print(f"  #{c['rank']} {c['symbol']} qv="
-                  f"{c['quote_volume_24h']:.0f} spread="
-                  f"{c['spread_pct']:.4f}% rt-maliyet="
-                  f"{c['roundtrip_cost_pct']:.4f}%")
-        if not selected:
-            print("  seçilen aday YOK (iki kaliteli aday yoksa işlem "
-                  "sayısı ikiye çıkarılmaz)")
+              f"{st['contracts_trading_fapi']} fapi sözleşme "
+              f"({st.get('ineligible_contract', 0)} INELIGIBLE_CONTRACT); "
+              f"analiz: {st['analysis_universe']}; "
+              f"execution geçen: {st['execution_eligible_n']}; "
+              f"execution engelli (skorlanacak): "
+              f"{st['scored_execution_blocked_n']}; "
+              f"veri yetersiz: {st['data_insufficient_n']}; "
+              f"artefakt: {len(universe)} sembol (tam evren)")
+        for c in universe[:5]:
+            mark = {"EXECUTION_ELIGIBLE": "OK ",
+                    "SCORED_EXECUTION_BLOCKED": "EXB",
+                    "DATA_INSUFFICIENT": "DAT"}[c["status"]]
+            print(f"  #{c['rank']} [{mark}] {c['symbol']} qv="
+                  f"{(c['quote_volume_24h'] or 0):.0f} spread="
+                  f"{(c['spread_pct'] or 0):.4f}%"
+                  + ("" if c["status"] == "EXECUTION_ELIGIBLE"
+                     else f" neden={','.join(c['execution_reasons']
+                                            or c['data_reasons'])}"))
     print(f"RESULT: OK artefakt={artifact_path} "
           f"(tag={art['integrity_tag'][:12]})")
     return EXIT_OK, art
@@ -454,7 +620,10 @@ def main(argv=None):
         if art is None:
             print(f"RED: {reason}")
             return 2
-        print(f"OK: {len(art['selected'])} aday; tag="
+        n_elig = sum(1 for c in art["universe"]
+                     if c.get("status") == "EXECUTION_ELIGIBLE")
+        print(f"OK: {len(art['universe'])} sembol (tam evren; "
+              f"{n_elig} execution geçen); tag="
               f"{art['integrity_tag'][:12]}; üretilme="
               f"{art['generated_at_ms']}")
         return 0
