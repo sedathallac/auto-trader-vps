@@ -272,10 +272,27 @@ def main():
     # bloklar, sessiz çalışma YOK)
     tf_provider, tf_provider_reason, tf_manifest = _build_tf_provider(ex)
 
+    # P0 ULTRA (BÖLÜM F/§8, 2026-12-14): GİRİŞ karar kaynağı — CANARY_ENTRY_SOURCE
+    # env (canary_brain_runner AYNI etiketi okur; iki süreç farklı arm
+    # edilemez). Varsayılan "legacy" (mevcut quality hattı); "v2" = ACADEMIC
+    # V2 weights artefaktı yolu — arm iken canary_live kaynak guard'ı v2
+    # dışındaki adayları REDdeder (V2_SOURCE_MISMATCH; fail-closed).
+    from canary_v2_adapter import (ENTRY_SOURCE_LEGACY, ENTRY_SOURCES)
+    entry_source = os.environ.get("CANARY_ENTRY_SOURCE", ENTRY_SOURCE_LEGACY)
+    if entry_source not in ENTRY_SOURCES:
+        print(f"FATAL: bilinmeyen CANARY_ENTRY_SOURCE={entry_source!r} "
+              f"(gecerli: {', '.join(ENTRY_SOURCES)})", file=sys.stderr)
+        sys.exit(2)
     lc = LiveCanary(db_path, ex, symbols=universe, t0_ms=t0,
                     filters=filters, liq_model=liq, log_dir=log_dir,
                     signal_source=SIGNAL_SOURCE_BRAIN, brain_source=brain,
-                    tf_evidence_provider=tf_provider)
+                    tf_evidence_provider=tf_provider,
+                    entry_source=entry_source)
+    lc._log("live_orders.jsonl", {
+        "t": int(time.time() * 1000), "kind": "ENTRY_SOURCE_CONFIGURED",
+        "entry_source": entry_source,
+        "note": "giris karar kaynagi etiketi (CANARY_ENTRY_SOURCE; brain "
+                "runner ayni etiketi okur — iki taraf farkli arm edilemez)"})
     if tf_provider is not None:
         lc._log("live_orders.jsonl", {
             "t": int(time.time() * 1000),
@@ -362,6 +379,7 @@ def main():
         "t": int(time.time() * 1000), "kind": "RUNNER_START",
         "first_start": first_start, "t0": t0,
         "signal_source": SIGNAL_SOURCE_BRAIN,
+        "entry_source": entry_source,
         "brain_model_version_expected": MODEL_VERSION,
         "brain_db": brain_db,
         "brain_latest_cycle": brain_cycle,

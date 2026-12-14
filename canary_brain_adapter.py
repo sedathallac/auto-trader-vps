@@ -120,6 +120,13 @@ class BrainDecision:
     # üzerinden kurulur (değerlendirme anı ts DEĞİL). Varsayılan 0 yalnız
     # geriye dönük doğrudan-kurulum uyumu içindir; adapter her zaman yazar.
     decision_bar_open_ts: int = 0
+    # P0 ULTRA (BÖLÜM F, 2026-12-14): V2 kaynak etiketleri — canary_live
+    # kaynak guard'ı (hazırlık §8) bu alanlardan okur; record dict'te de
+    # aynen taşınır (provenance). Varsayılanlar geriye dönük doğrudan-
+    # kurulum (test) uyumu içindir; adapter her zaman kaynaktan yazar.
+    source: str = "legacy"
+    v2_model_version: Optional[str] = None
+    v2_composite_z: Optional[float] = None
 
 
 class BrainDecisionSource:
@@ -214,7 +221,10 @@ class BrainDecisionSource:
                     rec.get("rejection_reasons") or ()),
                 calibration_domain=rec.get("calibration_domain"),
                 price=rec.get("price"),
-                sizing=sizing, record=rec))
+                sizing=sizing, record=rec,
+                source=str(rec.get("source") or "legacy"),
+                v2_model_version=rec.get("v2_model_version"),
+                v2_composite_z=rec.get("v2_composite_z")))
         return out
 
     # ---- execution girişi ----------------------------------------------------

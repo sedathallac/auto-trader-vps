@@ -101,6 +101,8 @@ from canary_tf_gate import (evaluate_unanimous_direction,
                             make_tf_gate_token_value, tf_gate_token_verdict,
                             TF_GATE_CURRENT_CYCLE_KEY,
                             FIVE_TF_UNANIMOUS_BLOCK)
+from canary_v2_adapter import (ENTRY_SOURCE_LEGACY, ENTRY_SOURCE_V2,
+                               ENTRY_SOURCES, V2_MODEL_VERSION)
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -639,7 +641,8 @@ class LiveCanary:
                  operational_max_positions=None,
                  sizing_params: Optional[DynamicSizingParams] = None,
                  tf_gate_mode=TF_GATE_REQUIRED,
-                 tf_evidence_provider=None):
+                 tf_evidence_provider=None,
+                 entry_source=ENTRY_SOURCE_LEGACY):
         self.db_path = str(db_path)
         self.dir = Path(log_dir or os.path.dirname(self.db_path))
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -695,6 +698,16 @@ class LiveCanary:
                 brain_source is None:
             raise ValueError("BRAIN_PRIMARY modu brain_source ister "
                              "(BrainDecisionSource)")
+        # P0 ULTRA (BÖLÜM F/§8, 2026-12-14): GİRİŞ karar kaynağı etiketi.
+        # "legacy" (varsayılan; mevcut quality hattı) | "v2" (ACADEMIC V2
+        # weights artefaktı yolu — canary_brain_runner CANARY_ENTRY_SOURCE
+        # env'iyle AYNI etiketi okur; iki taraf farklı arm edilemez).
+        # v2 arm iken _brain_tick kaynak guard'ı source/v2_model_version
+        # uyuşmayan adayı REDdeder (V2_SOURCE_MISMATCH) — legacy'ye geri
+        # düşüş YOK (fail-closed; hazırlık belgesi §8).
+        self.entry_source = entry_source
+        if self.entry_source not in ENTRY_SOURCES:
+            raise ValueError(f"bilinmeyen entry_source: {entry_source!r}")
         self.brain_source = brain_source
         # GÖREV 2026-12-10 (P1, Aşama 5): 15m+1h+4h ÜÇLÜ ORTAK YÖN KURALI.
         # REQUIRED (varsayılan — üretim kurulumu): üç TF de aynı karar
@@ -2752,7 +2765,10 @@ class LiveCanary:
         now_ms = now_ms or self._now()
         rec = {"t": now_ms, "kind": "LIVE_ENTRY_ATTEMPT", "symbol": symbol,
                "direction": direction, "bar_ts": bar_ts, "ref_px": ref_px,
-               "signal_px": signal_px, "signal_source": self.signal_source}
+               "signal_px": signal_px, "signal_source": self.signal_source,
+               # BÖLÜM F (monitor §8.2): giriş karar kaynağı etiketi —
+               # entry:v2_source kontrolü arm iken bu alandan okur.
+               "entry_source": self.entry_source}
         if decision_id:
             rec["decision_id"] = decision_id
         out = [rec]
@@ -6307,6 +6323,23 @@ class LiveCanary:
                 -(score if isinstance(score, (int, float)) else 0.0),
                 dec.decision_id)
 
+    # P0 ULTRA (BÖLÜM F/§11 T5, 2026-12-14): V2 modu sıralama anahtarı —
+    # birincil ölçüt v2_composite_z (brain runner _global_ranking_key V2
+    # varyantıyla HİZALI: araştırma kompozit skoru önceliklidir; kalite
+    # ölçütü expected_net ikincil). Eksik metrik → demote (mevcut desen:
+    # eksik ölçütlü aday sessizce öne ÇIKARILMAZ, son sıraya alınır ve
+    # kayda geçer). Legacy anahtarın donmuş sözleşmesi DEĞİŞMEDİ.
+    @staticmethod
+    def _brain_candidate_order_key_v2(dec):
+        exp = dec.expected_net_return_pct
+        z = ((dec.record or {}).get("v2_composite_z")
+             if isinstance(dec.record, dict) else None)
+        missing = (exp is None) or (z is None)
+        return (1 if missing else 0,
+                -(z if isinstance(z, (int, float)) else 0.0),
+                -(exp if isinstance(exp, (int, float)) else 0.0),
+                dec.decision_id)
+
     def _brain_tick(self, now_ms, decision_cycle_id=None,
                     decision_cutoff=None):
         """Bir strateji döngüsünde beyin adaylarını değerlendirir.
@@ -6332,18 +6365,67 @@ class LiveCanary:
             # beyin kararındadır; burada sinyal İCAT EDİLMEZ)
             self._log("live_orders.jsonl", tick)
             return out
+        # P0 ULTRA (BÖLÜM F/§8, 2026-12-14): V2 kaynak guard'ı —
+        # entry_source=v2 arm iken kaydı "v2" kaynaklı OLMAYAN (legacy
+        # quality hattı) VEYA v2_model_version beklentiyle uyuşmayan aday
+        # emir zincirine ALINMAZ (fail-closed). RETRYABLE_BLOCK: bekleme
+        # penceresi içinde doğru kaynaklı yeni döngü yeniden değerlendirilir
+        # (yeni sinyal yeni bardadır). Bu katman, legacy ENTRY motorunun
+        # yanlışlıkla yeniden karar kaynağı olmasını önleyen TEK kod
+        # seviyesi savunmadır (monitor §8.2 entry:v2_source denetler).
+        v2_mismatched = []
+        if self.entry_source == ENTRY_SOURCE_V2:
+            _src_ok = []
+            for d in fresh["candidates"]:
+                r = d.record if isinstance(d.record, dict) else {}
+                if r.get("source") == ENTRY_SOURCE_V2 and \
+                        r.get("v2_model_version") == V2_MODEL_VERSION:
+                    _src_ok.append(d)
+                    continue
+                # yarış-güvenli RETRYABLE_BLOCK (tüketilmiş kararı EZMEZ —
+                # _brain_retryable_block sözleşmesi; bkz. 2026-12-11 P0)
+                _wrote = self._brain_retryable_block(d.decision_id, now_ms)
+                v2_mismatched.append({
+                    "decision_id": d.decision_id, "symbol": d.symbol,
+                    "direction": d.direction,
+                    "record_source": r.get("source"),
+                    "record_v2_model_version": r.get("v2_model_version"),
+                    "already_consumed": not _wrote})
+                self._log("live_orders.jsonl", {
+                    "t": now_ms, "kind": "V2_SOURCE_MISMATCH",
+                    "decision_id": d.decision_id, "symbol": d.symbol,
+                    "direction": d.direction,
+                    "record_source": r.get("source"),
+                    "record_v2_model_version": r.get("v2_model_version"),
+                    "expected_v2_model_version": V2_MODEL_VERSION,
+                    "action": ("RETRYABLE_BLOCK" if _wrote
+                               else "ALREADY_CONSUMED_NO_REWRITE"),
+                    "note": "entry_source=v2 arm iken kaynak/v2 surumu "
+                            "uyusmayan aday emir zincirine alinmaz "
+                            "(legacy'ye geri dusus YOK)"})
+                self.rm._event(
+                    "V2_SOURCE_MISMATCH",
+                    f"{d.symbol} aday kaynak uyusmazligi "
+                    f"({d.decision_id}) — RETRYABLE_BLOCK")
+            fresh["candidates"] = _src_ok
+        tick["v2_source_mismatched"] = v2_mismatched
         # deterministik sıra: kalite ölçütleri (eksik metrik → sonda) —
         # sabit Top-N YOK, bütün adaylar değerlendirilir; sınırı risk
         # kapısı koyar (bkz. _brain_candidate_order_key). Eksik metrikli
         # aday sessizce öne ÇIKARILMAZ: demote kaydı + son sıra.
-        ordered = sorted(fresh["candidates"],
-                         key=self._brain_candidate_order_key)
-        demoted = [d.decision_id for d in ordered
-                   if self._brain_candidate_order_key(d)[0] == 1]
+        # BÖLÜM F: v2 arm iken sıralama ölçütü v2_composite_z'dir (V2
+        # varyantı; legacy anahtar sözleşmesi donmuş — değişmedi).
+        _order_key = (self._brain_candidate_order_key_v2
+                      if self.entry_source == ENTRY_SOURCE_V2
+                      else self._brain_candidate_order_key)
+        ordered = sorted(fresh["candidates"], key=_order_key)
+        demoted = [d.decision_id for d in ordered if _order_key(d)[0] == 1]
         if demoted:
             self._log("live_orders.jsonl", {
                 "t": now_ms, "kind": "BRAIN_ORDER_DEMOTE",
-                "reason": "missing_expected_net_or_signal_score",
+                "reason": ("missing_expected_net_or_v2_composite_z"
+                           if self.entry_source == ENTRY_SOURCE_V2
+                           else "missing_expected_net_or_signal_score"),
                 "demoted_decision_ids": demoted,
                 "note": "eksik metrikli adaylar sıranın SONUNA alındı "
                         "(değerlendirildi, öncelik verilmedi)"})
@@ -6424,6 +6506,12 @@ class LiveCanary:
                "decision_bar_open_ts": bar_open,
                "cycle_id": dec.cycle_id, "model_version": dec.model_version,
                "signal_source": SIGNAL_SOURCE_BRAIN,
+               # BÖLÜM F: giriş karar kaynağı denetim alanları (guard §8
+               # zaten kaynağı doğruladı; burada yalnız görünürlük var)
+               "entry_source": self.entry_source,
+               "record_source": dec.source,
+               "v2_model_version": dec.v2_model_version,
+               "v2_composite_z": dec.v2_composite_z,
                "expected_net_return_pct": dec.expected_net_return_pct,
                "expected_transaction_costs_pct":
                    dec.expected_transaction_costs_pct,

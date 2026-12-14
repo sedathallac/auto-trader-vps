@@ -532,7 +532,7 @@ class FakeClock:
 def make_canary(tmpdir, ex=None, t0=T0, verified_liq=True, symbols=None,
                 entry_policy=None, signal_source=None, brain_source=None,
                 operational_max_positions=None, tf_gate_mode="OFF",
-                tf_evidence_provider=None):
+                tf_evidence_provider=None, entry_source=None):
     """Doğrulanmış likidasyon modeli + gerçek filtrelerle LiveCanary.
 
     BLOK32: entry_policy varsayılanı FLIP_ONLY'dur — BLOK30/31/31.1 legacy
@@ -577,6 +577,10 @@ def make_canary(tmpdir, ex=None, t0=T0, verified_liq=True, symbols=None,
     kw["tf_gate_mode"] = tf_gate_mode
     if tf_evidence_provider is not None:
         kw["tf_evidence_provider"] = tf_evidence_provider
+    if entry_source is not None:
+        # P0 ULTRA (BÖLÜM F): V2 giriş kaynağı arm'i — canary_live kaynak
+        # guard'ı (§8) yalnız bu etiketle aktifleşir.
+        kw["entry_source"] = entry_source
     lc = LiveCanary(db, ex, symbols=symbols or ex.symbols, t0_ms=t0,
                     filters=ex.filters, liq_model=liq,
                     clock_ms=ex._clock, log_dir=str(tmpdir),
