@@ -10,13 +10,16 @@ onayı ister (grant disipliniyle aynı desen: açık onay dizesi).
 
 AKTİVASYON SÖZLEŞMESİ:
   1. Kaynak manifest KATI doğrulanır (canary_tf_provider.load_tf_params:
-     sürüm/durum/üç TF/lookback/halflife/min_bars — bozuksa RED).
+     sürüm/durum/beş TF [5m/15m/1h/4h/1d]/lookback/halflife/min_bars —
+     bozuksa RED). Sürüm 2 (P0 ULTRA 2026-12-14): eski üç-TF (v1)
+     kaynaklar RED edilir — karma kapı yok.
   2. status=PROPOSED → yalnız --approve-proposed + doğru --confirm dizesi
      ile aktive edilir. Onay dizesi kaynak dosyanın sha256'ini içerir:
          AKTIVE <sha256[:12]> OPERATOR <ad>
      (yanlış/etkileşimsiz dize RED — uydurma onay YOK).
   3. Üretime yazım ATOMİKTİR (tmp + os.replace). Yazılan dosya:
-       - version: 1, status: FROZEN, params: kaynakla BİREBİR
+       - version: TF_PARAMS_MANIFEST_VERSION (2 — beş TF), status: FROZEN,
+         params: kaynakla BİREBİR
        - provenance: kaynak yolu + kaynak sha256 + params kanonik sha256
          + aktivasyon zamanı/kararı + release commit'i (izlenebilirlik)
   4. Kurulum SONRASI doğrulama: yazılan dosya load_tf_params'ten TEKRAR
@@ -47,12 +50,13 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from canary_tf_provider import TfParamsError, load_tf_params  # noqa: E402
+from canary_tf_provider import (TfParamsError, load_tf_params,          # noqa: E402
+                                TF_PARAMS_MANIFEST_VERSION)
 from release_manifest import expected_commit, git_head        # noqa: E402
 
 DEFAULT_SOURCE = os.path.join(
     "canary_research", "tf_consensus",
-    "tf_params_manifest_proposed_20261210.json")
+    "tf_params_manifest_5tf_proposed_20261214.json")
 DEFAULT_OUT = os.environ.get(
     "CANARY_TF_PARAMS_MANIFEST",
     "/var/lib/futures-canary/tf_params_manifest.json")
@@ -142,8 +146,8 @@ def install(source, out_path, operator=None, approve_proposed=False,
                     "load_tf_params tarafından her kurulumda doğrulanır",
         }
     })
-    out = {"version": 1, "status": "FROZEN", "params": params,
-           "provenance": prov}
+    out = {"version": TF_PARAMS_MANIFEST_VERSION, "status": "FROZEN",
+           "params": params, "provenance": prov}
     d = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".tf_manifest.", suffix=".tmp", dir=d)

@@ -30,7 +30,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from canary_entry_auth import EntryNotAuthorized
-from canary_tf_gate import (TF_15M, TF_1H, TF_4H, INTERVAL_MS,
+from canary_tf_gate import (TF_5M, TF_15M, TF_1H, TF_4H, TF_1D,
+                            INTERVAL_MS,
                             make_tf_evidence, make_tf_gate_token_value,
                             parse_tf_gate_token, tf_gate_token_key,
                             tf_gate_token_verdict, TF_GATE_REQUIRED,
@@ -44,9 +45,12 @@ BAR = 4 * 3600 * 1000
 
 
 def tf3(d15, d1h, d4h, cycle, cutoff):
-    """Üç TF TAM UYUMLU kanıt seti (integration testiyle aynı şema)."""
+    """Beş TF TAM UYUMLU kanıt seti (integration testiyle aynı şema;
+    P0 ULTRA: 5m/1d ek — verilen üç değer tam-uyum senaryolarında
+    yansıtılır)."""
     out = {}
-    for tf, d in ((TF_15M, d15), (TF_1H, d1h), (TF_4H, d4h)):
+    for tf, d in ((TF_5M, d15), (TF_15M, d15), (TF_1H, d1h), (TF_4H, d4h),
+                  (TF_1D, d1h)):
         close = cutoff - 1_000
         out[tf] = make_tf_evidence(
             tf, d, close - INTERVAL_MS[tf], close, quality=80.0,

@@ -72,6 +72,11 @@ ALERT_ENV = os.environ.get(
     "/opt/futures-canary-monitor/alert.env")   # operatör doldurur
 BOT_LOG = os.environ.get(
     "CANARY_MONITOR_BOT_LOG", "/var/log/futures-canary/live_orders.jsonl")
+# P0 ULTRA (BÖLÜM F/§7.7): V2_SOURCE_UNAVAILABLE olayı beynin KENDİ
+# döngü kaydına (brain_cycles.jsonl) yazılır — canlı logunda görünmez.
+BRAIN_CYCLE_LOG = os.environ.get(
+    "CANARY_MONITOR_BRAIN_CYCLE_LOG",
+    "/var/log/futures-canary-brain/brain_cycles.jsonl")
 # P0-A: onaylı release commit'i TEK sürüm manifestinden (eski EXPECT_COMMIT
 # sabiti KALDIRILDI — deploy'da atomik güncellenir; bilinmeyen commit
 # davranışı DEĞİŞMEDİ).
@@ -113,28 +118,54 @@ def _pid_alive(pid):
         return False
 
 
+def _bot_log_tail_records():
+    """Bot logunun son _BOT_LOG_TAIL_BYTES baytındaki JSON kayıtları
+    (eski→yeni sıra; okunamazsa boş liste — tahmin YOK)."""
+    return _jsonl_tail_records(BOT_LOG)
+
+
+def _jsonl_tail_records(path):
+    """Genel jsonl kuyruğu okuyucu (BOT_LOG + BRAIN_CYCLE_LOG aynı
+    pencere sözleşmesiyle; okunamazsa boş liste)."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, errors="replace") as f:
+            if size > _BOT_LOG_TAIL_BYTES:
+                f.seek(size - _BOT_LOG_TAIL_BYTES)
+                f.readline()          # kesilmiş satırı at
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
 def _last_runner_release():
     """Botun son RUNNER_START kaydındaki release kimliği (git_head).
 
     Monitor ve CANARY'nin AYNI release kimliğini doğrulaması (P0-A):
     çalışmakta olan sürecin bildirdiği HEAD, manifestteki onaylı commit
     ile karşılaştırılır. Log okunamazsa/kayıt yoksa None (tahmin YOK)."""
-    try:
-        size = os.path.getsize(BOT_LOG)
-        with open(BOT_LOG, errors="replace") as f:
-            if size > _BOT_LOG_TAIL_BYTES:
-                f.seek(size - _BOT_LOG_TAIL_BYTES)
-                f.readline()          # kesilmiş satırı at
-            lines = f.read().splitlines()
-    except OSError:
-        return None
-    for line in reversed(lines):
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
+    for rec in reversed(_bot_log_tail_records()):
         if rec.get("kind") == "RUNNER_START":
             return rec.get("git_head")
+    return None
+
+
+def _last_runner_entry_source():
+    """Son RUNNER_START kaydındaki giriş karar kaynağı etiketi.
+
+    P0 ULTRA (BÖLÜM F/§8.2): entry_source="v2" arm'i botun KENDİ
+    bildiriminden okunur (env tahmini YOK). Kayıt/alan yoksa None →
+    entry:v2_source kontrolü NA kalır (arm yok sayılmaz)."""
+    for rec in reversed(_bot_log_tail_records()):
+        if rec.get("kind") == "RUNNER_START":
+            return rec.get("entry_source")
     return None
 
 
@@ -225,6 +256,56 @@ class Check:
         if any(r[1] in ("WARN", "UNKNOWN") for r in self.results):
             return "DEGRADED"
         return "HEALTHY"
+
+
+def _check_entry_v2_source(ck):
+    """P0 ULTRA (BÖLÜM F/§8.2 + §7.7): V2 giriş kaynağı guard denetimi.
+
+    entry_source=v2 ARM iken (son RUNNER_START bildirimi) yalnız v2
+    kaynaklı adaylar emir zincirine girebilir; arm sonrası
+    LIVE_ENTRY_ATTEMPT kayıtları v2 DEĞİLSE → CRIT (legacy'ye geri düşüş
+    = sözleşme ihlali; kod seviyesi guard _brain_tick'te REDder, burada
+    ikinci bağımsız gözlemdir). Arm yoksa (legacy) kontrol NA — yanlış
+    alarm YOK. §7.7: arm iken V2_SOURCE_UNAVAILABLE tekrarı (beynin
+    brain_cycles.jsonl kaydında) CRIT."""
+    _esrc = _last_runner_entry_source()
+    if _esrc is None:
+        ck.add("entry:v2_source", "NA",
+               "RUNNER_START kaydında entry_source alanı yok "
+               "(eski release ya da log okunamadı)")
+        return
+    if _esrc != "v2":
+        ck.add("entry:v2_source", "NA",
+               f"arm yok (entry_source={_esrc!r}) — V2 guard pasif")
+        return
+    _tail = _bot_log_tail_records()
+    _i_start = max(
+        (i for i, r in enumerate(_tail)
+         if r.get("kind") == "RUNNER_START"), default=-1)
+    _bad = [r for r in _tail[_i_start + 1:]
+            if r.get("kind") == "LIVE_ENTRY_ATTEMPT"
+            and r.get("entry_source") != "v2"]
+    if _bad:
+        ck.add("entry:v2_source", "CRIT",
+               f"{len(_bad)} LIVE_ENTRY_ATTEMPT v2 kaynaklı DEĞİL "
+               f"(arm sonrası; ilki: {_bad[0].get('symbol', '?')}) "
+               "— legacy'ye geri dusus")
+    else:
+        _att = sum(1 for r in _tail[_i_start + 1:]
+                   if r.get("kind") == "LIVE_ENTRY_ATTEMPT")
+        ck.add("entry:v2_source", "OK",
+               f"v2 arm aktif; arm sonrası {_att} giriş denemesinin "
+               "tamamı v2 kaynaklı (deneme yoksa da ihlal yok)")
+    _unavail = [r for r in _jsonl_tail_records(BRAIN_CYCLE_LOG)
+                if r.get("kind") == "V2_SOURCE_UNAVAILABLE"]
+    if _unavail:
+        ck.add("entry:v2_unavailable", "CRIT",
+               f"v2 arm iken {len(_unavail)} V2_SOURCE_UNAVAILABLE "
+               "olayı — V2 karar kaynağı kullanilamaz durumda "
+               "(weights artefakti yok/bozuk/stale)")
+    else:
+        ck.add("entry:v2_unavailable", "OK",
+               "v2 arm iken kaynak kullanilamaz olayi yok")
 
 
 def run_checks(ck, now_ms):
@@ -483,6 +564,8 @@ def run_checks(ck, now_ms):
                    f"son cycle {age/3600000:.1f}h önce")
     except sqlite3.Error:
         ck.add("brain:freshness", "UNKNOWN", "brain DB okunamadı")
+    # 13 — P0 ULTRA (BÖLÜM F/§8.2): V2 giriş kaynağı guard denetimi.
+    _check_entry_v2_source(ck)
     # 20 — önceki çözülmemiş kritik
     try:
         last = None
@@ -587,7 +670,10 @@ def main():
     run_id = str(uuid.uuid4())
     now_ms = int(time.time() * 1000)
     ck = Check()
-    keys = run_checks(ck, now_ms)
+    # run_checks yan etkisiyle ck'yı doldurur; döndürdüğü duruş anahtarları
+    # yalnız kendi içindeki baseline-sapma kontrollerinde kullanılır
+    # (2026-12-14 lint taraması: ölü atama kaldırıldı)
+    run_checks(ck, now_ms)
     verdict = ck.verdict
     actions = []
     alert_result = None

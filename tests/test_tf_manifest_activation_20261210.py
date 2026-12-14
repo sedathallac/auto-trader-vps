@@ -1,11 +1,15 @@
-"""GÖREV 2026-12-10/11 (P0-C) — TF PARAMETRE MANİFESTİ AKTİVASYON VE
-BÜTÜNLÜK KAPISI TESTLERİ.
+"""GÖREV 2026-12-10/11 (P0-C) + P0 ULTRA 2026-12-14 — TF PARAMETRE
+MANİFESTİ AKTİVASYON VE BÜTÜNLÜK KAPISI TESTLERİ (beş TF).
 
-P0-C kök nedeni: üçlü TF kapısı REQUIRED modda çalışmak için
+P0-C kök nedeni: TF kapısı REQUIRED modda çalışmak için
 /var/lib/futures-canary/tf_params_manifest.json kurulmalı; repodaki aday
-(canary_research/tf_consensus/tf_params_manifest_proposed_20261210.json)
+(canary_research/tf_consensus/tf_params_manifest_5tf_proposed_20261214.json)
 durum=PROPOSED ve etiketi EDGE_NOT_PROVEN. "Öneri niteliğindeki manifest
 otomatik olarak onaylanmış KABUL EDİLMEZ."
+
+P0 ULTRA (BÖLÜM B): sürüm 2 sözleşmesi — manifest BEŞ TF
+(5m/15m/1h/4h/1d) içermek zorunda; üç-TF (v1) kaynak RED (karma kapı
+YOK); kurulum aracı version=TF_PARAMS_MANIFEST_VERSION yazar.
 
 Aktivasyon sözleşmesi (deploy/install_tf_manifest.py):
   1. PROPOSED kaynak yalnız --approve-proposed + DOĞRU onay dizesiyle
@@ -36,11 +40,14 @@ import pytest
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIVE_PREFIXES = ("/var/lib/futures-canary", "/opt/futures-canary")
 
-# gerçek PROPOSED manifestin parametre değerleri (birebir — uydurma yok)
+# gerçek PROPOSED 5TF manifestinin parametre değerleri (birebir —
+# uydurma yok; 5m/1d = P0 ULTRA tanımlı genişletme, optimize DEĞİL)
 PARAMS = {
+    "5m": {"lookback_bars": 288, "halflife_bars": 2016, "min_bars": 289},
     "15m": {"lookback_bars": 288, "halflife_bars": 672, "min_bars": 289},
     "1h": {"lookback_bars": 336, "halflife_bars": 168, "min_bars": 337},
     "4h": {"lookback_bars": 180, "halflife_bars": 42, "min_bars": 181},
+    "1d": {"lookback_bars": 60, "halflife_bars": 7, "min_bars": 61},
 }
 
 
@@ -76,7 +83,7 @@ def tools(tmp_path, monkeypatch):
             "load": load_tf_params}
 
 
-def _write_source(tmp, status="PROPOSED", params=None, version=1,
+def _write_source(tmp, status="PROPOSED", params=None, version=2,
                   name=None):
     src = tmp / (name or f"source_{status}.json")
     src.write_text(json.dumps({
@@ -108,11 +115,15 @@ class TestProposedActivation:
         src = _write_source(tools["tmp"])
         other = _write_source(tools["tmp"], name="source_other.json",
                               params={
+            "5m": {"lookback_bars": 100, "halflife_bars": 50,
+                   "min_bars": 101},
             "15m": {"lookback_bars": 100, "halflife_bars": 50,
                     "min_bars": 101},
             "1h": {"lookback_bars": 100, "halflife_bars": 50,
                    "min_bars": 101},
             "4h": {"lookback_bars": 100, "halflife_bars": 50,
+                   "min_bars": 101},
+            "1d": {"lookback_bars": 100, "halflife_bars": 50,
                    "min_bars": 101}})
         other_sha = tools["im"].file_sha256(other)
         obj, rep = tools["im"].install(
@@ -132,6 +143,7 @@ class TestProposedActivation:
         # üretim dosyası FROZEN + params BİREBİR + mühür doğru
         disk = json.load(open(tools["out"]))
         assert disk["status"] == "FROZEN"
+        assert disk["version"] == 2, "P0 ULTRA: sürüm 2 (beş TF) yazılmalı"
         assert disk["params"] == PARAMS
         act = disk["provenance"]["activation"]
         assert act["source_sha256"] == sha
@@ -157,6 +169,14 @@ class TestInvalidSources:
     def test_missing_tf_rejected(self, tools):
         params = {"15m": PARAMS["15m"], "1h": PARAMS["1h"]}
         src = _write_source(tools["tmp"], params=params)
+        obj, rep = tools["im"].install(src, tools["out"])
+        assert obj is None and "GEÇERSİZ" in rep["error"]
+
+    def test_v1_three_tf_source_rejected(self, tools):
+        """P0 ULTRA B2: sürüm 1 (üç-TF) kaynak RED — karma kapı YOK;
+        geçiş fail-closed (eski v1 üretim manifesti yeni kodla kurulamaz)."""
+        three_tf = {tf: PARAMS[tf] for tf in ("15m", "1h", "4h")}
+        src = _write_source(tools["tmp"], params=three_tf, version=1)
         obj, rep = tools["im"].install(src, tools["out"])
         assert obj is None and "GEÇERSİZ" in rep["error"]
 

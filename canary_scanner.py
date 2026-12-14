@@ -66,8 +66,9 @@ CANARY_SCANNER_ARTIFACT ayarlanmadıysa beyin eski tam-keşif davranışıyla
 çalışır (test/replay uyumluluğu).
 
 SINIRLAR (değişmez): EMİR YOK, imzalı uç YOK, DB yazma YOK; yalnız public
-salt-okunur GET + artefakt dosyası (atomik yazım). TF 15m/1h/4h üçlü yön
-uyumu şartına DOKUNULMAZ (o kapı canary_tf_gate'tedir, burada değil).
+salt-okunur GET + artefakt dosyası (atomik yazım). TF 5m/15m/1h/4h/1d
+beşli yön uyumu şartına DOKUNULMAZ (o kapı canary_tf_gate'tedir, burada
+değil).
 
 Kullanım (VPS / CI):
   python3 canary_scanner.py --once            # tara + artefakt yaz

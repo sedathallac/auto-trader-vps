@@ -1,0 +1,50 @@
+{
+ "version": 2,
+ "status": "PROPOSED",
+ "params": {
+  "5m": {
+   "lookback_bars": 288,
+   "halflife_bars": 2016,
+   "min_bars": 289
+  },
+  "15m": {
+   "lookback_bars": 288,
+   "halflife_bars": 672,
+   "min_bars": 289
+  },
+  "1h": {
+   "lookback_bars": 336,
+   "halflife_bars": 168,
+   "min_bars": 337
+  },
+  "4h": {
+   "lookback_bars": 180,
+   "halflife_bars": 42,
+   "min_bars": 181
+  },
+  "1d": {
+   "lookback_bars": 60,
+   "halflife_bars": 7,
+   "min_bars": 61
+  }
+ },
+ "provenance": {
+  "selected_by": "P0 ULTRA 2026-12-14 (operator Cumali, BOLUM B) — 5TF genisletmesi; 15m/1h/4h degerleri 2026-12-10 walk-forward kalibrasyonundan BIREBIR (degismedi)",
+  "selection_rule": "15m/1h/4h: calibrate_tf_consensus_20261210.py walk-forward (train net Sharpe max). 5m/1d: WALK-FORWARD OPTIMIZE EDILMEDI — donmus tasarim deseni korunarak TANIMLANDI (guvenlik kapisi, getiri avciligi degil): (a) halflife 7 gun duvar saati esdegeri (5m=2016 bar, 1d=7 bar — 42x4h=7g donmus H1 olcek ailesiyle ayni duvar), (b) lookback merdiveni monoton: 5m=24s < 15m=72s < 1h=14g < 4h=30g < 1d=60g",
+  "splits": {
+   "15m_1h_4h_kalibrasyon": "train <=2023-12-31 / val 2024 / oos 2025-01-01..2026-12-10 (donmus, degismedi)",
+   "5m_1d": "KALIBRASYON YOK — tanimsal genisletme (bilincli: kapı guvenlik amacli, parametre madenciligi YASAK)"
+  },
+  "frozen_source": {
+   "path": "/var/lib/futures-canary/tf_params_manifest.json (v1 FROZEN, activated 2026-12-11T14:56:41Z by Cumali @df3ca54)",
+   "params_sha256_v1": "cab11eac232f15e5e30aba66dd616959be61b7572afa400c2175e7a8b115f848",
+   "15m_1h_4h_ayni": true
+  },
+  "labels": [
+   "EDGE_NOT_PROVEN: OOS bootstrap %95 CI sifiri iceriyor (v1 etiketi degismedi)",
+   "GATE_NOT_SIGNAL: 5TF kapisi guvenlik/filtre katmanidir; getiri optimizasyonu amaci TASIMAZ",
+   "5M_1D_NOT_OPTIMIZED: 5m/1d parametreleri donmus desenin zaman-esdeger uzantisi; sonradan walk-forward kalibrasyonu AYRI bir operatör onayi ister"
+  ],
+  "data": "15m/1h/4h kalibrasyon verisi: Binance fapi/v1/klines public; 8 donmus sembol; 2022-01-01..2026-12-10; 1.818.572 bar (v1 provenance aynen)"
+ }
+}

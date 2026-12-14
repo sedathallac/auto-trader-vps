@@ -57,11 +57,21 @@ from canary_brain import (BrainScanner,
                           gate_execution_reasons,
                           eligible_symbols, cycle_decision,
                           DECISION_CANDIDATE, DECISION_REJECTED,
+                          DECISION_NO_TRADE, PredictionRecord,
                           BR_STALE_MARKET_DATA,
                           EXECUTION_STATUS_ELIGIBLE,
+                          EXECUTION_STATUS_BLOCKED,
                           roundtrip_cost_pct,
                           calibration_confidence, MODEL_VERSION)
 from canary_brain_sizing import SizingBrain
+# P0 ULTRA (BÖLÜM F) 2026-12-14: Academic V2 üretim karar kaynağı —
+# CANARY_ENTRY_SOURCE=v2 arm'iyle quality aday-üretim yolu KAPALIR ve
+# adaylar V2 kompozit skorundan üretilir (hazırlık belgesi §4/§7/§8).
+from canary_v2_adapter import (ENTRY_SOURCE_LEGACY, ENTRY_SOURCE_V2,
+                               ENTRY_SOURCES, DEFAULT_WEIGHTS_PATH,
+                               load_weights, score_factors,
+                               is_v2_candidate, V2_MODEL_VERSION)
+from canary_v2_engine import compute_factors
 
 # AŞAMA 7 (S7-D) 2026-11-28: public GET transport retry üst sınırı —
 # canary_exchange ile AYNI politika (geçici ağ/5xx; 4xx retry YOK).
@@ -293,6 +303,8 @@ class BrainRunner:
                  account_key: Optional[str] = None,
                  account_secret: Optional[str] = None,
                  scanner_artifact_path: Optional[str] = None,
+                 entry_source: str = ENTRY_SOURCE_LEGACY,
+                 v2_weights_path: str = DEFAULT_WEIGHTS_PATH,
                  session=None, sleep=None, now_ms=None):
         self.session = session or requests.Session()
         self.sched = RateScheduler(weight_budget_1m, sleep=sleep)
@@ -325,6 +337,17 @@ class BrainRunner:
         # ayarlıysa artefakt GEÇERSİZ/bayatsa yeni aday ÜRETİLMEZ
         # (fail-closed — evren sözleşmesi tarayıcıdan gelir).
         self.scanner_artifact_path = scanner_artifact_path
+        # P0 ULTRA (BÖLÜM F): ENTRY karar kaynağı — "legacy" (mevcut quality
+        # hattı; varsayılan) | "v2" (Academic V2 kompozit; operatör env'i
+        # CANARY_ENTRY_SOURCE). Bilinmeyen değer BAŞLANGIÇTA hızlı hata —
+        # sessiz varsayılan dönüş YOK (signal_source K1 deseni).
+        if entry_source not in ENTRY_SOURCES:
+            raise ValueError(
+                f"BrainRunner: bilinmeyen entry_source: {entry_source!r} "
+                f"({', '.join(ENTRY_SOURCES)} olmalı; env "
+                "CANARY_ENTRY_SOURCE kontrol edin)")
+        self.entry_source = entry_source
+        self.v2_weights_path = v2_weights_path
         self.db = BrainDB(db_path)
         self.log_dir = log_dir
         os.makedirs(log_dir, exist_ok=True)
@@ -429,6 +452,21 @@ class BrainRunner:
                 out.append((open_ts, float(k[4]), float(k[7])))
         return out
 
+    def _klines_closed_ohlc(self, symbol, now_ms):
+        """V2 faktör motoru için TAM OHLCV kapanmış barlar (aynı endpoint,
+        aynı ağırlık — yalnız daha fazla alan saklanır). PIT sözleşmesi
+        canary_v2_engine'de: close_time <= now_ms filtresi burada."""
+        rows = self._get("/fapi/v1/klines",
+                         {"symbol": symbol, "interval": "4h",
+                          "limit": KLINES_LIMIT}, W_KLINES_410)
+        out = []
+        for k in rows:
+            open_ts, close_time = int(k[0]), int(k[6])
+            if close_time <= now_ms:
+                out.append((open_ts, float(k[1]), float(k[2]),
+                            float(k[3]), float(k[4]), float(k[7])))
+        return out
+
     def _account_snapshot(self):
         """Opsiyonel salt-okunur bakiye (VPS'te imzalı GET; yerelde -2015
         olur → None döner, kayıt UNVERIFIED işaretlenir)."""
@@ -520,6 +558,212 @@ class BrainRunner:
         except sqlite3.Error as e:
             return None, None, f"canary_db okunamadı: {e}"
 
+    # ---- boyutlama (legacy akıştan ÇIKARMA; davranış birebir) ----------------
+    def _size_direction(self, s, d, gates, closes, sigma_bar, bar_ts_s,
+                        held_risk, held_series, account, budget_per,
+                        budget_total_consumed):
+        """Maliyet + korelasyon + bütçe sözleşmeleriyle yön boyutlaması.
+        Legacy run_cycle bloğundan kelimesi kelimesine ÇIKARILDİ (V2 yolu
+        aynı sözleşmeyi paylaşır — ayrı boyutlama mantığı İCAT EDİLMEZ).
+        Dönüş: SizingBrain çıktısı | None (maliyet hesaplanamadı)."""
+        costs = roundtrip_cost_pct(
+            gates[s].spread_pct, gates[s].last_funding_rate,
+            cq_model_hold_bars(d))
+        if costs is None:
+            return None
+        held = []
+        for hs, hr in held_risk.items():
+            corr = None
+            if s != hs and hs in held_series:
+                hts, hcl = held_series[hs]
+                corr = corr_aligned(bar_ts_s, closes, hts, hcl)
+            held.append((corr, hr))
+        # AŞAMA 5 (S5-B): kalan bütçeler defterden; sabit 5/10 DEĞİL
+        pos_rem = (0.0 if budget_per is None else max(
+            0.0, MAX_POSITION_NET_LOSS
+            - budget_per.get((s, d), 0.0)))
+        tot_rem = (0.0 if budget_per is None else max(
+            0.0, MAX_CANARY_NET_LOSS
+            - (budget_total_consumed or 0.0)))
+        return self.sizing.size(
+            price=gates[s].price, sigma_bar=sigma_bar,
+            roundtrip_cost_pct=costs,
+            position_budget_remaining=pos_rem,
+            total_budget_remaining=tot_rem,
+            confidence=calibration_confidence(d),
+            held_positions=held,
+            available_balance=(account or {}).get("available_balance"),
+            brackets=None,     # bracket entegrasyonu takip; canlı emir
+                                # yokken tavan UNVERIFIED kalabilir
+            )
+
+    # ---- V2 üretim yolu (P0 ULTRA BÖLÜM F) ------------------------------------
+    def _v2_external_inputs(self, weights, now_ms):
+        """Weights'teki faktör ailelerinin gerektirdiği harici girdiler.
+        Yalnız GERKLİ aileler için ağ çağrısı yapılır (bugün SUPPORTED=0
+        → bu yol hiç çağrılmaz; E ailesi funding geçmişi, F ailesi BTC
+        kline'ı). Hata → None (fail-closed: o ailenin faktörleri None
+        kalır → ilgili semboller SKORLANMAZ)."""
+        cols = {f.col for f in weights.factors}
+        btc_bars = None
+        if cols & {"F1", "F2", "F4"}:
+            try:
+                btc_bars = [(b[0], b[4])
+                            for b in self._klines_closed_ohlc(
+                                "BTCUSDT", now_ms)]
+            except Exception:
+                btc_bars = None
+        return btc_bars, bool(cols & {"E1", "E2", "E3"})
+
+    def _funding_history(self, symbol):
+        """Settled funding geçmişi [(ts, rate)] — E ailesi (limit=100 ≈ 33
+        gün; E3 yalnız 7 gün ister). Ağırlık 1; yalnız E-faktörlü weights
+        varsa çağrılır. Hata → None (fail-closed skor YOK)."""
+        try:
+            rows = self._get("/fapi/v1/fundingRate",
+                             {"symbol": symbol, "limit": 100}, 1)
+            return [(int(r["fundingTime"]), float(r["fundingRate"]))
+                    for r in rows]
+        except Exception:
+            return None
+
+    def _v2_records(self, cycle_id, now_ms, gates, exec_reasons, warm_syms,
+                    ohlc_bars, engine, held_risk, held_series, bar_ts,
+                    account, budget_per, budget_total_consumed):
+        """V2 arm'inde aday üretimi: weights → donmuş motor → kompozit z.
+        Dönüş: (records, candidates, v2_info). Weights UNAVAILABLE →
+        (aday YOK, NO_TRADE, olay kaydı) — legacy'ye geri düşüş YOK."""
+        weights, state = load_weights(self.v2_weights_path, now_ms=now_ms)
+        v2_info = {"entry_source": ENTRY_SOURCE_V2,
+                   "weights_ready": state.ready,
+                   "weights_reason": (state.reason or None),
+                   "weights_path": self.v2_weights_path}
+        records, candidates = [], []
+        if weights is None:
+            v2_info["decision"] = DECISION_NO_TRADE
+            self._log("brain_cycles.jsonl", {
+                "t": now_ms, "kind": "V2_SOURCE_UNAVAILABLE",
+                "reason": state.reason,
+                "weights_path": self.v2_weights_path,
+                "note": "V2 karar kaynağı kullanılamıyor — döngü NO_TRADE "
+                        "(fail-closed; legacy aday üretimi KAPALI)"})
+            return records, candidates, v2_info
+        v2_info["v2_model_version"] = weights.v2_model_version
+        v2_info["v2_factors"] = [f.col for f in weights.factors]
+        v2_info["candidate_min_dir_z"] = weights.candidate_min_dir_z
+        btc_bars, funding_needed = self._v2_external_inputs(weights, now_ms)
+        # market kesiti: analiz evreninin TAMAMI (PIT evren v2 sözleşmesinin
+        # üretim karşılığı) — F3 kendi sembolünü motorda çıkarır
+        market_cs = {}
+        for s, bars in ohlc_bars.items():
+            prev = None
+            for b in bars:
+                if prev is not None:
+                    r = math.log(b[4] / prev)
+                    sm, cnt = market_cs.get(b[0], (0.0, 0))
+                    market_cs[b[0]] = (sm + r, cnt + 1)
+                prev = b[4]
+        funding_cache = {}
+        n_factor_missing = 0
+        n_scored = 0
+        for s in warm_syms:
+            bars = ohlc_bars.get(s) or []
+            funding = None
+            if funding_needed:
+                if s not in funding_cache:
+                    funding_cache[s] = self._funding_history(s)
+                funding = funding_cache[s]
+            st = engine._state(s)
+            closes = st["closes"]
+            sigma_bar = math.sqrt(st["var"]) if st["var"] is not None \
+                and st["var"] > 0 else None
+            score = None
+            reasons_sym = []
+            if len(bars) < weights.min_bars:
+                reasons_sym.append(f"V2_INSUFFICIENT_BARS:{len(bars)}<"
+                                   f"{weights.min_bars}")
+            else:
+                try:
+                    values, _miss = compute_factors(
+                        bars, funding=funding, btc_bars=btc_bars,
+                        market_cs=market_cs,
+                        cols=[f.col for f in weights.factors])
+                    score = score_factors(weights, values)
+                except (ValueError, TypeError, KeyError, ZeroDivisionError,
+                        OverflowError):
+                    score = None
+            if score is None:
+                # fail-closed: eksik faktör verisi → sembol SKORLANMAZ
+                n_factor_missing += 1
+                if not reasons_sym:
+                    reasons_sym.append("V2_FACTOR_MISSING:eksik_faktor_verisi")
+            else:
+                n_scored += 1
+            for d in (1, -1):
+                dir_z = (score["dir_long_z"] if d > 0
+                         else score["dir_short_z"]) if score else None
+                sizing_out = None
+                reasons = list(reasons_sym)
+                if score is not None and is_v2_candidate(weights, score, d):
+                    if exec_reasons.get(s):
+                        reasons.extend(exec_reasons[s])
+                    elif not sigma_bar:
+                        reasons.append("V2_SIGMA_UNAVAILABLE")
+                    else:
+                        sizing_out = self._size_direction(
+                            s, d, gates, closes, sigma_bar, bar_ts[s],
+                            held_risk, held_series, account, budget_per,
+                            budget_total_consumed)
+                        if sizing_out is None:
+                            reasons.append("V2_SIZING_UNAVAILABLE")
+                elif score is not None:
+                    reasons.append(
+                        f"V2_BELOW_THRESHOLD:dir_z={dir_z:+.4f} < "
+                        f"{weights.candidate_min_dir_z:+.4f}")
+                # karar semantiği legacy ile aynı: reasons boş ⟺ aday
+                # (aday boyutlamasız OLAMAZ — sizing yoksa nedeni vardır)
+                rec = PredictionRecord(
+                    symbol=s, direction=d, ts=now_ms, cycle_id=cycle_id,
+                    decision=(DECISION_REJECTED if reasons
+                              else DECISION_CANDIDATE),
+                    regime="V2",
+                    signal_score=None,
+                    quality_threshold=None, quality_pass=None,
+                    calibrated_probability=None,
+                    probability_is_calibrated=False,
+                    expected_gross_return_pct=None,
+                    expected_net_return_pct=None,
+                    expected_transaction_costs_pct=None,
+                    funding_estimate_pct=None, slippage_estimate_pct=None,
+                    prediction_uncertainty_pct=None,
+                    stop_distance_pct=(sizing_out or {}).get(
+                        "stop_distance_pct"),
+                    expected_holding_bars=None,
+                    expected_holding_hours=None,
+                    rejection_reasons=tuple(reasons),
+                    price=gates[s].price, spread_pct=gates[s].spread_pct,
+                    quote_volume_24h=gates[s].quote_volume_24h,
+                    market_data_age_ms=gates[s].market_data_age_ms,
+                    last_funding_rate=gates[s].last_funding_rate,
+                    sigma_bar=sigma_bar,
+                    sizing=sizing_out,
+                    execution_status=(EXECUTION_STATUS_BLOCKED
+                                      if exec_reasons.get(s)
+                                      else EXECUTION_STATUS_ELIGIBLE),
+                    source=ENTRY_SOURCE_V2,
+                    v2_model_version=weights.v2_model_version,
+                    v2_composite_z=(round(dir_z, 6)
+                                    if dir_z is not None else None),
+                    v2_factor_z=({k: round(v, 6) for k, v in
+                                  score.get("factor_z", {}).items()}
+                                 if score else None))
+                records.append(rec)
+                if rec.decision == DECISION_CANDIDATE:
+                    candidates.append(rec)
+        v2_info["scored_symbols"] = n_scored
+        v2_info["factor_missing_symbols"] = n_factor_missing
+        return records, candidates, v2_info
+
     # ---- ana döngü -------------------------------------------------------------
     def run_cycle(self) -> dict:
         t_start = self._now_ms()
@@ -575,7 +819,9 @@ class BrainRunner:
                 if r.split(":")[0] not in seen_prefix)
 
         # 4) kline replay — ANALİZ evreninin TAMAMI (execution engelliler
-        #    DAHİL; kontrolsüz polling YOK — evren kaynağı dondurulmuş)
+        #    DAHİL; kontrolsüz polling YOK — evren kaynağı dondurulmuş).
+        #    P0 ULTRA (BÖLÜM F): v2 arm'inde TAM OHLCV çekilir (donmuş
+        #    faktör motoru o/h/l/c/qv ister; aynı endpoint + ağırlık).
         engine = H1SignalEngine(symbols=analysis)
         quality = cq.QualityModel(engine)
         warm = {}
@@ -584,13 +830,19 @@ class BrainRunner:
         # toplanır (engine.end_bar koşulsuz append eder — h1_adapter).
         # Korelasyon hizalaması bunları kullanır.
         bar_ts = {s: [] for s in analysis}
+        ohlc_bars = {}          # yalnız v2 arm'inde dolu
         for s in analysis:
             try:
-                bars = self._klines_closed(s, now_ms)
+                if self.entry_source == ENTRY_SOURCE_V2:
+                    bars = self._klines_closed_ohlc(s, now_ms)
+                    ohlc_bars[s] = bars
+                    feed = [(b[0], b[4], b[5]) for b in bars]
+                else:
+                    feed = self._klines_closed(s, now_ms)
             except Exception as e:
                 fetch_errors[s] = f"{type(e).__name__}"
                 continue
-            for (open_ts, close, qv) in bars:
+            for (open_ts, close, qv) in feed:
                 engine.end_bar(s, open_ts, close)
                 bar_ts[s].append(open_ts)
                 st = engine._state(s)
@@ -635,72 +887,56 @@ class BrainRunner:
         # 6) her sembol+yön değerlendirmesi
         records = []
         candidates = []
-        # GÖREV 9 §8: feature-hesap başarısı ve skorlanan sembol sayıları
-        # (gözlemlenebilirlik — API çağrısı EKLENMEZ, yalnız kayıt)
+        v2_info = None
+        # GÖREV 9 §8 sayaçları (legacy yolda dolu; v2'de 0 kalır — quality
+        # hesabı v2 arm'inde ÇALIŞMAZ, gözlemlenebilirlik v2_info'dadır)
         quality_computed_syms = set()
         signal_scored_syms = set()
-        for s in warm_syms:
-            st = engine._state(s)
-            closes, n = st["closes"], st["n"]
-            m = (closes[-1] / closes[n - 1 - engine.lookback] - 1.0
-                 if n > engine.lookback else None)
-            sigma_bar = math.sqrt(st["var"]) if st["var"] and st["var"] > 0 \
-                else None
-            for d in (1, -1):
-                q = quality.compute(s, d)
-                if q is not None:
-                    quality_computed_syms.add(s)
-                    if q.get("quality_score") is not None:
-                        signal_scored_syms.add(s)
-                sizing_out = None
-                # aday olabilecek yönlerde (kalite geçti + veri tamam +
-                # P0-B: execution engelli DEĞİL) maliyet/boyutlama hesapla
-                # — kayda denetim izi olarak girer. Execution engelli
-                # sembollerde boyutlama HESAPLANMAZ (emir hazırlığı YOK;
-                # skor ve global sıralama yine üretilir).
-                if q is not None and q.get("quality_pass") and \
-                        not exec_reasons.get(s) and sigma_bar:
-                    costs = roundtrip_cost_pct(
-                        gates[s].spread_pct, gates[s].last_funding_rate,
-                        cq_model_hold_bars(d))
-                    if costs is not None:
-                        held = []
-                        for hs, hr in held_risk.items():
-                            corr = None
-                            if s != hs and hs in held_series:
-                                hts, hcl = held_series[hs]
-                                corr = corr_aligned(bar_ts[s], closes,
-                                                    hts, hcl)
-                            held.append((corr, hr))
-                        # AŞAMA 5 (S5-B): kalan bütçeler defterden; sabit
-                        # 5/10 DEĞİL (tüketilmiş bütçe hesaba katılır)
-                        pos_rem = (0.0 if budget_per is None else max(
-                            0.0, MAX_POSITION_NET_LOSS
-                            - budget_per.get((s, d), 0.0)))
-                        tot_rem = (0.0 if budget_per is None else max(
-                            0.0, MAX_CANARY_NET_LOSS
-                            - (budget_total_consumed or 0.0)))
-                        sizing_out = self.sizing.size(
-                            price=gates[s].price, sigma_bar=sigma_bar,
-                            roundtrip_cost_pct=costs,
-                            position_budget_remaining=pos_rem,
-                            total_budget_remaining=tot_rem,
-                            confidence=calibration_confidence(d),
-                            held_positions=held,
-                            available_balance=(account or {}).get(
-                                "available_balance"),
-                            brackets=None,     # bracket entegrasyonu takip;
-                                                # canlı emir yokken tavan
-                                                # UNVERIFIED kalabilir
-                            )
-                rec = self.scanner.evaluate(
-                    s, d, cycle_id=cycle_id, now_ms=now_ms, gate=gates[s],
-                    quality=q, sigma_bar=sigma_bar, momentum=m,
-                    warm=warm.get(s, False), sizing=sizing_out,
-                    execution_reasons=exec_reasons.get(s, ()))
-                records.append(rec)
-                if rec.decision == DECISION_CANDIDATE:
-                    candidates.append(rec)
+        if self.entry_source == ENTRY_SOURCE_V2:
+            # P0 ULTRA (BÖLÜM F): V2 yolu — quality aday-üretimi KAPALI;
+            # adaylar weights artefaktındaki SUPPORTED faktörlerin
+            # işaret-düzeltmeli kompozit z'sinden üretilir. Weights
+            # UNAVAILABLE → aday YOK + NO_TRADE (fail-closed, §7).
+            records, candidates, v2_info = self._v2_records(
+                cycle_id, now_ms, gates, exec_reasons, warm_syms,
+                ohlc_bars, engine, held_risk, held_series, bar_ts,
+                account, budget_per, budget_total_consumed)
+        else:
+            # legacy yolu (değişmez)
+            for s in warm_syms:
+                st = engine._state(s)
+                closes, n = st["closes"], st["n"]
+                m = (closes[-1] / closes[n - 1 - engine.lookback] - 1.0
+                     if n > engine.lookback else None)
+                sigma_bar = math.sqrt(st["var"]) if st["var"] \
+                    and st["var"] > 0 else None
+                for d in (1, -1):
+                    q = quality.compute(s, d)
+                    if q is not None:
+                        quality_computed_syms.add(s)
+                        if q.get("quality_score") is not None:
+                            signal_scored_syms.add(s)
+                    sizing_out = None
+                    # aday olabilecek yönlerde (kalite geçti + veri tamam +
+                    # P0-B: execution engelli DEĞİL) maliyet/boyutlama hesapla
+                    # — kayda denetim izi olarak girer. Execution engelli
+                    # sembollerde boyutlama HESAPLANMAZ (emir hazırlığı YOK;
+                    # skor ve global sıralama yine üretilir).
+                    if q is not None and q.get("quality_pass") and \
+                            not exec_reasons.get(s) and sigma_bar:
+                        sizing_out = self._size_direction(
+                            s, d, gates, closes, sigma_bar, bar_ts[s],
+                            held_risk, held_series, account, budget_per,
+                            budget_total_consumed)
+                    rec = self.scanner.evaluate(
+                        s, d, cycle_id=cycle_id, now_ms=now_ms,
+                        gate=gates[s],
+                        quality=q, sigma_bar=sigma_bar, momentum=m,
+                        warm=warm.get(s, False), sizing=sizing_out,
+                        execution_reasons=exec_reasons.get(s, ()))
+                    records.append(rec)
+                    if rec.decision == DECISION_CANDIDATE:
+                        candidates.append(rec)
 
         decision = cycle_decision(records)
         n_long = sum(1 for r in candidates if r.direction > 0)
@@ -799,8 +1035,11 @@ class BrainRunner:
             # edilen TÜM kayıtlar (aday + elenen) tek ortak sıralamada;
             # ilk 20 yalnızca GÖRÜNTÜLEME çıktısıdır, aday sayısını
             # sınırlamaz. strategy_engines: bu döngüde her sembolü
-            # değerlendiren mevcut motorların envanteri (§3).
-            "strategy_engines": [MODEL_VERSION],
+            # değerlendiren mevcut motorların envanteri (§3). P0 ULTRA
+            # (BÖLÜM F): v2 arm'inde V2 motoru envantere eklenir.
+            "strategy_engines": ([MODEL_VERSION]
+                                 if self.entry_source != ENTRY_SOURCE_V2
+                                 else [MODEL_VERSION, V2_MODEL_VERSION]),
             "global_ranking_n": len(records),
             "global_ranking_top20": global_ranking_top(records),
             # GÖREV 9 §8 (2026-12-02) — tarama gözlemlenebilirliği.
@@ -832,6 +1071,10 @@ class BrainRunner:
         # düşme YOK; fail-closed kararın gerekçesi kayda geçer)
         if scanner_info is not None:
             funnel["scanner"] = scanner_info
+        # P0 ULTRA (BÖLÜM F): V2 kaynak durumu funnel'da görünür (UNAVAILABLE
+        # gerekçesi dahil — sessiz NO_TRADE YOK)
+        if v2_info is not None:
+            funnel["v2"] = v2_info
 
         summary = {"cycle_id": cycle_id, "ts": now_ms, "decision": decision,
                    "universe_eligible": len(symbols),
@@ -965,6 +1208,14 @@ GLOBAL_RANKING_DISPLAY_N = 20
 
 
 def _global_ranking_key(r):
+    # P0 ULTRA (BÖLÜM F): v2 kaynaklı kayıtlar v2_composite_z ile sıralanır
+    # (hazırlık §5: araştırma-doğrulaması TEK ölçüt; expected_net/signal
+    # v2 kayıtlarında YOKTUR — uydurulMAZ). Eksik z → sonda (demote).
+    if getattr(r, "source", "legacy") == ENTRY_SOURCE_V2:
+        z = getattr(r, "v2_composite_z", None)
+        return (1 if not isinstance(z, (int, float)) else 0,
+                -(z if isinstance(z, (int, float)) else 0.0),
+                r.symbol, r.direction)
     exp = r.expected_net_return_pct
     score = r.signal_score
     missing = exp is None or score is None
@@ -989,6 +1240,8 @@ def global_ranking_top(records, n=GLOBAL_RANKING_DISPLAY_N):
             "rank": i, "symbol": r.symbol, "direction": r.direction,
             "signal_score": r.signal_score,
             "expected_net_return_pct": r.expected_net_return_pct,
+            "source": getattr(r, "source", "legacy"),
+            "v2_composite_z": getattr(r, "v2_composite_z", None),
             "decision": r.decision,
             "reason": (r.rejection_reasons[0]
                        if r.rejection_reasons else "PASS"),
@@ -1051,6 +1304,13 @@ def main():
         # scanner_ranking.json'a ayarlar (deploy/futures-brain.service).
         scanner_artifact_path=(os.environ.get("CANARY_SCANNER_ARTIFACT")
                                or None),
+        # P0 ULTRA (BÖLÜM F): ENTRY karar kaynağı — operatör env'i.
+        # Varsayılan legacy (mevcut davranış); "v2" = Academic V2 kompozit
+        # (weights artefaktı yoksa/bozuksa döngü NO_TRADE — fail-closed).
+        entry_source=os.environ.get("CANARY_ENTRY_SOURCE",
+                                    ENTRY_SOURCE_LEGACY),
+        v2_weights_path=os.environ.get(
+            "CANARY_V2_WEIGHTS", DEFAULT_WEIGHTS_PATH),
         account_key=os.environ.get("BINANCE_KEY"),
         account_secret=os.environ.get("BINANCE_SECRET"))
 

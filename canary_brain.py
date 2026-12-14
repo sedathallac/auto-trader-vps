@@ -269,6 +269,15 @@ class PredictionRecord:
     # P0-B (2026-12-13): analiz/execution ayrımı — skor ÜRETİLDİKTEN sonra
     # belirlenen işlem yapılabilirlik durumu (None = eski akış/uyumluluk).
     execution_status: Optional[str] = None
+    # P0 ULTRA (BÖLÜM F) 2026-12-14: ENTRY karar kaynağı etiketi + Academic
+    # V2 denetim izi. source="v2" kayıtları yalnız CANARY_ENTRY_SOURCE=v2
+    # arm'indeyken beyin üretir; canary_live guard'ı v2 arm iken başka
+    # kaynaklı adayı V2_SOURCE_MISMATCH ile REDder. v2_composite_z bu
+    # KAYDIN YÖNÜNE göre yön-skorudur (dir_long_z / dir_short_z).
+    source: str = "legacy"
+    v2_model_version: Optional[str] = None
+    v2_composite_z: Optional[float] = None
+    v2_factor_z: Optional[dict] = None
 
     def to_dict(self) -> dict:
         d = {"symbol": self.symbol, "direction": self.direction,
@@ -305,7 +314,11 @@ class PredictionRecord:
              "sigma_annualized": self.sigma_annualized,
              "sigma_bar": self.sigma_bar,
              "sizing": self.sizing, "notes": list(self.notes),
-             "execution_status": self.execution_status}
+             "execution_status": self.execution_status,
+             "source": self.source,
+             "v2_model_version": self.v2_model_version,
+             "v2_composite_z": self.v2_composite_z,
+             "v2_factor_z": self.v2_factor_z}
         return d
 
 
