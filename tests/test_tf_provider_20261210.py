@@ -1,13 +1,15 @@
-"""TALİMAT (kalan işler) §4.2 — ÜRETİM TF KANIT SAĞLAYICISI TESTLERİ.
+"""TALİMAT (kalan işler) §4.2 + P0 ULTRA 2026-12-14 (BÖLÜM B) — ÜRETİM
+TF KANIT SAĞLAYICISI TESTLERİ (beş TF: 5m/15m/1h/4h/1d).
 
 canary_tf_provider.py sözleşmeleri (§4.2 kuralları 1-10 + §4.3):
   M1  manifest fail-closed: yok/bozuk/sürüm/sapma → TfParamsError
-      (kodda varsayılan parametre İCAT EDİLMEZ)
+      (kodda varsayılan parametre İCAT EDİLMEZ); sürüm 2 = BEŞ TF
+      sözleşmesi — üç-TF (v1) manifest RED (karma kapı YOK)
   V1  seri doğrulama: tekdüzelik, gap, son TAMAMLANMIŞ mum, stale,
       yetersiz bar, cutoff look-ahead koruması
   S1  sinyal ailesi: TSMOM yön (yükselen/düşen/notr/yetersiz),
       mom_t kalite işareti + yetersizlik → None
-  P1  sağlayıcı: üç TF kanıtı üretir; döngü damgası taşır;
+  P1  sağlayıcı: beş TF kanıtı üretir; döngü damgası taşır;
       yön-bağımsız + (symbol, cycle) önbellek — tek çekim
   P2  sağlayıcı hatası (klines istisnası / seri reddi) → None
       (fail-closed — kısmi kanıt KISMİ GEÇİŞ üretmez)
@@ -26,9 +28,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from canary_tf_gate import (TF_15M, TF_1H, TF_4H, INTERVAL_MS,  # noqa: E402
+from canary_tf_gate import (TF_5M, TF_15M, TF_1H, TF_4H, TF_1D,  # noqa: E402
+                            TF_INTERVALS, INTERVAL_MS,
                             TF_DIRECTION_LONG, TF_DIRECTION_SHORT,
-                            evaluate_triple_direction, TFG_NEUTRAL,
+                            evaluate_unanimous_direction, TFG_NEUTRAL,
                             TFG_SIGNAL_ERROR, TFG_MISSING_TF,
                             TF_GATE_REQUIRED)
 from canary_tf_provider import (TfEvidenceProvider, TfParamsError,  # noqa: E402
@@ -41,9 +44,11 @@ from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary,  # noqa: 
 # Test manifesti: KÜÇÜK lookback'ler (birim test hızı; kalibrasyon
 # değerleri gerçek veri üzerinden ayrıca dondurulur — burada şema)
 TEST_PARAMS = {
+    TF_5M: {"lookback_bars": 10, "halflife_bars": 5, "min_bars": 11},
     TF_15M: {"lookback_bars": 8, "halflife_bars": 5, "min_bars": 9},
     TF_1H: {"lookback_bars": 6, "halflife_bars": 5, "min_bars": 7},
     TF_4H: {"lookback_bars": 4, "halflife_bars": 5, "min_bars": 5},
+    TF_1D: {"lookback_bars": 3, "halflife_bars": 5, "min_bars": 4},
 }
 
 B = T0 + 40 * INTERVAL_MS[TF_4H]     # 4h hizalı ortak mum sınırı
@@ -128,12 +133,28 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaises(TfParamsError):
                 load_tf_params(p)
 
+    def test_v1_three_tf_manifest_rejected(self):
+        """P0 ULTRA B2: üç-TF (v1) manifest RED — karma kapı YOK (üç TF
+        kanıtla beş TF kapısı açılamaz); geçiş fail-closed."""
+        with tempfile.TemporaryDirectory() as d:
+            three_tf = {tf: TEST_PARAMS[tf] for tf in
+                        (TF_15M, TF_1H, TF_4H)}
+            p = write_manifest(d, params=three_tf, version=1)
+            with self.assertRaises(TfParamsError):
+                load_tf_params(p)
+        # eski (donmuş v1) üretim PROPOSED dosyası da RED edilmeli
+        with self.assertRaises(TfParamsError):
+            load_tf_params(os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "canary_research", "tf_consensus",
+                "tf_params_manifest_proposed_20261210.json"))
+
     def test_valid_manifest_loads(self):
         with tempfile.TemporaryDirectory() as d:
             p = write_manifest(d)
             out = load_tf_params(p)
             self.assertEqual(out[TF_15M]["lookback_bars"], 8)
-            self.assertEqual(set(out), {TF_15M, TF_1H, TF_4H})
+            self.assertEqual(set(out), set(TF_INTERVALS))
 
 
 class ValidateSeriesTests(unittest.TestCase):
@@ -246,7 +267,7 @@ class ProviderUnitTests(unittest.TestCase):
         self.manifest = write_manifest(self.tmp.name)
         self.calls = []
         rows = {}
-        for tf in (TF_15M, TF_1H, TF_4H):
+        for tf in TF_INTERVALS:
             n = TEST_PARAMS[tf]["min_bars"] + 6
             rows[("ETHUSDT", tf)] = make_rows(INTERVAL_MS[tf], n)
         self.rows = rows
@@ -265,10 +286,10 @@ class ProviderUnitTests(unittest.TestCase):
             symbol, direction, self.now if now is None else now,
             cycle, self.cutoff if cutoff is None else cutoff)
 
-    def test_p1_produces_three_tf_evidence_with_cycle_stamp(self):
+    def test_p1_produces_five_tf_evidence_with_cycle_stamp(self):
         ev = self._call()
         self.assertIsNotNone(ev, self.provider.last_error)
-        self.assertEqual(set(ev), {TF_15M, TF_1H, TF_4H})
+        self.assertEqual(set(ev), set(TF_INTERVALS))
         for tf, e in ev.items():
             self.assertEqual(e["direction"], TF_DIRECTION_LONG,
                              f"{tf} yükselen seride LONG olmalı")
@@ -281,11 +302,11 @@ class ProviderUnitTests(unittest.TestCase):
             self.assertIsInstance(e["quality"], float)
         # her TF için tam olarak BİR çekim
         self.assertEqual([c[1] for c in self.calls],
-                         [TF_15M, TF_1H, TF_4H])
+                         [TF_5M, TF_15M, TF_1H, TF_4H, TF_1D])
 
     def test_p1b_short_series_direction(self):
-        """Düşen seri → üçü de SHORT kanıtı."""
-        for tf in (TF_15M, TF_1H, TF_4H):
+        """Düşen seri → beşi de SHORT kanıtı."""
+        for tf in TF_INTERVALS:
             n = TEST_PARAMS[tf]["min_bars"] + 6
             self.rows[("ETHUSDT", tf)] = make_rows(
                 INTERVAL_MS[tf], n, drift=-0.5)
@@ -308,7 +329,7 @@ class ProviderUnitTests(unittest.TestCase):
         n_calls = len(self.calls)
         ev2 = self._call(cycle="SC2")                 # yeni döngü
         self.assertIsNotNone(ev2)
-        self.assertEqual(len(self.calls), n_calls + 3,
+        self.assertEqual(len(self.calls), n_calls + len(TF_INTERVALS),
                          "farklı döngü → kanıt TAŞINMAZ, yeni çekim")
         self.assertEqual(ev2[TF_15M]["decision_cycle_id"], "SC2")
 
@@ -329,16 +350,16 @@ class ProviderUnitTests(unittest.TestCase):
         self.assertIn("decision_cycle_id", self.provider.last_error)
 
     def test_p3_neutral_momentum_evidence_blocks_gate(self):
-        """Notr momentum → kanıt ÜRETİLİR ama error taşır → üçlü kapı
+        """Notr momentum → kanıt ÜRETİLİR ama error taşır → beşli kapı
         RED (nötr = elenme, §5.3)."""
-        for tf in (TF_15M, TF_1H, TF_4H):
+        for tf in TF_INTERVALS:
             n = TEST_PARAMS[tf]["min_bars"] + 6
             self.rows[("ETHUSDT", tf)] = make_rows(
                 INTERVAL_MS[tf], n, drift=0.0)        # düz seri
         ev = self._call()
         self.assertIsNotNone(ev)
-        v = evaluate_triple_direction(ev, "ETHUSDT", 1, self.now,
-                                      "SC1", self.cutoff)
+        v = evaluate_unanimous_direction(ev, "ETHUSDT", 1, self.now,
+                                         "SC1", self.cutoff)
         self.assertFalse(v["ok"])
         reasons = " | ".join(v["reasons"])
         self.assertIn(TFG_SIGNAL_ERROR, reasons)
@@ -369,7 +390,7 @@ class ProviderIntegrationTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _load_tf_rows(self, drift=0.5):
-        for tf in (TF_15M, TF_1H, TF_4H):
+        for tf in TF_INTERVALS:
             n = TEST_PARAMS[tf]["min_bars"] + 6
             self.ex.kline_data_tf[("ETHUSDT", tf)] = make_rows(
                 INTERVAL_MS[tf], n, drift=drift)
@@ -384,8 +405,8 @@ class ProviderIntegrationTests(unittest.TestCase):
             decision_cycle_id=cycle, decision_cutoff=self.cutoff)
         return recs[0]
 
-    def test_i1_real_provider_triple_match_fills(self):
-        """Yükselen üç seri + gerçek TfEvidenceProvider → kapı GEÇER,
+    def test_i1_real_provider_five_tf_match_fills(self):
+        """Yükselen beş seri + gerçek TfEvidenceProvider → kapı GEÇER,
         jeton basılır, FILLED. Kanıt SAĞLAYICIDAN gelir (tf_evidence
         parametresi YOK)."""
         self._load_tf_rows(drift=0.5)
@@ -395,12 +416,12 @@ class ProviderIntegrationTests(unittest.TestCase):
         self.assertEqual(rec["result"], "FILLED", rec)
         self.assertEqual(len(self._entry_posts()), 1)
         audit = rec["tf_gate"]["audit"]
-        for tf in (TF_15M, TF_1H, TF_4H):
+        for tf in TF_INTERVALS:
             self.assertEqual(audit["tf"][tf]["direction"], 1)
             self.assertEqual(audit["tf"][tf]["bar_close_ts"], B)
 
     def test_i1b_direction_mismatch_via_real_provider(self):
-        """Düşen üç seri + LONG adayı → sağlayıcı gerçek SHORT kanıtı
+        """Düşen beş seri + LONG adayı → sağlayıcı gerçek SHORT kanıtı
         üretir → kapı yön uyuşmazlığından RED."""
         self._load_tf_rows(drift=-0.5)
         self.lc.tf_evidence_provider = TfEvidenceProvider(
@@ -412,7 +433,7 @@ class ProviderIntegrationTests(unittest.TestCase):
         self.assertEqual(self._entry_posts(), [])
 
     def test_i2_stale_series_blocks(self):
-        """Üç seri de 3×aralık bayat → sağlayıcı None → BLOKE; POST YOK
+        """Seriler bayat → sağlayıcı None → BLOKE; POST YOK
         (fail-closed — kısmi/eksik kanıt geçiş DEĞİLDİR)."""
         self._load_tf_rows(drift=0.5)
         # saati ileri al: son 15m mumu 45 dk bayat (izin 30 dk)
@@ -497,20 +518,28 @@ class RunnerWiringTests(unittest.TestCase):
 
 
 class ProposedManifestTests(unittest.TestCase):
-    """Teslim edilen PROPOSED manifest şeması (üretim aktivasyonu =
-    operatör kararı; şema bozulması testte YAKALANMALI)."""
+    """Teslim edilen PROPOSED 5TF manifest şeması (üretim aktivasyonu =
+    operatör kararı; şema bozulması testte YAKALANMALI). P0 ULTRA
+    2026-12-14: yeni aday = beş TF (5m/15m/1h/4h/1d)."""
 
     PATH = os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "canary_research", "tf_consensus",
-        "tf_params_manifest_proposed_20261210.json")
+        "tf_params_manifest_5tf_proposed_20261214.json")
 
     def test_proposed_manifest_loads(self):
         p = load_tf_params(self.PATH)
+        self.assertEqual(set(p), set(TF_INTERVALS))
         self.assertEqual(p[TF_15M]["lookback_bars"], 288)
         self.assertEqual(p[TF_1H]["lookback_bars"], 336)
         self.assertEqual(p[TF_4H]["lookback_bars"], 180,
                          "4h lookback DONMUS (H1) — kalibrasyona kapalı")
-        for tf in (TF_15M, TF_1H, TF_4H):
+        # P0 ULTRA genişletmesi: 5m/1d (walk-forward optimize EDİLMEDİ —
+        # donmuş desenin zaman-esdeğer uzantısı; provenance belgeler)
+        self.assertEqual(p[TF_5M]["lookback_bars"], 288)    # 24 saat
+        self.assertEqual(p[TF_1D]["lookback_bars"], 60)     # 60 gün
+        self.assertEqual(p[TF_5M]["halflife_bars"], 2016)   # 7 gün
+        self.assertEqual(p[TF_1D]["halflife_bars"], 7)      # 7 gün
+        for tf in TF_INTERVALS:
             self.assertGreaterEqual(p[tf]["min_bars"],
                                     p[tf]["lookback_bars"] + 1)
 
@@ -521,6 +550,7 @@ class ProposedManifestTests(unittest.TestCase):
             m = json.load(f)
         self.assertEqual(m["status"], "PROPOSED")
         self.assertIn("EDGE_NOT_PROVEN", json.dumps(m))
+        self.assertIn("5M_1D_NOT_OPTIMIZED", json.dumps(m))
 
 
 if __name__ == "__main__":

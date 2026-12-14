@@ -1,14 +1,15 @@
-"""GÖREV 2026-12-10 (P1, Aşama 5) — ÜÇLÜ YÖN KAPISI ENTEGRASYON TESTLERİ.
+"""GÖREV 2026-12-10 (P1, Aşama 5) + P0 ULTRA 2026-12-14 — BEŞLİ YÖN
+KAPISI ENTEGRASYON TESTLERİ (5m/15m/1h/4h/1d).
 
-Talimat 10.2 sırası: sinyal testleri (test_tf_gate_signals_20261210.py,
-26/26) → aday seçimi (Aşama 6) → ENTRY ENTEGRASYONU (bu dosya).
+Talimat 10.2 sırası: sinyal testleri (test_tf_gate_signals_20261210.py)
+→ aday seçimi (Aşama 6) → ENTRY ENTEGRASYONU (bu dosya).
 
 Kanıt sözleşmesi: ENTRY gönderimi yalnız FakeExchange.post_calls üzerinde
 kanıttır (gerçek borsa çağrısı YOK; ağ YOK; geçici DB).
 
-Kapsam (talimat §5 + §5.5 bypass yasağı):
+Kapsam (talimat §5 + §5.5 bypass yasağı + P0 ULTRA BÖLÜM B4):
   - REQUIRED + kanıt yok/sağlayıcı yok → fail-closed BLOKE, POST YOK
-  - REQUIRED + üçlü TAM uyum → FILLED (jeton yazılır, §5.5 kanıt zinciri)
+  - REQUIRED + beşli TAM uyum → FILLED (jeton yazılır, §5.5 kanıt zinciri)
   - REQUIRED + yön uyuşmazlığı → BLOKE (geri alınabilir; yeni döngüde
     yeni kanıtla TEKRAR değerlendirilebilir)
   - tf_evidence_provider sözleşmesi (çağrı imzası + hata → fail-closed
@@ -32,7 +33,8 @@ from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary,  # noqa: 
                                  prime, T0)
 
 from canary_tf_gate import (make_tf_evidence, tf_gate_token_key,  # noqa: E402
-                            INTERVAL_MS, TF_15M, TF_1H, TF_4H,
+                            INTERVAL_MS, TF_5M, TF_15M, TF_1H, TF_4H,
+                            TF_1D, TF_INTERVALS,
                             TF_GATE_REQUIRED, TF_GATE_OFF,
                             TF_GATE_TOKEN_TTL_MS,
                             TFG_MISSING_TF, TFG_DIRECTION_MISMATCH)
@@ -43,18 +45,25 @@ RUNNER = os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "canary_runner.py")
 
 
-def tf3(d15, d1h, d4h, cycle, cutoff):
-    """Üç TF için TAM UYUMLU-varsayılan kanıt seti: her mum cutoff'tan
+def tf5(d5m, d15, d1h, d4h, d1d, cycle, cutoff):
+    """Beş TF için TAM UYUMLU-varsayılan kanıt seti: her mum cutoff'tan
     hemen önce kapanmış, iyi biçimli, taze, seri süreklilik kanıtlı,
     döngü damgalı (test_tf_gate_signals_20261210.ev ile aynı şema)."""
     out = {}
-    for tf, d in ((TF_15M, d15), (TF_1H, d1h), (TF_4H, d4h)):
+    for tf, d in ((TF_5M, d5m), (TF_15M, d15), (TF_1H, d1h), (TF_4H, d4h),
+                  (TF_1D, d1d)):
         close = cutoff - 1_000
         out[tf] = make_tf_evidence(
             tf, d, close - INTERVAL_MS[tf], close, quality=80.0,
             signal_ts=cutoff, series_continuous=True,
             decision_cycle_id=cycle, decision_cutoff=cutoff)
     return out
+
+
+# Tarihsel ad (üçlü dönemden) — beşli sözleşme: 15m değeri 5m'ye,
+# 1h değeri 1d'ye yansıtılır (yalnız TAM UYUM senaryolarında kullanılır)
+def tf3(d15, d1h, d4h, cycle, cutoff):
+    return tf5(d15, d15, d1h, d4h, d1h, cycle, cutoff)
 
 
 class TFGateIntegrationTests(unittest.TestCase):
@@ -108,10 +117,11 @@ class TFGateIntegrationTests(unittest.TestCase):
         self.assertEqual(self._entry_posts(), [])
 
     def test_required_triple_match_fills_and_writes_token(self):
-        """LLL + LONG adayı → FILLED; POST kanıtı + jeton TÜKETİMİ (v2:
-        tek kullanım — başarılı gönderimden sonra jeton KALMAZ) +
-        §5.5 kanıt zinciri (audit TF başına anlık görüntü taşır)."""
-        ev = tf3(1, 1, 1, "SC1", self._cutoff())
+        """Beşli TAM uyum + LONG adayı → FILLED; POST kanıtı + jeton
+        TÜKETİMİ (v2: tek kullanım — başarılı gönderimden sonra jeton
+        KALMAZ) + §5.5 kanıt zinciri (audit TF başına anlık görüntü
+        taşır)."""
+        ev = tf5(1, 1, 1, 1, 1, "SC1", self._cutoff())
         rec = self._try("ETHUSDT", 1, T0 + 4 * 3600_000, evidence=ev)
         self.assertEqual(rec["result"], "FILLED")
         self.assertEqual(len(self._entry_posts()), 1)
@@ -119,11 +129,11 @@ class TFGateIntegrationTests(unittest.TestCase):
         # POST sonrası sembolde jeton KALMAMALIDIR (kalıcı yetki yok)
         tok = self.lc._get_state(tf_gate_token_key("ETHUSDT"))
         self.assertFalse(tok, f"jeton tüketilmeli, kalan: {tok!r}")
-        # §5.5: karar kaydı TAM TF kanıtı taşır
+        # §5.5: karar kaydı TAM TF kanıtı taşır (beşi de)
         audit = rec["tf_gate"]["audit"]
         self.assertEqual(audit["symbol"], "ETHUSDT")
         self.assertEqual(audit["decision_cycle_id"], "SC1")
-        for tf in (TF_15M, TF_1H, TF_4H):
+        for tf in TF_INTERVALS:
             self.assertEqual(audit["tf"][tf]["direction"], 1)
 
     def test_required_mismatch_blocks_then_new_cycle_match_fills(self):
@@ -131,7 +141,7 @@ class TFGateIntegrationTests(unittest.TestCase):
         (LLL) değerlendirilir ve FILLED — ret kararı kalıcı tüketim
         DEĞİLDİR (BD_RETRYABLE_BLOCK sözleşmesi)."""
         rec = self._try("ETHUSDT", 1, T0 + 4 * 3600_000,
-                        evidence=tf3(1, 1, -1, "SC1", self._cutoff()))
+                        evidence=tf5(1, 1, 1, 1, -1, "SC1", self._cutoff()))
         self.assertEqual(rec["result"], "BLOCKED")
         self.assertIn(TFG_DIRECTION_MISMATCH,
                       " | ".join(rec["tf_gate"]["reasons"]))

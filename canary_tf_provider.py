@@ -1,10 +1,12 @@
-"""canary_tf_provider.py — ÜRETİM 15m/1h/4h TF kanıt sağlayıcısı (§4.2).
+"""canary_tf_provider.py — ÜRETİM 5m/15m/1h/4h/1d TF kanıt sağlayıcısı.
 
-TALİMAT (kalan işler) §4.2: üçlü kapıyı GERÇEK Brain veri hattına bağla.
-Bu modül, canary_live.tf_evidence_provider sözleşmesini gerçekleştirir:
+TALİMAT (kalan işler) §4.2: kapıyı GERÇEK Brain veri hattına bağla.
+P0 ULTRA 2026-12-14 (BÖLÜM B): beşli (5m+15m+1h+4h+1d) kapı. Bu modül,
+canary_live.tf_evidence_provider sözleşmesini gerçekleştirir:
 
   (symbol, direction, now_ms, decision_cycle_id, decision_cutoff)
-      → {"15m": kanıt, "1h": kanıt, "4h": kanıt}   (veya None)
+      → {"5m": kanıt, "15m": kanıt, "1h": kanıt, "4h": kanıt,
+         "1d": kanıt}   (veya None)
 
 SİNYAL TANIMI (§4.3 — uydurma YOK):
   Yön = donmuş H1 TSMOM ailesinin AYNI formülü, TF'e özgü lookback'le:
@@ -12,15 +14,21 @@ SİNYAL TANIMI (§4.3 — uydurma YOK):
       yön = +1 (m > 0) / −1 (m < 0) / None (hesaplanamadı)
   Kalite = mom_t analogu (BLOK32 ölçüm ailesi):
       mom_t = m / (σ_bar · √L)   — t-istatistiği benzeri, ölçeksiz
-  Parametreler (L, halflife) MANİFEST dosyasından gelir ve ancak
-  walk-forward/OOS kalibrasyonuyla dondurulur (aşağıda PROVENANCE).
+  Parametreler (L, halflife) MANİFEST dosyasından gelir; 15m/1h/4h
+  değerleri walk-forward/OOS kalibrasyonuyla dondurulmuştur (aşağıda
+  PROVENANCE). 5m/1d değerleri P0 ULTRA genişletmesidir: donmuş tasarım
+  deseni (zaman-esdeğer lookback merdivesi + 7 günlük halflife)
+  korunarak TANIMLANMIŞTIR — getiri maksimizasyonu için
+  walk-forward OPTİMİZE EDİLMEMİŞTİR (bilinçli: güvenlik kapısı).
   Kaynak kodda eşik/lookback İCAT EDİLMEZ.
 
-VERİ BÜTÜNLÜĞÜ (§4.2 kuralları 2-7):
-  - her TF yalnız SON TAMAMLANMIŞ mumunu kullanır (open+aralık <= now)
+VERİ BÜTÜNLÜĞÜ (§4.2 kuralları 2-7 + P0 ULTRA B3):
+  - her TF yalnız SON TAMAMLANMIŞ mumunu kullanır (open+aralık <= now);
+    1d için en son TAMAMLANMIŞ UTC günlük mum (Binance 1d klines
+    00:00 UTC'de açılır/kapanır)
   - seri süreklilik: tekdüze artan open_ts + ardışık barlar arası tam
     aralık (gap → series_continuous=False → tf gate TFG_GAP ret)
-  - stale: son tamamlanmış mum yaşı 2×aralığı aşarsa ret
+  - stale: son tamamlanmış mum yaşı 2×aralığı aşarsa ret (1d → 48 sa)
   - look-ahead: cutoff'tan SONRA kapanan mum kullanılmaz (tf gate
     ayrıca denetler — burada veri tarafı da uygular)
   - duplicate open_ts → seri RED
@@ -41,7 +49,8 @@ import math
 import os
 from typing import Optional
 
-from canary_tf_gate import (TF_15M, TF_1H, TF_4H, INTERVAL_MS,
+from canary_tf_gate import (TF_5M, TF_15M, TF_1H, TF_4H, TF_1D,
+                            TF_INTERVALS, INTERVAL_MS,
                             TF_DIRECTION_LONG, TF_DIRECTION_SHORT,
                             make_tf_evidence)
 
@@ -59,7 +68,13 @@ from canary_tf_gate import (TF_15M, TF_1H, TF_4H, INTERVAL_MS,
 # TfParamsError (manifest sonradan DEĞİŞTİRİLMİŞ → sağlayıcı kurulmaz →
 # REQUIRED TF kapısı ENTRY'leri fail-closed bloklar). Alan yoksa (ör.
 # doğrudan araştırma çıktısı) yapısal doğrulama tek başına geçerli.
-TF_PARAMS_MANIFEST_VERSION = 1
+#
+# SÜRÜM 2 (P0 ULTRA 2026-12-14): manifest BEŞ TF (5m/15m/1h/4h/1d)
+# içermek zorundadır. Sürüm 1 (üç TF) manifestler RED edilir — karma
+# kapı YOKTUR (üç TF kanıtla beş TF kapısı açılamaz). Eski üretim
+# manifesti v1 iken yeni kod çalışırsa sağlayıcı KURULAMAZ → REQUIRED
+# TF kapısı ENTRY'leri fail-closed bloklar (geçiş güvenliği).
+TF_PARAMS_MANIFEST_VERSION = 2
 
 
 class TfParamsError(Exception):
@@ -93,11 +108,11 @@ def load_tf_params(manifest_path):
     if status not in ("FROZEN", "PROPOSED"):
         raise TfParamsError(f"manifest durumu geçersiz: {status!r}")
     params = m.get("params")
-    if not isinstance(params, dict) or \
-            set(params) != {TF_15M, TF_1H, TF_4H}:
-        raise TfParamsError("manifest üç TF (15m/1h/4h) içermeli")
+    if not isinstance(params, dict) or set(params) != set(TF_INTERVALS):
+        raise TfParamsError(
+            "manifest beş TF (5m/15m/1h/4h/1d) içermeli — sürüm 2 sözleşmesi")
     out = {}
-    for tf in (TF_15M, TF_1H, TF_4H):
+    for tf in TF_INTERVALS:
         p = params[tf]
         if not isinstance(p, dict):
             raise TfParamsError(f"{tf}: param bloğu dict değil")
@@ -265,6 +280,10 @@ class TfEvidenceProvider:
         self._cache = {}
         self._max_cache = int(max_cache)
         self.last_error = None
+        # P0 ULTRA B4: TF başına son durum (denetim/reason-kod ayrımı
+        # için — 'ok' / 'klines_hatasi: …' / 'seri_reddi: …' / 'notr').
+        # Karar yoluna DEĞİL, yalnız gözlemlenebilirliğe hizmet eder.
+        self.last_tf_status = {}
 
     # -- tek TF kanıtı -----------------------------------------------------
     def _evidence_for_tf(self, tf, symbol, now_ms, decision_cycle_id,
@@ -276,16 +295,19 @@ class TfEvidenceProvider:
             rows = self._klines_fn(symbol, tf, limit)
         except Exception as e:                     # noqa: BLE001 — fail-closed
             self.last_error = f"{tf} klines hatası: {type(e).__name__}: {e}"
+            self.last_tf_status[tf] = f"klines_hatasi: {e}"
             return None
         ok, reason, last_idx, meta = validate_kline_series(
             rows, interval_ms, now_ms, p["min_bars"],
             decision_cutoff=decision_cutoff)
         if not ok:
             self.last_error = f"{tf} seri reddi: {reason}"
+            self.last_tf_status[tf] = f"seri_reddi: {reason}"
             return None
         closes = [float(r[4]) for r in rows[:last_idx + 1]]
         direction = tsmom_direction(closes, p["lookback_bars"])
         if direction is None:
+            self.last_tf_status[tf] = "notr"
             return make_tf_evidence(
                 tf, None, meta["last_bar_open_ts"],
                 meta["last_bar_close_ts"], quality=None,
@@ -295,6 +317,7 @@ class TfEvidenceProvider:
                 decision_cutoff=decision_cutoff)
         quality = momentum_quality(closes, p["lookback_bars"],
                                    p["halflife_bars"])
+        self.last_tf_status[tf] = "ok"
         return make_tf_evidence(
             tf, direction, meta["last_bar_open_ts"],
             meta["last_bar_close_ts"], quality=quality,
@@ -305,8 +328,8 @@ class TfEvidenceProvider:
     # -- canary_live sözleşmesi ---------------------------------------------
     def __call__(self, symbol, direction, now_ms, decision_cycle_id,
                  decision_cutoff):
-        """(§4.2) üç TF kanıtı; herhangi biri alınamazsa None (fail-closed
-        — kısmi kanıt KISMİ GEÇİŞ üretmez)."""
+        """(§4.2 + P0 ULTRA B1) beş TF kanıtı; herhangi biri alınamazsa
+        None (fail-closed — kısmi kanıt KISMİ GEÇİŞ üretmez)."""
         if not decision_cycle_id:
             self.last_error = "decision_cycle_id YOK"
             return None
@@ -315,7 +338,7 @@ class TfEvidenceProvider:
         if hit is not None:
             return hit
         out = {}
-        for tf in (TF_15M, TF_1H, TF_4H):
+        for tf in TF_INTERVALS:
             ev = self._evidence_for_tf(tf, symbol, now_ms,
                                        decision_cycle_id, decision_cutoff)
             if ev is None:

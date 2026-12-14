@@ -94,11 +94,13 @@ from canary_stop_risk import (contract_tolerance_usdt,
                               position_stop_budget, protection_usable_budget,
                               stop_applicable, stop_loss_estimate,
                               stop_trigger_price)
-from canary_tf_gate import (evaluate_triple_direction, verdict_block_summary,
+from canary_tf_gate import (evaluate_unanimous_direction,
+                            verdict_block_summary,
                             tf_gate_token_key, TF_GATE_REQUIRED,
                             TF_GATE_OFF, TF_GATE_TOKEN_TTL_MS,
                             make_tf_gate_token_value, tf_gate_token_verdict,
-                            TF_GATE_CURRENT_CYCLE_KEY)
+                            TF_GATE_CURRENT_CYCLE_KEY,
+                            FIVE_TF_UNANIMOUS_BLOCK)
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -1992,7 +1994,7 @@ class LiveCanary:
                 + "; ".join(detail)[:180] + ")")
 
     def _tf_gate_required(self):
-        """Aşama 5: üçlü yön kapısı bu kurulumda ZORUNLU mu?"""
+        """Aşama 5: beşli yön kapısı bu kurulumda ZORUNLU mu?"""
         return self.tf_gate_mode == TF_GATE_REQUIRED
 
     def _mint_tf_gate_token(self, symbol, direction, decision_cycle_id,
@@ -2028,7 +2030,7 @@ class LiveCanary:
     def _tf_gate_verdict(self, symbol, direction, now_ms,
                          decision_cycle_id, decision_cutoff,
                          evidence=None):
-        """Aşama 5 (P1): 15m+1h+4h üçlü ortak yön değerlendirmesi.
+        """P0 ULTRA (BÖLÜM B): 5m+15m+1h+4h+1d BEŞLİ ortak yön değerlendirmesi.
 
         REQUIRED modda: kanıt (evidence) parametreyle verilmişse onu,
         yoksa tf_evidence_provider'dan alınanı değerlendirir. Sağlayıcı
@@ -2036,9 +2038,10 @@ class LiveCanary:
         değil KANIT beklemek). OFF modda None döner (yalnız test
         fabrikası — üretim kurulumu REQUIRED'dır).
 
-        Dönen değer canary_tf_gate.evaluate_triple_direction sözleşmesi:
-        {ok, reasons, audit} — audit ENTRY kaydına aynen yazılır (§5.5
-        denetim izi)."""
+        Dönen değer canary_tf_gate.evaluate_unanimous_direction sözleşmesi:
+        {ok, verdict, reasons, reason_codes, audit} — audit ENTRY kaydına
+        aynen yazılır (§5.5 denetim izi); verdict = FIVE_TF_UNANIMOUS_PASS
+        / FIVE_TF_UNANIMOUS_BLOCK (P0 ULTRA B4)."""
         if not self._tf_gate_required():
             return None
         if evidence is None and self.tf_evidence_provider is not None:
@@ -2068,7 +2071,7 @@ class LiveCanary:
                         f"{str(detail)[:280]} — fail-closed RET")
                 except Exception:
                     pass
-        return evaluate_triple_direction(
+        return evaluate_unanimous_direction(
             evidence_by_tf=evidence, symbol=symbol, direction=direction,
             now_ms=now_ms, decision_cycle_id=decision_cycle_id,
             decision_cutoff=decision_cutoff)
@@ -2584,15 +2587,17 @@ class LiveCanary:
                 pass
             raise EntryNotAuthorized(
                 "DATA_INTEGRITY", " | ".join(fc_reasons)[:300])
-        # AŞAMA 5 (P1) 2026-12-10 + §4.5 (kalan işler): üçlü yön jetonu v2 —
-        # REQUIRED modda ENTRY sınıfı emir, try_entry kritik bölümünde
-        # basilmiş, TAZE, YÖN+DÖNGÜ+INTENT kapsamlı ve HENÜZ TÜKETİLMEMİŞ
-        # jeton ister. Jeton yok/bozuk/eski/yön-döngü-intent uyuşmaz /
-        # zaten tüketilmiş → emir ÇIKMAZ. Bu, gönderim kapısına ulaşan
-        # HİÇBİR yolun (eski H1-only / legacy / fallback / gelecek kod
-        # yolları dahil) üçlü kanıtsız ENTRY gönderememesinin FİZİKSEL
-        # garantidir (§5.5 bypass yasağı). Tüketim compare-and-delete ile
-        # ATOMİKTİR: aynı jetonla ikinci ENTRY POST mümkün değildir.
+        # AŞAMA 5 (P1) 2026-12-10 + §4.5 (kalan işler) + P0 ULTRA 2026-12-14
+        # (BÖLÜM B4): beşli yön jetonu v2 — REQUIRED modda ENTRY sınıfı
+        # emir, try_entry kritik bölümünde basilmiş, TAZE, YÖN+DÖNGÜ+INTENT
+        # kapsamlı ve HENÜZ TÜKETİLMEMİŞ jeton ister. Jeton yok/bozuk/eski/
+        # yön-döngü-intent uyuşmaz / zaten tüketilmiş → emir ÇIKMAZ. Bu,
+        # gönderim kapısına ulaşan HİÇBİR yolun (eski H1-only / legacy /
+        # fallback / gelecek kod yolları dahil) BEŞLİ (5m+15m+1h+4h+1d)
+        # kanıtsız ENTRY gönderememesinin FİZİKSEL garantisidir (§5.5 bypass
+        # yasağı + P0 ULTRA B4 merkezi son kontrol). Tüketim
+        # compare-and-delete ile ATOMİKTİR: aynı jetonla ikinci ENTRY POST
+        # mümkün değildir.
         if self._tf_gate_required():
             try:
                 tok = self._get_state(tf_gate_token_key(symbol))
@@ -2615,14 +2620,15 @@ class LiveCanary:
                     self.rm._event(
                         "ENTRY_TF_GATE_BLOCKED",
                         f"{symbol} yön {direction} cid {client_order_id!r}: "
-                        f"üçlü yön jetonu reddi ({tok_reason}) — "
-                        "15m+1h+4h kanıtsız ENTRY ÇIKMAZ")
+                        f"beşli yön jetonu reddi ({tok_reason}) — "
+                        f"{FIVE_TF_UNANIMOUS_BLOCK}: "
+                        "5m+15m+1h+4h+1d kanıtsız ENTRY ÇIKMAZ")
                 except Exception:
                     pass
                 raise EntryNotAuthorized(
                     "TF_GATE",
-                    f"üçlü yön (15m+1h+4h) kanıt jetonu geçersiz — "
-                    f"{tok_reason}")
+                    f"beşli yön (5m+15m+1h+4h+1d) kanıt jetonu geçersiz "
+                    f"({FIVE_TF_UNANIMOUS_BLOCK}) — {tok_reason}")
 
     def _submit_exchange_order(self, symbol, side, type_, *,
                                quantity=None, reduce_only=None,
@@ -2736,12 +2742,13 @@ class LiveCanary:
         nihai boyut _sizing (borsa filtreleri) + rm.check_order (CROSS risk
         kapısı) tarafından belirlenir (AI önerisi doğrudan emir DEĞİLDİR).
 
-        AŞAMA 5 (P1) 2026-12-10: decision_cycle_id/decision_cutoff — bu
-        girişin karar döngüsü kimliği/kanıt toplama anı (strategy_tick
-        üretir, üçlü yön kapısı bu ikisi üzerinden değerlendirir; §5.5).
-        tf_evidence: çağıranın (beyin/karar katmanı) döngü başında
-        topladığı üçlü TF kanıtı — verilmezse tf_evidence_provider
-        aranır. Üçlü uyumsuzluk/kanıt yokluğu → RET (geri alınabilir)."""
+        AŞAMA 5 (P1) 2026-12-10 + P0 ULTRA 2026-12-14: decision_cycle_id/
+        decision_cutoff — bu girişin karar döngüsü kimliği/kanıt toplama
+        anı (strategy_tick üretir, beşli yön kapısı bu ikisi üzerinden
+        değerlendirir; §5.5). tf_evidence: çağıranın (beyin/karar
+        katmanı) döngü başında topladığı beşli TF kanıtı — verilmezse
+        tf_evidence_provider aranır. Beşli uyumsuzluk/kanıt yokluğu →
+        RET (geri alınabilir)."""
         now_ms = now_ms or self._now()
         rec = {"t": now_ms, "kind": "LIVE_ENTRY_ATTEMPT", "symbol": symbol,
                "direction": direction, "bar_ts": bar_ts, "ref_px": ref_px,
@@ -2832,7 +2839,8 @@ class LiveCanary:
             self.rm._event("ENTRY_BLOCKED",
                            f"{symbol} {' | '.join(blockers)[:300]}")
             return out
-        # AŞAMA 5 (P1) 2026-12-10: 15m+1h+4h ÜÇLÜ ORTAK YÖN KAPISI.
+        # AŞAMA 5 (P1) 2026-12-10 + P0 ULTRA 2026-12-14 (BÖLÜM B):
+        # 5m+15m+1h+4h+1d BEŞLİ ORTAK YÖN KAPISI.
         # REQUIRED modda kanıt (çağırandan VEYA sağlayıcıdan) değerlendirilir;
         # uyumsuzluk/eksik/stale/bozuk → RET (geri alınabilir — sonraki
         # döngüde yeni kanıtla yeniden değerlendirilir). Karar kaydı tam TF
@@ -2876,7 +2884,9 @@ class LiveCanary:
         if tf_verdict is not None:
             rec["tf_gate"] = {
                 "ok": tf_verdict["ok"],
+                "verdict": tf_verdict.get("verdict"),
                 "reasons": tf_verdict["reasons"],
+                "reason_codes": tf_verdict.get("reason_codes") or [],
                 "audit": tf_verdict["audit"]}
             if not tf_verdict["ok"]:
                 if not self._brain_retryable_block(decision_id, now_ms):
@@ -3042,7 +3052,7 @@ class LiveCanary:
                             "ENTRY_BLOCKED",
                             f"{symbol} {' | '.join(gate_blockers)[:300]}")
                         return out
-                    # AŞAMA 5 (P1) + §4.5: v2 üçlü yön jetonu AŞAĞIDA,
+                    # AŞAMA 5 (P1) + §4.5: v2 beşli yön jetonu AŞAĞIDA,
                     # intent client id sahiplenildikten SONRA basilir
                     # (eski konum risk kapısı reddinde YETKİ BIRAKIYORDU —
                     # jeton intent'e bağlı DEĞİLDİ ve tüketilmiyordu).
@@ -3083,7 +3093,7 @@ class LiveCanary:
                     # AŞAMA 3: INTENT deftere yazıldı → karar KALICI olarak
                     # ayrıldı (cid sahiplendi; mükerrer POST önlenir)
                     self._brain_sig_write(decision_id, BD_RESERVED_INTENT)
-                    # §4.5 (kalan işler): v2 üçlü yön jetonu — intent
+                    # §4.5 (kalan işler): v2 beşli yön jetonu — intent
                     # sahiplenildikten HEMEN SONRA, gönderimden HEMEN ÖNCE
                     # basilir (arada yalnızca gönderim kapısı var). Jeton
                     # yön+döngü+cutoff+mint+BU cid'ye bağlı; guard
@@ -3226,11 +3236,12 @@ class LiveCanary:
         R3-P0 (2026-12-09): koruma sağlığı da flock altında YENİDEN
         okunur — HALT bayrağından bağımsız fail-closed giriş engeli.
 
-        AŞAMA 5 (P1) 2026-12-10: 15m+1h+4h üçlü yön kanıtı da burada
-        YENİDEN değerlendirilir (saf fonksiyon — ağ YOK; kanıt karar
+        AŞAMA 5 (P1) 2026-12-10 + P0 ULTRA 2026-12-14 (BÖLÜM B4):
+        5m+15m+1h+4h+1d beşli yön kanıtı da burada YENİDEN
+        değerlendirilir (saf fonksiyon — ağ YOK; kanıt karar
         döngüsünün kesiti olduğundan yeniden FETCH edilmez, aynı kanıt
         üzerindeki değerlendirme TOCTOU kapalı olacak şekilde tekrar
-        çalışır). REQUIRED modda üçlü uyumsuzluk → ret; geçerse jeton
+        çalışır). REQUIRED modda beşli uyumsuzluk → ret; geçerse jeton
         try_entry kritik bölümünde yazılır.
         """
         reasons = []
@@ -3259,9 +3270,10 @@ class LiveCanary:
         if not auth.authorized:
             reasons.append(f"ENTRY_AUTH ({auth.code}: {auth.detail}) — "
                            "bağımsız giriş yetkisi YOK")
-        # AŞAMA 5 (P1): üçlü yön yeniden değerlendirmesi (kapı altı).
+        # AŞAMA 5 (P1) + P0 ULTRA: beşli yön yeniden değerlendirmesi
+        # (kapı altı).
         if self._tf_gate_required():
-            tfv = evaluate_triple_direction(
+            tfv = evaluate_unanimous_direction(
                 evidence_by_tf=tf_evidence, symbol=symbol or "",
                 direction=direction,
                 now_ms=now_ms if now_ms is not None else self._now(),
@@ -6299,9 +6311,10 @@ class LiveCanary:
                     decision_cutoff=None):
         """Bir strateji döngüsünde beyin adaylarını değerlendirir.
 
-        AŞAMA 5 (P1): decision_cycle_id/decision_cutoff — bu strateji
-        döngüsünün kimliği/kesiti; üçlü yön kapısı adayları bu ikisi
-        üzerinden değerlendirir (§5.4: üç TF aynı döngü kesitinde)."""
+        AŞAMA 5 (P1) + P0 ULTRA: decision_cycle_id/decision_cutoff — bu
+        strateji döngüsünün kimliği/kesiti; beşli yön kapısı adayları bu
+        ikisi üzerinden değerlendirir (§5.4: beş TF aynı döngü
+        kesitinde)."""
         fresh = self.brain_source.fresh_candidates(now_ms)
         tick = {"t": now_ms, "kind": "BRAIN_TICK",
                 "signal_source": SIGNAL_SOURCE_BRAIN,
@@ -6334,7 +6347,7 @@ class LiveCanary:
                 "demoted_decision_ids": demoted,
                 "note": "eksik metrikli adaylar sıranın SONUNA alındı "
                         "(değerlendirildi, öncelik verilmedi)"})
-        # AŞAMA 6 (§5) — üçlü konsensüs ÖN FİLTRESİ: REQUIRED modda bu
+        # AŞAMA 6 (§5) — beşli konsensüs ÖN FİLTRESİ: REQUIRED modda bu
         # döngünün kesitinde TF kapısını GEÇMEYEN aday emir zincirine
         # ALINMAZ (kalite sıralaması yalnız YÜRÜTÜLEBİLİR adaylar arasında
         # anlamlıdır). Kanıt sağlayıcı (symbol, cycle) önbelleğinden
@@ -6399,7 +6412,7 @@ class LiveCanary:
         """Tek beyin adayını giriş zincirine taşır (dedup → boyut doğrulama
         → taze fiyat → sapma kapısı → try_entry).
 
-        AŞAMA 5 (P1): döngü kimliği/kesiti üçlü yön kapısına taşınır."""
+        AŞAMA 5 (P1): döngü kimliği/kesiti beşli yön kapısına taşınır."""
         # AŞAMA 3 (P1): karar barının açılışı — kimlik alanı + T0 kapısı
         # bu değer üzerinden kurulur (değerlendirme anı dec.ts DEĞİL;
         # doğrudan kurulumlarda alan yoksa ts'den türetilir)

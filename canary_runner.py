@@ -266,9 +266,10 @@ def main():
                                       str(DEFAULT_MAX_AGE_MS))),
         expected_model_version=MODEL_VERSION)
 
-    # AŞAMA 5 (§4.2): üçlü TF kapısını GERÇEK veri hattına bağla —
-    # sağlayıcı kurulumu (manifest yok → None + neden; REQUIRED kapı
-    # fail-closed ENTRY bloklar, sessiz çalışma YOK)
+    # AŞAMA 5 (§4.2) + P0 ULTRA (BÖLÜM B) 2026-12-14: BEŞLİ (5m/15m/1h/4h/1d)
+    # TF kapısını GERÇEK veri hattına bağla — sağlayıcı kurulumu (manifest
+    # yok/sürüm-2 değil → None + neden; REQUIRED kapı fail-closed ENTRY
+    # bloklar, sessiz çalışma YOK)
     tf_provider, tf_provider_reason, tf_manifest = _build_tf_provider(ex)
 
     lc = LiveCanary(db_path, ex, symbols=universe, t0_ms=t0,
@@ -281,8 +282,9 @@ def main():
             "kind": "TF_PROVIDER_ATTACHED",
             "manifest": tf_manifest,
             "params": tf_provider.params,
-            "note": "uclu TF kapisi GERCEK 15m/1h/4h kline hattina "
-                    "bagli (kanit saglayici uretim konfigurasyonunda)"})
+            "note": "besli TF kapisi (5m/15m/1h/4h/1d) GERCEK kline "
+                    "hattina bagli (kanit saglayici uretim "
+                    "konfigurasyonunda)"})
     else:
         lc._log("live_orders.jsonl", {
             "t": int(time.time() * 1000),

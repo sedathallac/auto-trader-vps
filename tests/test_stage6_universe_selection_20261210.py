@@ -6,7 +6,8 @@ Kapsam (talimat §5 zorunlu kabul koşulları):
         seçilir (aynı döngüde sonraki aday dolar)
   S6-3  ENTRY_UNKNOWN (POST zaman aşımı) bütçeyi TÜKETİR — ikinci aday
         aynı döngüde POST EDEMEZ (mükerrer giriş riski yok)
-  S6-4  üçlü konsensüs ÖN FİLTRESİ: REQUIRED modda TF kapısını geçmeyen
+  S6-4  beşli (5m/15m/1h/4h/1d) konsensüs ÖN FİLTRESİ: REQUIRED modda TF
+        kapısını geçmeyen
         aday emir zincirine ALINMAZ (brainsig YAZILMAZ → kalıcı ret değil)
   S6-5  ön filtrelenen aday YENİDEN DEĞERLENDİRİLEBİLİR: yeni döngüde
         geçerli kanıtla dolar (retryable sözleşme)
@@ -36,7 +37,8 @@ from canary_brain_adapter import (BrainDecisionSource, SIGNAL_SOURCE_BRAIN,
                                   decision_id_for,
                                   decision_bar_open_ts_for)
 from canary_brain import MODEL_VERSION
-from canary_tf_gate import TF_GATE_REQUIRED, INTERVAL_MS, TF_15M, TF_1H, TF_4H
+from canary_tf_gate import (TF_GATE_REQUIRED, INTERVAL_MS, TF_4H,
+                            TF_INTERVALS)
 from canary_tf_provider import TfEvidenceProvider
 
 BAR = 4 * 3600 * 1000
@@ -115,10 +117,10 @@ class Stage6Base(unittest.TestCase):
     # ---- yardımcılar -------------------------------------------------------
 
     def _load_tf_rows(self, drift_by_sym=None):
-        """Üç TF kline verisi (son mum B'de kapanır)."""
+        """Beş TF kline verisi (son mum B'de kapanır)."""
         for s in SYMS:
             drift = (drift_by_sym or {}).get(s, 0.5)
-            for tf in (TF_15M, TF_1H, TF_4H):
+            for tf in TF_INTERVALS:
                 n = TEST_PARAMS[tf]["min_bars"] + 6
                 self.ex.kline_data_tf[(s, tf)] = make_rows(
                     INTERVAL_MS[tf], n, boundary=B, drift=drift)
