@@ -1,6 +1,6 @@
 # CANARY ACADEMIC V2 — PLACEBO/KONTROL KUSUR ONARIM PAKETİ (2026-12-14)
 
-**Durum**: ONARIM UYGULANDI — sonuçlar bekleniyor/eklendi
+**Durum**: ONARIM UYGULANDI + KOŞUM TAMAMLANDI (2026-12-14 02:41–05:41 UTC, gerçek exit=1) — sonuçlar §3'te
 **Mod**: EXPLORATORY / POST-HOC — donmuş prereg'in parçası DEĞİLDİR
 **Kapsam**: `CANARY_ACADEMIC_V2_FINAL_ACCEPTANCE_AND_MIGRATION_20261214.md`
 bölüm A.1'de teşhis edilen kontrol-tasarım kusurlarının onarımı; donmuş
@@ -48,9 +48,78 @@ Duman testi (2026-12-14, `smoke_truncation.log`): 1000BONKUSDT, 2 nokta —
 `leak_ext=[] leak_bars=[] repro=[]` (üretim değerleriyle birebir
 yeniden-üretim dahil). Makine doğrulandı.
 
-## 3. Sonuçlar (koşum tamamlanınca doldurulur)
+## 3. Sonuçlar (koşum tamamlandı — 2026-12-14)
 
-<!-- PLACEHOLDER_SONUCLAR -->
+**Koşum**: `placebo_v2.py` tam batarya, başlangıç 2026-12-14 02:41:23 UTC
+(DB meta), bitiş 05:41 UTC (log/db zaman damgası); toplam ~3s. Gerçek exit
+code: **1** (R5 kuralı: herhangi bir kapı FAIL → 1; `sys.exit(1 if f else
+0)`, fails listesi dolu). Kayıtlar: `placebo_v2.db` (ayrı DB) +
+`placebo_v2.log`. Donmuş pipeline artefaktlarına yazma YOK (ic_results.db
+mtime değişmedi).
+
+### Kapı sonuçları
+
+| Kapı | Sonuç | Kanıt |
+|------|-------|-------|
+| G-kanarya | **PASS** | FAKE_FUTURE=REJECT, 28 faktör ACCEPT |
+| G-zaman | **PASS** | feat ts>signal_end: 0; funding pencere dışı: 0 (R4: artık DB'ye YAZILIYOR) |
+| G-pit | **PASS** | feat kayıtları segment bars aralığı dışında: 0 |
+| G-sızıntı (R2 üç-koşu kesme testi) | **PASS** | 72 (seg,ts) × 32 kolon = **2304 karşılaştırma; harici-girdi sızması 0; bar-geçmişi sızması 0; üretimden sapma 0** (2229s) |
+| G-placebo (R1 sembol-takas) | **FAIL — 28/28 faktör** | fwer 0,090–0,205 (eşik ≤0,07); bkz. ayrıntı aşağıda |
+| R3 ayrık kaydırma (betimsel) | raporlandı | t=−5,15…+3,99; kapı DEĞİL |
+
+**Genel karar: RED** (G-placebo kritik FAIL; R5 exit=1).
+
+### R2 — asıl onarım hedefi: TEMİZ
+
+Üretim faktör motoru (`features._segment_features`) örneklenen her
+(seg,ts) noktasında üç koşumda (tam geçmiş / ts'e kadar bar / ts'te kesik
+harici girdi) **birebir aynı değeri** üretti ve üretim feat değeriyle
+özdeş kaldı: 2304/2304. Donmuş pipeline'ın PIT hizalamasında veri-düzeyi
+sızıntı YOK; yeniden-üretilebilirlik sapması YOK. D1/D2 kusurlarının
+"kontrol-tasarım" kusurları olduğu (üretim sızması olmadığı) böylece
+veri-düzeyinde doğrulandı.
+
+### R1 — sembol-takas placebo: 28/28 FAIL (fwer 0,090–0,205)
+
+| Özet | Değer |
+|------|-------|
+| B | 200 (deterministik, zlib.crc32 tohum) |
+| \|t\|>1,645 oranı — min | 0,090 (C5) |
+| \|t\|>1,645 oranı — medyan | 0,135 |
+| \|t\|>1,645 oranı — maks | 0,205 (C6) |
+| Eşik | ≤ 0,07 → 28/28 FAIL |
+
+**Kalibrasyon notu (EXPLORATORY gözlem; hiçbir eşik değiştirilmedi):**
+istatistiğin nominal büyüklüğüyle eşik uyumsuzdur — N(0,1) null altında
+P(\|t\|>1,645)=0,10; eşik 0,07'nin geçilebilmesi null t'nin N(0,1)'den
+*dar* olmasını gerektirir. Yani ideal kalibre edilmiş null dahi bu eşiği
+geçemez; gözlenen 0,09–0,135 bandındaki faktörlerin çoğu nominal 0,10'a
+yakın (B4 0,095, F3 0,100, C5 0,090), C6 (0,205) ise ~5 SE üzerinde
+gerçek aşırı-dağılım gösterir. Bu, **donmuş eşik tanımının** bir özelliği
+olup veriye değil kriter tanımına aittir; V3 preregi (§5 G-placebo) aynı
+eşikle dondurulmuştur — değişiklik operatör kararıdır (prereg §11: her
+değişiklik = iptal + yeniden kayıt).
+
+### R3 — ayrık-pencere kaydırma (Δ=32 gün, BETİRİMSEL)
+
+28 faktör t-değerleri: −5,15 (C6) ile +3,99 (B4) arasında; n=4548. Etiket
+penceresi [t, t+1g] ile bilgi penceresi [t+2g, t+32g] ayrık olduğundan
+içerme mekanik olarak imkânsız; anlamlı t'ler kalıcılık-aracılı ötümleme
+ile uyumlu (prereg V3 §5'te önceden sabitlenen yorum kuralı). Kapı DEĞİL.
+
+### Sonuçların anlamı (sınırlar dahil)
+
+1. **V2 RESEARCH_ACCEPTANCE RED değişmez.** R1 düzeltilmiş placebo da
+   FAIL: sembol-takası null'unda bile anlamlılık oranı eşiğin üzerinde.
+   SUPPORTED faktör YOK (0/28). Post-hoc onarım sonuçları confirmatory
+   statü taşımaz (§4).
+2. **PIT/veri bütünlüğü temiz çıktı** — R2'nin sıfır-sapma sonucu, V2
+   döngüsündeki RED'in kök nedeninin *veri sızıntısı değil*, sinyal
+   kanıtı eksikliği/kontrol tasarımı olduğunu gösterir.
+3. **Canlı etkisi**: PLACEBO_V2 = FAIL → V2 canlı ENTRY yetkisi YOK
+   (BÖLÜM F'de adaptör fail-closed UNAVAILABLE olarak kalır); replay
+   kapalı; STRATEGY_NO_GO sürer.
 
 ## 4. Kalan engeller ve operatör kararları (kanıt-durumu)
 
