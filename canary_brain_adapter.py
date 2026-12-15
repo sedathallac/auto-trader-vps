@@ -127,6 +127,9 @@ class BrainDecision:
     source: str = "legacy"
     v2_model_version: Optional[str] = None
     v2_composite_z: Optional[float] = None
+    # OPERATÖR TALİMATI 2026-12-15 §1: çalışma modu etiketi — canary_live
+    # kaynak guard'ı bu alanı da doğrular (mod uyuşmazlığı → RED).
+    v2_mode: Optional[str] = None
 
 
 class BrainDecisionSource:
@@ -224,7 +227,8 @@ class BrainDecisionSource:
                 sizing=sizing, record=rec,
                 source=str(rec.get("source") or "legacy"),
                 v2_model_version=rec.get("v2_model_version"),
-                v2_composite_z=rec.get("v2_composite_z")))
+                v2_composite_z=rec.get("v2_composite_z"),
+                v2_mode=rec.get("v2_mode")))
         return out
 
     # ---- execution girişi ----------------------------------------------------
