@@ -570,5 +570,74 @@ class TestM5Construction(unittest.TestCase):
                         v2_mode=V2_MODE_UNWEIGHTED_EXPERIMENTAL)
 
 
+# --------------------------------------------------------------- M6
+class TestM6MonitorModeAware(unittest.TestCase):
+    """Monitor entry:v2_unavailable denetimi mod-farkındalığı.
+
+    OPERATÖR TALİMATI 2026-12-15 §1: unweighted_experimental modda
+    weights artefaktı KULLANILMAZ → kuyruktaki eski weighted-dönem
+    V2_SOURCE_UNAVAILABLE olayları CRIT üretMEZ (ENTRY re-pause YOK);
+    weighted modda eski davranış aynen korunur (CRIT)."""
+
+    def _monitor(self, bot_records, brain_records):
+        import importlib.util
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bot_log = os.path.join(tmp.name, "live_orders.jsonl")
+        brain_log = os.path.join(tmp.name, "brain_cycles.jsonl")
+        with open(bot_log, "w") as f:
+            for r in bot_records:
+                f.write(json.dumps(r) + "\n")
+        with open(brain_log, "w") as f:
+            for r in brain_records:
+                f.write(json.dumps(r) + "\n")
+        spec = importlib.util.spec_from_file_location(
+            "canary_monitor_uwx_test", os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "deploy", "canary_monitor.py"))
+        mod = importlib.util.module_from_spec(spec)
+        os.environ["CANARY_MONITOR_BOT_LOG"] = bot_log
+        os.environ["CANARY_MONITOR_BRAIN_CYCLE_LOG"] = brain_log
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            del os.environ["CANARY_MONITOR_BOT_LOG"]
+            del os.environ["CANARY_MONITOR_BRAIN_CYCLE_LOG"]
+        return mod
+
+    def test_experimental_mode_unavailable_events_not_crit(self):
+        mod = self._monitor(
+            [{"t": 1, "kind": "RUNNER_START", "entry_source": "v2",
+              "v2_mode": "unweighted_experimental"}],
+            [{"t": 1, "kind": "V2_SOURCE_UNAVAILABLE",
+              "reason": "V2W_MISSING:/yok"}])
+        ck = mod.Check()
+        mod._check_entry_v2_source(ck)
+        res = {r[0]: r[1] for r in ck.results}
+        self.assertEqual(res.get("entry:v2_unavailable"), "NA")
+        self.assertEqual(res.get("entry:v2_source"), "OK")
+
+    def test_weighted_mode_unavailable_still_crit(self):
+        # eski release (v2_mode alanı YOK) / weighted → CRIT korunur
+        mod = self._monitor(
+            [{"t": 1, "kind": "RUNNER_START", "entry_source": "v2"}],
+            [{"t": 1, "kind": "V2_SOURCE_UNAVAILABLE",
+              "reason": "V2W_MISSING:/yok"}])
+        ck = mod.Check()
+        mod._check_entry_v2_source(ck)
+        res = {r[0]: r[1] for r in ck.results}
+        self.assertEqual(res.get("entry:v2_unavailable"), "CRIT")
+
+    def test_experimental_mode_no_events_ok_path(self):
+        mod = self._monitor(
+            [{"t": 1, "kind": "RUNNER_START", "entry_source": "v2",
+              "v2_mode": "unweighted_experimental"}],
+            [{"t": 1, "kind": "CYCLE", "decision": "NO_TRADE"}])
+        ck = mod.Check()
+        mod._check_entry_v2_source(ck)
+        res = {r[0]: r[1] for r in ck.results}
+        self.assertEqual(res.get("entry:v2_unavailable"), "NA")
+
+
 if __name__ == "__main__":
     unittest.main()

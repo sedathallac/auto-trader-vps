@@ -169,6 +169,18 @@ def _last_runner_entry_source():
     return None
 
 
+def _last_runner_v2_mode():
+    """Son RUNNER_START kaydındaki V2 çalışma modu (talimat 2026-12-15).
+
+    "weighted" (varsayılan; alan yoksa eski release → None döner ve
+    çağıran taraf weighted kabul eder) | "unweighted_experimental"
+    (weights BEKLENMEZ — eşit-oy deneysel karar)."""
+    for rec in reversed(_bot_log_tail_records()):
+        if rec.get("kind") == "RUNNER_START":
+            return rec.get("v2_mode")
+    return None
+
+
 # ---- operatör e-posta alarm kanalı (onaylı 2026-12-05; kimlik
 # bilgisi OPERATÖR tarafından alert.env'e yazılır — monitor yalnız
 # okur; değerler ASLA loga/events'e yazılmaz) ---------------------------
@@ -298,7 +310,18 @@ def _check_entry_v2_source(ck):
                "tamamı v2 kaynaklı (deneme yoksa da ihlal yok)")
     _unavail = [r for r in _jsonl_tail_records(BRAIN_CYCLE_LOG)
                 if r.get("kind") == "V2_SOURCE_UNAVAILABLE"]
-    if _unavail:
+    # OPERATÖR TALİMATI 2026-12-15 §1: unweighted_experimental modda
+    # weights artefaktı KULLANILMAZ (karar eşit-oy çoğunluğundan) —
+    # bu modda V2_SOURCE_UNAVAILABLE beklenmez; kuyruktaki eski
+    # weighted-dönem olayları artefakttır ve CRIT üretMEZ. Deneysel
+    # modda beyin bu olayı yazamaz (load_weights çağrılmaz).
+    _mode = _last_runner_v2_mode()
+    if _mode == "unweighted_experimental":
+        ck.add("entry:v2_unavailable", "NA",
+               "unweighted_experimental mod — weights artefakti "
+               "kullanilmaz (esit-oy deneysel karar); kuyruktaki "
+               f"{len(_unavail)} eski weighted-donem olayi artefakt")
+    elif _unavail:
         ck.add("entry:v2_unavailable", "CRIT",
                f"v2 arm iken {len(_unavail)} V2_SOURCE_UNAVAILABLE "
                "olayı — V2 karar kaynağı kullanilamaz durumda "
