@@ -302,6 +302,35 @@ class TFGateIntegrationTests(unittest.TestCase):
                                            client_order_id=cid)
         self.assertEqual(cm.exception.code, "TF_GATE")
 
+    def test_mint_uses_wall_clock_not_stale_cycle_now(self):
+        """2026-12-15 regresyonu (cycle 111): mint damgası GERÇEK mint anı.
+
+        try_entry'e taşınan now_ms strateji döngüsünün BAŞINDA yakalanır;
+        140 adaylı V2 deneysel döngüde sıralı değerlendirme (5TF kanıtı +
+        fiyat + hesap kapıları + -1003 geri çekilmeleri) o damgayı TTL'in
+        (120 sn) ötesinde bayatlattı → jeton 'yaşlı doğdu' → 39/40 giriş
+        "yetki geçidi: TF_GATE — jeton TTL aşımı (160244 ms)" ile BLOKE.
+        Düzeltme: _mint_tf_gate_token artık self._now() (duvar saati)
+        basar. Bağlar (yön+döngü+cutoff+intent), tek-kullanım ve cutoff-yaş
+        bütçesi (600 sn, döngü başından) DEĞİŞMEDİ."""
+        # döngü-başı now'un faz başlangıcından (T0) SONRA kalması için
+        # saati ilerlet + markları tazele (üretimde döngü zaten faz içinde;
+        # test_guard_token_ttl_expiry ile aynı mark-tazeleme deseni)
+        self.clock.advance(300_000)
+        now = self.clock()
+        for s in self.ex.symbols:
+            self.ex.set_mark(s, 100.0)
+            self.lc.rm.update_mark(s, 100.0, now)
+        stale_now = self.clock() - 160_000    # TTL (120s) aşmış bayat now
+        cutoff = stale_now - 60_000           # kanıt döngü-başı kesitiyle uyumlu
+        ev = tf3(1, 1, 1, "SC1", cutoff)
+        recs = self.lc.try_entry(
+            "ETHUSDT", 1, 100.0, T0 + 4 * 3600_000, stale_now,
+            tf_evidence=ev, decision_cycle_id="SC1",
+            decision_cutoff=cutoff)
+        self.assertEqual(recs[0]["result"], "FILLED")
+        self.assertTrue(self._entry_posts())   # POST fiziksel olarak çıktı
+
     # ---- mod sözleşmesi -----------------------------------------------------
 
     def test_off_mode_preserves_legacy_behavior(self):

@@ -3133,9 +3133,19 @@ class LiveCanary:
                     # (aşağıdaki except) jeton geri silinir — kalıcı yetki
                     # BIRAKMAZ.
                     if self._tf_gate_required():
+                        # 2026-12-15 düzeltmesi: mint damgası GERÇEK mint
+                        # anıdır — try_entry'e taşınan now_ms strateji
+                        # döngüsünün BAŞINDA yakalanır; 140 adaylı deneysel
+                        # döngülerde sıralı değerlendirme (5TF kanıtı,
+                        # fiyat, hesap kapıları, -1003 geri çekilmeleri)
+                        # o damgayı TTL'in (120s) ötesinde bayatlatıyordu
+                        # → jeton "yaşlı doğuyordu" (cycle 111: 39/40 BLOCK
+                        # "TTL aşımı 160244 ms"). Bağlar (yön+döngü+cutoff+
+                        # intent) ve cutoff-yaş bütçesi (600s, döngü başından)
+                        # DEĞİŞMEDİ; yalnızca minted_ms artık mint anı.
                         self._mint_tf_gate_token(
                             symbol, direction, decision_cycle_id,
-                            decision_cutoff, cid, now_ms)
+                            decision_cutoff, cid, self._now())
                     try:
                         # AŞAMA 5.5 (R3/R4): TEK zorunlu gönderim kapısı —
                         # ENTRY sınıfı burada yetki/pause/yön/HALT'ı SON
