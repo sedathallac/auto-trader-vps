@@ -394,6 +394,7 @@ def main():
         "first_start": first_start, "t0": t0,
         "signal_source": SIGNAL_SOURCE_BRAIN,
         "entry_source": entry_source,
+        "v2_mode": v2_mode,
         "brain_model_version_expected": MODEL_VERSION,
         "brain_db": brain_db,
         "brain_latest_cycle": brain_cycle,
