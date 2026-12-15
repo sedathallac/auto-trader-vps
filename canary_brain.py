@@ -278,6 +278,14 @@ class PredictionRecord:
     v2_model_version: Optional[str] = None
     v2_composite_z: Optional[float] = None
     v2_factor_z: Optional[dict] = None
+    # OPERATÖR TALİMATI 2026-12-15 §1: V2 çalışma modu denetim izi —
+    # yalnız unweighted_experimental arm'indeyken beyin doldurur
+    # (V2_UNWEIGHTED_EXPERIMENTAL); weighted/legacy kayıtlarında None.
+    # v2_votes: oyuncu başına oy ({col: ±1}) — oy dağılımı denetlenebilir.
+    # Bu modda v2_composite_z alanı yön-margin'i taşır (oy farkı/n; mod
+    # etiketiyle birlikte okunur — ağırlıklı z DEĞİLDİR).
+    v2_mode: Optional[str] = None
+    v2_votes: Optional[dict] = None
 
     def to_dict(self) -> dict:
         d = {"symbol": self.symbol, "direction": self.direction,
@@ -318,7 +326,9 @@ class PredictionRecord:
              "source": self.source,
              "v2_model_version": self.v2_model_version,
              "v2_composite_z": self.v2_composite_z,
-             "v2_factor_z": self.v2_factor_z}
+             "v2_factor_z": self.v2_factor_z,
+             "v2_mode": self.v2_mode,
+             "v2_votes": self.v2_votes}
         return d
 
 

@@ -277,22 +277,36 @@ def main():
     # edilemez). Varsayılan "legacy" (mevcut quality hattı); "v2" = ACADEMIC
     # V2 weights artefaktı yolu — arm iken canary_live kaynak guard'ı v2
     # dışındaki adayları REDdeder (V2_SOURCE_MISMATCH; fail-closed).
-    from canary_v2_adapter import (ENTRY_SOURCE_LEGACY, ENTRY_SOURCES)
+    from canary_v2_adapter import (ENTRY_SOURCE_LEGACY, ENTRY_SOURCES,
+                                    V2_MODE_WEIGHTED, V2_EXPERIMENTAL_TAG,
+                                    load_v2_mode)
     entry_source = os.environ.get("CANARY_ENTRY_SOURCE", ENTRY_SOURCE_LEGACY)
     if entry_source not in ENTRY_SOURCES:
         print(f"FATAL: bilinmeyen CANARY_ENTRY_SOURCE={entry_source!r} "
               f"(gecerli: {', '.join(ENTRY_SOURCES)})", file=sys.stderr)
         sys.exit(2)
+    # OPERATÖR TALİMATI 2026-12-15 §1: V2 çalışma modu — brain runner
+    # AYNI env'i okur (CANARY_V2_MODE); uyuşmazlık canary_live kaynak
+    # guard'ında fail-closed REDder. Bilinmeyen değer → hızlı hata.
+    try:
+        v2_mode = load_v2_mode()
+    except ValueError as e:
+        print(f"FATAL: {e}", file=sys.stderr)
+        sys.exit(2)
     lc = LiveCanary(db_path, ex, symbols=universe, t0_ms=t0,
                     filters=filters, liq_model=liq, log_dir=log_dir,
                     signal_source=SIGNAL_SOURCE_BRAIN, brain_source=brain,
                     tf_evidence_provider=tf_provider,
-                    entry_source=entry_source)
+                    entry_source=entry_source, v2_mode=v2_mode)
     lc._log("live_orders.jsonl", {
         "t": int(time.time() * 1000), "kind": "ENTRY_SOURCE_CONFIGURED",
         "entry_source": entry_source,
-        "note": "giris karar kaynagi etiketi (CANARY_ENTRY_SOURCE; brain "
-                "runner ayni etiketi okur — iki taraf farkli arm edilemez)"})
+        "v2_mode": v2_mode,
+        "v2_mode_tag": (V2_EXPERIMENTAL_TAG
+                        if v2_mode != V2_MODE_WEIGHTED else None),
+        "note": "giris karar kaynagi etiketi (CANARY_ENTRY_SOURCE) + V2 "
+                "calisma modu (CANARY_V2_MODE; brain runner ayni "
+                "etiketleri okur — iki taraf farkli arm/mod edilemez)"})
     if tf_provider is not None:
         lc._log("live_orders.jsonl", {
             "t": int(time.time() * 1000),

@@ -102,7 +102,9 @@ from canary_tf_gate import (evaluate_unanimous_direction,
                             TF_GATE_CURRENT_CYCLE_KEY,
                             FIVE_TF_UNANIMOUS_BLOCK)
 from canary_v2_adapter import (ENTRY_SOURCE_LEGACY, ENTRY_SOURCE_V2,
-                               ENTRY_SOURCES, V2_MODEL_VERSION)
+                               ENTRY_SOURCES, V2_MODEL_VERSION,
+                               V2_MODE_WEIGHTED, V2_MODES,
+                               V2_EXPERIMENTAL_TAG)
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -642,7 +644,8 @@ class LiveCanary:
                  sizing_params: Optional[DynamicSizingParams] = None,
                  tf_gate_mode=TF_GATE_REQUIRED,
                  tf_evidence_provider=None,
-                 entry_source=ENTRY_SOURCE_LEGACY):
+                 entry_source=ENTRY_SOURCE_LEGACY,
+                 v2_mode=V2_MODE_WEIGHTED):
         self.db_path = str(db_path)
         self.dir = Path(log_dir or os.path.dirname(self.db_path))
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -708,6 +711,19 @@ class LiveCanary:
         self.entry_source = entry_source
         if self.entry_source not in ENTRY_SOURCES:
             raise ValueError(f"bilinmeyen entry_source: {entry_source!r}")
+        # OPERATÖR TALİMATI 2026-12-15 §1: V2 çalışma modu — brain runner
+        # CANARY_V2_MODE env'iyle AYNI değeri okur. Deneysel mod yalnız v2
+        # arm'inde anlamlı; _brain_tick kaynak guard'ı mod etiketi
+        # uyuşmayan adayı da REDder (V2_SOURCE_MISMATCH — iki süreç farklı
+        # modda çalışamaz, fail-closed).
+        self.v2_mode = v2_mode
+        if self.v2_mode not in V2_MODES:
+            raise ValueError(f"bilinmeyen v2_mode: {v2_mode!r}")
+        if self.v2_mode != V2_MODE_WEIGHTED and \
+                self.entry_source != ENTRY_SOURCE_V2:
+            raise ValueError(
+                f"v2_mode={v2_mode!r} yalnız entry_source="
+                f"{ENTRY_SOURCE_V2!r} ile anlamlı")
         self.brain_source = brain_source
         # GÖREV 2026-12-10 (P1, Aşama 5): 15m+1h+4h ÜÇLÜ ORTAK YÖN KURALI.
         # REQUIRED (varsayılan — üretim kurulumu): üç TF de aynı karar
@@ -6375,11 +6391,18 @@ class LiveCanary:
         # seviyesi savunmadır (monitor §8.2 entry:v2_source denetler).
         v2_mismatched = []
         if self.entry_source == ENTRY_SOURCE_V2:
+            # OPERATÖR TALİMATI 2026-12-15 §1: mod etiketi de doğrulanır —
+            # deneysel arm'de yalnız V2_UNWEIGHTED_EXPERIMENTAL etiketli,
+            # weighted arm'de yalnız etiketsiz (mod=None) v2 kaydı kabul.
+            # İki mod karışamaz; farklı modda üretilmiş aday REDdeder.
+            _exp_mode_tag = (V2_EXPERIMENTAL_TAG
+                             if self.v2_mode != V2_MODE_WEIGHTED else None)
             _src_ok = []
             for d in fresh["candidates"]:
                 r = d.record if isinstance(d.record, dict) else {}
                 if r.get("source") == ENTRY_SOURCE_V2 and \
-                        r.get("v2_model_version") == V2_MODEL_VERSION:
+                        r.get("v2_model_version") == V2_MODEL_VERSION and \
+                        r.get("v2_mode") == _exp_mode_tag:
                     _src_ok.append(d)
                     continue
                 # yarış-güvenli RETRYABLE_BLOCK (tüketilmiş kararı EZMEZ —
@@ -6390,6 +6413,7 @@ class LiveCanary:
                     "direction": d.direction,
                     "record_source": r.get("source"),
                     "record_v2_model_version": r.get("v2_model_version"),
+                    "record_v2_mode": r.get("v2_mode"),
                     "already_consumed": not _wrote})
                 self._log("live_orders.jsonl", {
                     "t": now_ms, "kind": "V2_SOURCE_MISMATCH",
@@ -6398,6 +6422,8 @@ class LiveCanary:
                     "record_source": r.get("source"),
                     "record_v2_model_version": r.get("v2_model_version"),
                     "expected_v2_model_version": V2_MODEL_VERSION,
+                    "record_v2_mode": r.get("v2_mode"),
+                    "expected_v2_mode": _exp_mode_tag,
                     "action": ("RETRYABLE_BLOCK" if _wrote
                                else "ALREADY_CONSUMED_NO_REWRITE"),
                     "note": "entry_source=v2 arm iken kaynak/v2 surumu "
@@ -6512,6 +6538,7 @@ class LiveCanary:
                "record_source": dec.source,
                "v2_model_version": dec.v2_model_version,
                "v2_composite_z": dec.v2_composite_z,
+               "v2_mode": dec.v2_mode,
                "expected_net_return_pct": dec.expected_net_return_pct,
                "expected_transaction_costs_pct":
                    dec.expected_transaction_costs_pct,

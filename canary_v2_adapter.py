@@ -28,9 +28,12 @@ SÖZLEŞMELER:
     canary_live aynı etiketi okur).
 
 SUPPORTED=0 gerçeği (2026-12-14): V2 RESEARCH_ACCEPTANCE RED, 0/28
-SUPPORTED → geçerli bir weights artefaktı ÜRETİLEMEZ → bu kaynak
-üretimde daima UNAVAILABLE döner ve V2 ENTRY yetkisi YOKTUR. Kod yolu
-hazırdır; aktivasyon araştırma kapıları + operatör onayına bağlıdır.
+SUPPORTED → geçerli bir weights artefaktı ÜRETİLEMEZ → weighted modda
+bu kaynak üretimde daima UNAVAILABLE döner. OPERATÖR TALİMATI
+2026-12-15: weights beklemeden eşit-oy deneysel mod
+(V2_MODE_UNWEIGHTED_EXPERIMENTAL; aşağıda experimental_voters/vote)
+— resmî weights dosyası, SUPPORTED sınıflandırması ve araştırma
+sonuçları DEĞİŞMEZ; weighted sözleşme donmuş halde kalır.
 """
 from __future__ import annotations
 
@@ -40,8 +43,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Optional
 
-from canary_v2_engine import (FACTOR_NAMES, EXPECTED_SIGN, HIST_BARS,
-                              compute_factors)
+from canary_v2_engine import (FACTOR_NAMES, EXPECTED_SIGN, FACTORS,
+                              HIST_BARS, compute_factors)
 
 # Tek sürüm sabiti (canary_brain.MODEL_VERSION deseni): weights artefaktı
 # bu sürümle damgalanır; brain kayıtları + canary_live guard'ı aynı
@@ -53,6 +56,91 @@ V2_MODEL_VERSION = "canary-v2-20261213"
 ENTRY_SOURCE_LEGACY = "legacy"
 ENTRY_SOURCE_V2 = "v2"
 ENTRY_SOURCES = (ENTRY_SOURCE_LEGACY, ENTRY_SOURCE_V2)
+
+# OPERATÖR TALİMATI 2026-12-15 §1 — V2 çalışma modu (CANARY_V2_MODE
+# env; brain runner + canary_live AYNI etiketi okur — iki süreç farklı
+# modda çalışamaz, uyuşmazlık canary_live guard'ında fail-closed REDdir).
+#   weighted               (varsayılan): weights artefaktı yolu — DONMUŞ
+#                          sözleşme, DEĞİŞMEZ (SUPPORTED=0 → UNAVAILABLE).
+#   unweighted_experimental: weights BEKLENMEDEN eşit oy çoğunluğuyla
+#                          deneysel karar (aşağıda experimental_*).
+V2_MODE_WEIGHTED = "weighted"
+V2_MODE_UNWEIGHTED_EXPERIMENTAL = "unweighted_experimental"
+V2_MODES = (V2_MODE_WEIGHTED, V2_MODE_UNWEIGHTED_EXPERIMENTAL)
+V2_MODE_ENV = "CANARY_V2_MODE"
+# Kayıtlara/olaylara yazılan mod etiketi (talimat §1: "çalışma modu
+# V2_UNWEIGHTED_EXPERIMENTAL olarak kaydedilsin")
+V2_EXPERIMENTAL_TAG = "V2_UNWEIGHTED_EXPERIMENTAL"
+
+
+def load_v2_mode(env=None) -> str:
+    """CANARY_V2_MODE env'sinden çalışma modunu okur (varsayılan weighted).
+
+    Bilinmeyen değer → ValueError (hızlı hata; sessiz varsayılan dönüş
+    YOK — signal_source/entry_source K1 deseni). Bu fonksiyonu brain
+    runner main() ile canary_runner İKİSİ de çağırır.
+    """
+    e = os.environ if env is None else env
+    mode = str(e.get(V2_MODE_ENV, V2_MODE_WEIGHTED) or V2_MODE_WEIGHTED)
+    if mode not in V2_MODES:
+        raise ValueError(
+            f"bilinmeyen {V2_MODE_ENV}={mode!r} "
+            f"({', '.join(V2_MODES)} olmalı)")
+    return mode
+
+
+def experimental_voters() -> tuple:
+    """Deneysel modun oyuncuları: üretim manifestindeki (donmuş FACTORS)
+    28 faktörden YÖNÜ OLANLAR — (col, expected_sign) demeti.
+
+    F3 (expected_sign=0, yönsüz korelasyon) oy VERMEZ ve hesaplanmaz
+    (market_cs girdisi gerekmez). Beklenen işaret tanımları ağırlıklı
+    yolla AYNI kaynaktan (canary_v2_engine.FACTORS) gelir — yeni faktör
+    veya işaret İCAT EDİLMEZ (talimat §1).
+    """
+    return tuple((name, sign) for name, _fam, sign in FACTORS if sign != 0)
+
+
+def experimental_vote(factor_values: dict, voters: tuple):
+    """Eşit oy karar kuralı (talimat §1) — yeni katsayı YOK.
+
+    Her geçerli oyuncuya eşit bir oy: vote = sign(değer) × expected_sign
+    (+1 LONG oy / −1 SHORT oy). LONG veya SHORT için oyuncuların YARISINDAN
+    FAZLASININ aynı yönü desteklemesi zorunlu (votes×2 > n_voters);
+    eşitlik → direction=0 (NO_TRADE). Herhangi bir oyuncu değeri None/
+    non-finite → None (fail-closed: eksik/stale/hesaplanamayan faktörle
+    karar ÜRETİLMEZ).
+
+    Dönüş: {"n_voters", "votes_long", "votes_short",
+            "margin_long": (votes_long − votes_short)/n_voters,
+            "direction": +1 | −1 | 0, "votes": {col: ±1}} | None.
+    margin_long yalnız SIRALAMA/gözlemlenebilirlik içindir (canlı
+    _brain_candidate_order_key_v2 v2_composite_z alanına yazılır — mod
+    etiketiyle birlikte kayda geçer); adaylık KARARINA girmez.
+    """
+    votes = {}
+    n_long = n_short = 0
+    for col, sign in voters:
+        v = factor_values.get(col)
+        if not (isinstance(v, (int, float)) and math.isfinite(v)):
+            return None
+        vote = (1 if v > 0 else (-1 if v < 0 else 0)) * sign
+        votes[col] = vote
+        if vote > 0:
+            n_long += 1
+        elif vote < 0:
+            n_short += 1
+    n = len(voters)
+    if n == 0:
+        return None
+    direction = 0
+    if n_long * 2 > n:
+        direction = 1
+    elif n_short * 2 > n:
+        direction = -1
+    return {"n_voters": n, "votes_long": n_long, "votes_short": n_short,
+            "margin_long": (n_long - n_short) / n,
+            "direction": direction, "votes": votes}
 
 # weights artefaktı şeması (hazırlık belgesi §3)
 WEIGHTS_SCHEMA_VERSION = 1
