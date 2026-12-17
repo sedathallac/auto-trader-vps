@@ -33,6 +33,7 @@ Yeni stop STRATEJİSİ İCAD EDİLMEZ: mevcut −5 USDT bütçe formülü ve
 STOP_MARKET/closePosition/MARK_PRICE emir sözleşmesi DEĞİŞMEZ.
 """
 import math
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from typing import Optional
 
 from canary_liquidation import round_to_tick
@@ -182,6 +183,45 @@ def stop_loss_estimate(direction, qty, entry_px, trigger_px, entry_comm,
             "slippage_note": "exit_comm tahminidir (giris fiyati uzerinden "
                              "taker); gercek stop-fill kaymasi (slippage) bu "
                              "tahmini ASABILIR — ust sinar degil"}
+
+
+def tick_grid_equal(price_a, price_b, tick) -> dict:
+    """P1 2026-12-17 — iki fiyatın AYNI tick grid NOKTASI olduğunu Decimal
+    ile KESİN doğrula (float 1e-12 birebir karşılaştırmanın yerine).
+
+    Eşitlik tanımı: her iki fiyat da AYNI tick katına (grid indeksine)
+    düşüyor. Bu keyfî bir tolerans DEĞİLDİR — tick, borsanın kendi fiyat
+    kuantumuudur; iki fiyat ancak aynı grid noktasındaysa aynı korumayı
+    temsil eder. Örnek (ASTERUSDT, tickSize 0.0001): 0.46 → grid 4600,
+    0.4602 → grid 4602 → FARKLI (eşit DEĞİL); 0.46 ↔ 0.4600 → eşit.
+
+    Dönüş: {ok, equal, grid_index_a, grid_index_b, reason}. ok=False →
+    karşılaştırma KANITLANAMADI (girdi NaN/tip hatası, tick yok/≤0) —
+    çağıran fail-closed davranır (eşit sayılamaz)."""
+    def _dec(v):
+        # float'lar str() ile girdiğinden Decimal gösterimi TEMİZDİR
+        # (0.4602 → "0.4602"); string borsa değerleri doğrudan ayrıştırılır.
+        return Decimal(str(v))
+
+    try:
+        da, db, dt = _dec(price_a), _dec(price_b), _dec(tick)
+    except (InvalidOperation, TypeError, ValueError):
+        return {"ok": False, "equal": False, "grid_index_a": None,
+                "grid_index_b": None,
+                "reason": f"ST_INVALID_INPUT:price/tik Decimal'a "
+                          f"çevrilemedi: {price_a!r}/{price_b!r}/{tick!r}"}
+    nonfinite = [v for v in (price_a, price_b)
+                 if isinstance(v, (int, float)) and not isinstance(v, bool)
+                 and not math.isfinite(float(v))]
+    if nonfinite or dt.is_nan() or dt <= 0:
+        return {"ok": False, "equal": False, "grid_index_a": None,
+                "grid_index_b": None,
+                "reason": f"ST_INVALID_INPUT:tick={tick!r} geçersiz "
+                          "(≤0 / NaN) veya fiyat sonlu değil"}
+    ia = (da / dt).to_integral_value(rounding=ROUND_FLOOR)
+    ib = (db / dt).to_integral_value(rounding=ROUND_FLOOR)
+    return {"ok": True, "equal": ia == ib, "grid_index_a": format(ia, "f"),
+            "grid_index_b": format(ib, "f"), "reason": ST_OK}
 
 
 def contract_tolerance_usdt(qty, tick) -> Optional[float]:

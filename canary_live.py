@@ -93,7 +93,7 @@ from canary_entry_auth import (AuthStatus, EntryAuthStore,
 from canary_stop_risk import (contract_tolerance_usdt,
                               position_stop_budget, protection_usable_budget,
                               stop_applicable, stop_loss_estimate,
-                              stop_trigger_price)
+                              stop_trigger_price, tick_grid_equal)
 from canary_tf_gate import (evaluate_unanimous_direction,
                             verdict_block_summary,
                             tf_gate_token_key, TF_GATE_REQUIRED,
@@ -233,6 +233,15 @@ O_PARTIAL = "PARTIALLY_FILLED"
 O_CANCELED = "CANCELED"
 O_REJECTED = "REJECTED"
 O_TRIGGERED = "TRIGGERED"            # algo koruma tetiklendi
+
+# P1 2026-12-17 — koruma emri satırının PERİYODİK doğrulama/retry kümesi.
+# "NEW": borsanın algo kabul yanıtı _upsert_order'a algoStatus YAZAR;
+# yeniden yerleşim sonrası satır NEW kalır ve eski küme (INTENT/UNKNOWN/
+# SUBMITTED) onu DIŞLADIĞINDAN doğrulama sonsuza dek çalışmıyordu
+# (ASTER vakası: P_PENDING + NEW → ölü kilit). TERMINAL durumlar
+# (TRIGGERED/FILLED/CANCELED/EXPIRED/REJECTED) bilinçli olarak DIŞIDADIR
+# — yeniden doğrulanmaz, O_REJECTED ayrıca P_FAILED çıkışına gider.
+_PROTECTION_RETRY_ORDER_STATUSES = (O_INTENT, O_UNKNOWN, O_SUBMITTED, "NEW")
 
 # live_positions.protection_status
 P_PENDING = "PROTECTION_PENDING"
@@ -1002,6 +1011,14 @@ class LiveCanary:
 
     def _upsert_order(self, client_id, kind, symbol, status, pos_id=None,
                       attempt=1, params=None, result=None, exchange_id=None):
+        """P1 2026-12-17 — params artık çakışmada da yazılır: yeniden
+        yerleşimde (deterministik C281P{pos_id} cid'i SATIR YENİLEMEZ)
+        borsanın KABUL ETTİĞİ trigger/algo kimliği eski kayıtta donuyordu
+        (ASTER vakası: params 0.46 ↔ borsa 0.4602 → doğrulama sonsuz
+        RED). params=None → SQL NULL → COALESCE eski değeri KORUR (status
+        güncellemeleri ENTRY/EXIT params'ını silmez); params verilirse
+        (yalnız koruma yerleşimi verir) YERİNE yazılır — status/exchange_id
+        /params/result TEK ifadede ATOMİK güncellenir."""
         now = self._now()
         self._db_execute(
             "INSERT INTO live_orders (client_id, kind, symbol, pos_id, "
@@ -1009,11 +1026,13 @@ class LiveCanary:
             "updated_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(client_id) DO UPDATE SET status=excluded.status, "
             "exchange_id=COALESCE(excluded.exchange_id, exchange_id), "
+            "params=COALESCE(excluded.params, params), "
             "result=COALESCE(excluded.result, result), "
             "pos_id=COALESCE(excluded.pos_id, pos_id), "
             "updated_ts=excluded.updated_ts",
             (client_id, kind, symbol, pos_id, attempt, exchange_id, status,
-             json.dumps(params or {}), json.dumps(result or {}), now, now))
+             json.dumps(params) if params else None,
+             json.dumps(result or {}), now, now))
         self._db_commit()
 
     def _live_pos_row(self, pos_id):
@@ -3828,26 +3847,86 @@ class LiveCanary:
                         "note": sa["reason"] + " — anında çıkış"}
         side = "SELL" if direction > 0 else "BUY"
         cid = f"{CLIENT_PREFIX}P{pos_id}"
+        # P1 2026-12-17 — MÜKERRER STOP KORUMASI: yeniden yerleşimden ÖNCE
+        # mevcut algo emri İMZALI GET ile sorgulanır (open_algo_orders
+        # listesi YETERLİ KANIT DEĞİLDİR: yalnız NEW döndürür, sayfa bayat
+        # /eksik olabilir). cid deterministik olduğundan (C281P{pos_id})
+        # yeniden POST, borsada hâlâ YAŞAYAN bir emrin ÜZERİNE yazılırsa
+        # mükerrer stop doğar. NEW → yerleştirme YOK (mevcut emir gerçektir
+        # — kayıt borsadan tazelenir, doğrulama akışı devralır); terminal
+        # (TRIGGERED/FILLED/CANCELED/EXPIRED/REJECTED) → değiştirme GÜVENLİ;
+        # -2011 (emir borsada YOK) → yerleştirme GÜVENLİ; başka API hatası
+        # → fail-closed: bu turda yerleştirme YOK (P_PENDING, sonraki tick
+        # yeniden denenir — körlemesine POST asla).
+        try:
+            existing = self.exchange.query_algo_order(
+                symbol=symbol, client_algo_id=cid)
+        except BinanceApiError as e:
+            if not e.is_unknown_order():
+                self._update_live_pos(pos_id, protection_status=P_PENDING)
+                self._stage_error_event(
+                    "PROTECTION_PLACE_GUARD_ERROR",
+                    "place_protection.query_algo", e, symbol=symbol,
+                    pos_id=pos_id, client_id=cid,
+                    note="mevcut koruma sorgulanamadı — bu turda "
+                         "yerleştirme YOK (fail-closed)")
+                return {"status": P_PENDING,
+                        "note": "mevcut algo sorgulanamadı (fail-closed)"}
+            existing = None                      # -2011: borsada emir YOK
+        except ExchangeUnavailable as e:
+            self._update_live_pos(pos_id, protection_status=P_PENDING)
+            self._stage_error_event(
+                "PROTECTION_PLACE_GUARD_ERROR",
+                "place_protection.query_algo", e, symbol=symbol,
+                pos_id=pos_id, client_id=cid,
+                note="mevcut koruma sorgulanamadı — bu turda "
+                     "yerleştirme YOK (fail-closed)")
+            return {"status": P_PENDING,
+                    "note": "mevcut algo sorgulanamadı (fail-closed)"}
+        if isinstance(existing, dict) and \
+                existing.get("clientAlgoId") == cid and \
+                (existing.get("algoStatus") or existing.get("status")) \
+                == "NEW":
+            # mevcut emir YAŞIYOR — yenisini ÜRETME. Kaydı borsa
+            # gerçekliğinden tazele (atomik tek yazım) ve doğrulamayı
+            # devral (trigger uyuşmazlığı/sözleşme kontrolü orada).
+            self._upsert_order(cid, "PROTECTION", symbol, "NEW",
+                               pos_id=pos_id,
+                               exchange_id=str(existing.get("algoId")
+                                               or ""),
+                               result=existing)
+            self.rm._event(
+                "PROTECTION_PLACE_SKIPPED_EXISTING",
+                json.dumps({"pos_id": pos_id, "symbol": symbol, "cid": cid,
+                            "algo_id": str(existing.get("algoId")),
+                            "trigger": existing.get("triggerPrice")
+                            or existing.get("stopPrice"),
+                            "note": "borsada yaşayan koruma bulundu — "
+                                    "mükerrer stop üretilmedi"})[:400])
+            res = self._verify_protection_order_detailed(pos_id, cid)
+            return {"status": P_VERIFIED if res["verified"] else P_PENDING,
+                    "client_id": cid, "verified": res["verified"],
+                    "note": "mevcut algo emri kullanıldı (mükerrer stop yok)"}
+        # AŞAMA 5.4 §3: stop sözleşmesi bağlamı — borsadan ECHO gelen
+        # trigger'ın yeniden doğrulaması BU verilerle yapılır (yerleşim
+        # anı sabitidir; sonraki funding/komisyon değişimi rm.enforce ve
+        # held-risk muhasebesinin konusudur). Eski kayıtlarda alan yok →
+        # sayısal yeniden kontrol atlanır, alan-birebir doğrulama yine
+        # zorunludur. P1 2026-12-17: bu sözlük yerleşim SONRASI upsert'te
+        # borsa ECHO'suyla birleştirilip TEK ifadeyle atomik yazılır.
+        placed_params = {
+            "type": "STOP_MARKET", "side": side,
+            "triggerPrice": stop,
+            "workingType": "MARK_PRICE",
+            "closePosition": True,
+            "contractQty": qty,
+            "stopBudget": budget,
+            "entryComm": pos["entry_comm"],
+            "estExitComm": est_exit_comm,
+            "fundingAtPlace": funding,
+            "tickSize": tick}
         self._upsert_order(cid, "PROTECTION", symbol, O_INTENT, pos_id=pos_id,
-                           params={"type": "STOP_MARKET", "side": side,
-                                   "triggerPrice": stop,
-                                   "workingType": "MARK_PRICE",
-                                   "closePosition": True,
-                                   # AŞAMA 5.4 §3: stop sözleşmesi bağlamı
-                                   # — borsadan ECHO gelen trigger'ın
-                                   # yeniden doğrulaması BU verilerle yapılır
-                                   # (yerleşim anı sabitidir; sonraki
-                                   # funding/komisyon değişimi rm.enforce
-                                   # ve held-risk muhasebesinin konusudur).
-                                   # Eski kayıtlarda alan yok → sayısal
-                                   # yeniden kontrol atlanır, alan-birebir
-                                   # doğrulama yine zorunludur.
-                                   "contractQty": qty,
-                                   "stopBudget": budget,
-                                   "entryComm": pos["entry_comm"],
-                                   "estExitComm": est_exit_comm,
-                                   "fundingAtPlace": funding,
-                                   "tickSize": tick})
+                           params=placed_params)
         self._update_live_pos(pos_id, protection_client_id=cid,
                               protection_status=P_PENDING)
         try:
@@ -3875,9 +3954,26 @@ class LiveCanary:
             self._update_live_pos(pos_id, protection_status=P_FAILED)
             self.initiate_risk_exit(pos_id, f"PROTECTION_{e.code}")
             return {"status": P_FAILED, "code": e.code}
+        # P1 2026-12-17 — borsanın KABUL ETTİĞİ gerçek fiyat ve algo kimliği
+        # KALICI KAYDA geçirilir (ASTER vakası: yeniden yerleşim params'ı
+        # güncellemiyordu → eski 0.46 donuk kalıyordu). ECHO alanı yoksa
+        # (endpoint yanıtı fiyat taşımıyorsa) GÖNDERİLEN fiyat kalır —
+        # doğrulama yine tick-grid karşılaştırmasıyla yapılır. status +
+        # exchange_id + params + result TEK INSERT..ON CONFLICT ifadesinde
+        # ATOMİK yazılır (yarı-güncellenmiş kayıt penceresi YOK).
+        accepted_params = dict(placed_params)
+        echo_trig = resp.get("triggerPrice") or resp.get("stopPrice")
+        if echo_trig is not None:
+            try:
+                accepted_params["triggerPrice"] = float(echo_trig)
+                accepted_params["triggerPriceSource"] = "exchange_echo"
+            except (TypeError, ValueError):
+                pass          # echo okunamadı — gönderilen fiyat kalır
+        accepted_params["exchangeAlgoId"] = str(resp.get("algoId"))
         self._upsert_order(cid, "PROTECTION", symbol,
                            resp.get("algoStatus", O_SUBMITTED), pos_id=pos_id,
-                           exchange_id=str(resp.get("algoId")), result=resp)
+                           exchange_id=str(resp.get("algoId")), result=resp,
+                           params=accepted_params)
         verified = self._verify_protection_order(pos_id, cid)
         return {"status": P_VERIFIED if verified else P_PENDING,
                 "trigger_price": stop, "client_id": cid,
@@ -3885,10 +3981,56 @@ class LiveCanary:
 
     def _verify_protection_order(self, pos_id, cid):
         """Koruma emrinin borsada GERÇEKTEN açık ve doğru olduğunu doğrula
-        (§5 adım 7-9). Doğrulanmadan pozisyon PROTECTED sayılmaz."""
+        (§5 adım 7-9). Doğrulanmadan pozisyon PROTECTED sayılmaz.
+        P1 2026-12-17: bool sarmalayıcı — zengin sonuç için
+        _verify_protection_order_detailed."""
+        return self._verify_protection_order_detailed(pos_id,
+                                                      cid)["verified"]
+
+    def _verify_protection_order_detailed(self, pos_id, cid):
+        """P1 2026-12-17 — koruma doğrulamasının AYRINTILI sonucu.
+
+        Dönüş: {verified, reason, absent, found, resynced}.
+          verified — pozisyon BU TURDA P_VERIFIED yapılabilir;
+          reason   — makine-okunur sonuç kodu (ok / exchange_read_failed /
+                     not_found / terminal_status:<st> / unknown_status /
+                     field_mismatch:<alan> / bad_price / no_tick /
+                     trigger_mismatch / trigger_mismatch_no_context /
+                     stop_contract_mismatch);
+          absent   — emrin borsada AKTİF OLMADIĞI sorguyla KANITLANDI
+                     (-2011 ya da terminal durum): yeniden yerleşim
+                     yoluna çıkılabilir (mükerrer stop riski YOK);
+          found    — borsadan okunan algo kaydı (kanıt);
+          resynced — DB kaydı borsa gerçekliğine göre tazelendi.
+
+        Fiyat karşılaştırması: float 1e-12 birebir kontrol YERİNE
+        canary_stop_risk.tick_grid_equal — Decimal + sembolün GERÇEK
+        tickSize'ı (önce canlı filtreler, yoksa yerleşim bağlamı).
+        0.46 ile 0.4602 (tick 0.0001) FARKLI grid noktalarıdır; keyfî
+        toleransla eşit KABUL EDİLMEZ. Uyuşmazlıkta önce stop-risk
+        SÖZLEŞMESİ borsa trigger'ıyla yeniden doğrulanır: sözleşme
+        TUTUYORSA DB kaydı borsanın kabul ettiği fiyata ATOMİK tazelenir
+        (PROTECTION_TRIGGER_RESYNC — K1: borsa SL otoritesi); tutmuyorsa
+        mevcut fail-closed çıkış yolu (STOP_CONTRACT_MISMATCH)."""
         pos = self.rm._pos(pos_id)
+        absent = False
+        found = None
+        resynced = False
+
+        def _fail(reason, note=""):
+            self.rm._event(
+                "PROTECTION_VERIFY_FAILED",
+                json.dumps({"pos_id": pos_id,
+                            "symbol": pos["symbol"] if pos else None,
+                            "cid": cid, "reason": reason,
+                            "note": note})[:400])
+            return {"verified": False, "reason": reason, "absent": absent,
+                    "found": found, "resynced": resynced}
+
+        if pos is None or pos.get("status") not in ("OPEN", "SAFE_EXIT"):
+            # açık pozisyonla İLİŞKİ yok — koruma bu pozisyonu korumaz
+            return _fail("field_mismatch:position_not_open")
         try:
-            found = None
             for o in self.exchange.open_algo_orders(symbol=pos["symbol"]):
                 if o.get("clientAlgoId") == cid:
                     found = o
@@ -3899,68 +4041,164 @@ class LiveCanary:
                         symbol=pos["symbol"], client_algo_id=cid)
                     if isinstance(q, dict) and q.get("clientAlgoId") == cid:
                         found = q
-                except (ExchangeUnavailable, BinanceApiError):
-                    found = None
-        except (ExchangeUnavailable, BinanceApiError):
+                    else:
+                        absent = True
+                except BinanceApiError as e:
+                    if e.is_unknown_order():
+                        # emir borsada YOK — SORGUYLA doğrulandı
+                        absent = True
+                    else:
+                        return _fail("exchange_read_failed", str(e)[:120])
+                except ExchangeUnavailable as e:
+                    return _fail("exchange_read_failed", str(e)[:120])
+        except (ExchangeUnavailable, BinanceApiError) as e:
             # GÖREV 2026-12-09 (P0, Aşama 2.2.F): okuma hatası = emir YOK
             # DEĞİL — doğrulanamıyor (fail-closed). PROTECTED sayılmaz.
-            return False                    # F-c: doğrulanamıyor → PROTECTED değil
+            return _fail("exchange_read_failed", str(e)[:120])
         if found is None:
-            return False
+            if absent:
+                return {"verified": False, "reason": "not_found",
+                        "absent": True, "found": None, "resynced": False}
+            return _fail("not_found_unproven")
         # AŞAMA 2 (P0) 2026-11-28 — S2-A: yalnız ÇALIŞAN (NEW) algo emri
         # doğrulanır. TRIGGERED/FILLED/CANCELED/EXPIRED/REJECTED terminal
         # algo HÂLÂ AKTİF STOP SAYILMAZ; durum okunamıyorsa (alan yok /
         # boş / bilinmeyen) kanıt YOK (fail-closed). open_algo_orders
         # yolu zaten yalnız NEW döndürür; bu kontrol query fallback'in
-        # terminal algo'yu P_VERIFIED yapmasını kapatır.
+        # terminal algo'yu P_VERIFIED yapmasını kapatır. P1: terminal
+        # durum = emrin AKTİF OLMADIĞININ kanıtı → absent (yeniden
+        # yerleşim yoluna çıkabilir; pozisyon durumu _recover_lost_
+        # protection'ta positionRisk ile ayrıştırılır).
         fst = found.get("algoStatus") or found.get("status")
         if fst != "NEW":
-            return False
+            if fst:
+                return {"verified": False,
+                        "reason": f"terminal_status:{fst}",
+                        "absent": True, "found": found,
+                        "resynced": False}
+            return _fail("unknown_status")
         o = self._order_row(cid)
         want = json.loads(o["params"]) if o and o.get("params") else {}
         trig = found.get("triggerPrice") or found.get("stopPrice")
         try:
             trig_f = float(trig)
         except (TypeError, ValueError):
-            return False
-        # AŞAMA 2 (P0) — S2-A: emir TİPİ, çalışma fiyatı tipi ve
-        # closePosition sözleşmesi de doğrulanır — yanlış alanlı emir
-        # PROTECTION_VERIFIED SAYILMAZ. closePosition gerçek yanıtta
-        # boolean VEYA "true"/"false" string olabilir.
+            return _fail("bad_price")
+        # P1 2026-12-17 — S2-A genişletmesi: alan denetimi DB params'ına
+        # DEĞİL POZİSYON GERÇEKLİĞİNE karşı yapılır (bayat params'a
+        # güvenilmez): yön, tip, çalışma türü, closePosition, sembol VE
+        # trigger'ın zarar tarafında olması (LONG: trigger < entry,
+        # SHORT: trigger > entry — aksi halde stop HİÇ tetiklenmez, kayıp
+        # sınırsız olur). closePosition gerçek yanıtta boolean VEYA
+        # "true"/"false" string olabilir.
+        expected_side = "SELL" if pos["direction"] > 0 else "BUY"
         fcp = found.get("closePosition")
         fcp_true = fcp is True or (
             isinstance(fcp, str) and fcp.strip().lower() == "true")
-        ok = (str(found.get("symbol")) == pos["symbol"]
-              and str(found.get("side")) == str(want.get("side"))
-              and str(found.get("type") or found.get("orderType")
-                      or "") == str(want.get("type") or "")
-              and str(found.get("workingType") or "")
-              == str(want.get("workingType") or "")
-              and fcp_true == bool(want.get("closePosition"))
-              and abs(trig_f - float(want["triggerPrice"])) < 1e-12)
-        if ok:
-            # AŞAMA 5.4 §3/§7 — stop sözleşmesi BÜTÜNLÜĞÜ: borsadan ECHO
-            # gelen trigger, yerleşim anındaki sözleşme bağlamıyla
-            # (params'a yazıldı) yeniden hesaplanır. Tahmini toplam kayıp
-            # pozisyonun stop bütçesini yuvarlama toleransını (tick×qty)
-            # AŞARSA emir DOĞRULANMAZ — koruma teorik risk sözleşmesini
-            # karşılamıyordur → fail-closed çıkış + alarm. Bağlam
-            # taşımayan eski kayıtlarda sayısal yeniden kontrol atlanır
-            # (alan-birebir doğrulama zaten GEÇTİ; yerleşim formülü aynı).
-            cc = self._stop_contract_check(pos, cid, trig_f, want)
-            if cc is not None:
-                self._update_live_pos(pos_id, protection_status=P_FAILED)
-                self.rm._event("STOP_CONTRACT_MISMATCH",
-                               f"pos {pos_id} {pos['symbol']} algo {cid} "
-                               f"trigger {trig_f}: {cc}")
-                self.initiate_risk_exit(pos_id, "STOP_CONTRACT_MISMATCH")
-                return False
-            self._update_live_pos(pos_id, protection_status=P_VERIFIED)
-            self._set_state("first_position_verified", 1)
-            self.rm._event("PROTECTION_VERIFIED",
+        entry_px = float(pos["entry_px"] or 0)
+        loss_side_ok = (
+            entry_px > 0
+            and ((pos["direction"] > 0 and trig_f < entry_px)
+                 or (pos["direction"] < 0 and trig_f > entry_px)))
+        field_checks = (
+            ("symbol", str(found.get("symbol")) == pos["symbol"]),
+            ("side", str(found.get("side")) == expected_side),
+            ("type", str(found.get("type") or found.get("orderType")
+                         or "") == "STOP_MARKET"),
+            ("workingType", str(found.get("workingType") or "")
+             == "MARK_PRICE"),
+            ("closePosition", fcp_true is True),
+            ("trigger_loss_side", loss_side_ok),
+        )
+        for fname, fok in field_checks:
+            if not fok:
+                return _fail(f"field_mismatch:{fname}")
+        # P1 2026-12-17 — trigger eşitliği: Decimal + GERÇEK tickSize
+        # (canlı filtreler önce; yoksa yerleşim bağlamı tick'i). Kayıtta
+        # triggerPrice YOKSA eşitlik KANITLANAMAZ (fail-closed).
+        want_trig = want.get("triggerPrice")
+        if want_trig is None:
+            return _fail("no_recorded_trigger")
+        tick = (self.filters.get(pos["symbol"]) or {}).get("tickSize")
+        if tick is None:
+            tick = want.get("tickSize")
+        tg = tick_grid_equal(trig, want_trig, tick)
+        if not tg["ok"]:
+            return _fail("no_tick", tg["reason"])
+        if not tg["equal"]:
+            # GERÇEK fiyat uyuşmazlığı — keyfî tolerans YOK. Önce görünür
+            # olay, sonra stop-risk SÖZLEŞMESİ borsa trigger'ıyla sınanır.
+            self.rm._event(
+                "PROTECTION_TRIGGER_MISMATCH",
+                json.dumps({"pos_id": pos_id, "symbol": pos["symbol"],
+                            "cid": cid,
+                            "algo_id": str(found.get("algoId")),
+                            "db_trigger": want_trig,
+                            "exchange_trigger": trig,
+                            "tick": tick,
+                            "grid_db": tg["grid_index_a"],
+                            "grid_exchange": tg["grid_index_b"]})[:400])
+        # AŞAMA 5.4 §3/§7 — stop sözleşmesi BÜTÜNLÜĞÜ: borsadan ECHO
+        # gelen trigger, yerleşim anındaki sözleşme bağlamıyla
+        # (params'a yazıldı) yeniden hesaplanır. Tahmini toplam kayıp
+        # pozisyonun stop bütçesini yuvarlama toleransını (tick×qty)
+        # AŞARSA emir DOĞRULANMAZ — koruma teorik risk sözleşmesini
+        # karşılamıyordur → fail-closed çıkış + alarm. Bağlam
+        # taşımayan eski kayıtlarda sayısal yeniden kontrol atlanır
+        # (alan-birebir doğrulama zaten GEÇTİ; yerleşim formülü aynı).
+        cc = self._stop_contract_check(pos, cid, trig_f, want)
+        if cc is not None:
+            self._update_live_pos(pos_id, protection_status=P_FAILED)
+            self.rm._event("STOP_CONTRACT_MISMATCH",
                            f"pos {pos_id} {pos['symbol']} algo {cid} "
-                           f"trigger {trig_f}")
-        return ok
+                           f"trigger {trig_f}: {cc}")
+            self.initiate_risk_exit(pos_id, "STOP_CONTRACT_MISMATCH")
+            return _fail("stop_contract_mismatch", cc)
+        if not tg["equal"]:
+            # uyuşmazlık + sözleşme TUTUYOR: borsadaki stop risk sözleşmesini
+            # karşılıyor — DB'deki donuk kopya defter hatasıdır. Kayıt
+            # borsanın kabul ettiği gerçek fiyata ATOMİK tazelenir (K1:
+            # borsa SL otoritesi). Yeniden doğrulama sonraki turda eşit
+            # çıkar; bu turda verified=True yazmak güvenlidir (sözleşme
+            # yukarıda KANITLANDI, alan denetimi geçti). BAĞLAM TAŞIMAYAN
+            # (5.4 öncesi) kayıtta sözleşme KANITLANAMAZ → tazeleme YOK,
+            # fail-closed (belirsizlik eşitlik sayılmaz).
+            ctx_keys = ("contractQty", "stopBudget", "entryComm",
+                        "estExitComm", "tickSize")
+            try:
+                ctx_tick_ok = float(want.get("tickSize")) > 0 and \
+                    math.isfinite(float(want.get("tickSize")))
+            except (TypeError, ValueError):
+                ctx_tick_ok = False
+            if not all(want.get(k) is not None for k in ctx_keys) \
+                    or not ctx_tick_ok:
+                return _fail("trigger_mismatch_no_context")
+            resync = dict(want)
+            resync["triggerPrice"] = trig_f
+            resync["triggerPriceSource"] = "exchange_resync"
+            resync["exchangeAlgoId"] = str(found.get("algoId"))
+            self._upsert_order(cid, "PROTECTION", pos["symbol"], "NEW",
+                               pos_id=pos_id,
+                               exchange_id=str(found.get("algoId") or ""),
+                               result=found, params=resync)
+            resynced = True
+            self.rm._event(
+                "PROTECTION_TRIGGER_RESYNC",
+                json.dumps({"pos_id": pos_id, "symbol": pos["symbol"],
+                            "cid": cid,
+                            "algo_id": str(found.get("algoId")),
+                            "old_trigger": want_trig, "new_trigger": trig_f,
+                            "tick": tick,
+                            "note": "DB kaydı borsanın kabul ettiği "
+                                    "fiyata tazelendi (sözleşme doğrulandı)"
+                            })[:400])
+        self._update_live_pos(pos_id, protection_status=P_VERIFIED)
+        self._set_state("first_position_verified", 1)
+        self.rm._event("PROTECTION_VERIFIED",
+                       f"pos {pos_id} {pos['symbol']} algo {cid} "
+                       f"trigger {trig_f}")
+        return {"verified": True, "reason": "ok", "absent": False,
+                "found": found, "resynced": resynced}
 
     def _stop_contract_check(self, pos, cid, trig_f, want):
         """AŞAMA 5.4 — koruma emrinin stop-risk SÖZLEŞMESİNİ karşıladığının
@@ -6102,10 +6340,25 @@ class LiveCanary:
                 self.initiate_risk_exit(pos["pos_id"],
                                         "PROTECTION_REJECTED")
                 return False       # reddedildi → bu turda doğrulanmış değil
-            if o and o["status"] in (O_INTENT, O_UNKNOWN, O_SUBMITTED):
+            # P1 2026-12-17 — ASTER vakası: yeniden yerleşim sonrası emir
+            # satırı durumu borsadan gelen "NEW" olur; retry kümesi
+            # (INTENT/UNKNOWN/SUBMITTED) NEW'İ DIŞLADIĞINDAN doğrulama
+            # HİÇ çalışmıyor, PENDING sonsuza dek donuyordu. NEW artık
+            # kapsamda; TERMINAL durumlar (TRIGGERED/FILLED/CANCELED/
+            # EXPIRED/REJECTED) kapsam DIŞI kalır (yeniden doğrulanmaz).
+            if o and o["status"] in _PROTECTION_RETRY_ORDER_STATUSES:
                 # tam sözleşme doğrulaması (alan-birebir + stop sözleşmesi)
-                return bool(self._verify_protection_order(pos["pos_id"],
-                                                          cid))
+                res = self._verify_protection_order_detailed(
+                    pos["pos_id"], cid)
+                if res["verified"]:
+                    return True
+                if res["absent"]:
+                    # emrin borsada AKTİF OLMADIĞI sorguyla kanıtlandı
+                    # (-2011 / terminal) → kayıp-koruma kurtarma yolu
+                    # (yeniden yerleşim ÖNCE imzalı GET korumasından geçer
+                    # — mükerrer stop YOK)
+                    return self._recover_lost_protection(pos, cid, now)
+                return False       # uyuşmazlık/okuma hatası → fail-closed
         if lp["protection_status"] != P_VERIFIED:
             return False           # PENDING/UNKNOWN/... → doğrulanmış değil
         try:
@@ -6120,28 +6373,45 @@ class LiveCanary:
                 note="koruma doğrulanamıyor — giriş fail-closed")
             return False
         if not still:
-            # tetiklenmiş olabilir → pozisyon durumu
-            try:
-                amt = self._exchange_amt(pos["symbol"])
-            except (ExchangeUnavailable, BinanceApiError):
-                return False
-            if amt is None or abs(amt) < 1e-12:
-                self._update_live_pos(pos["pos_id"],
-                                      protection_status=P_TRIGGERED)
-                self._check_flat_and_finalize(pos["pos_id"])
-            else:
-                # koruma kaybolmuş ama pozisyon açık → YENİDEN yerleştir
-                self._update_live_pos(pos["pos_id"],
-                                      protection_status=P_PENDING)
-                res = self._place_protection(pos["pos_id"], now)
-                if res.get("status") == P_FAILED:
-                    self.initiate_risk_exit(pos["pos_id"],
-                                            "PROTECTION_LOST")
-            # sorgu başarılı ama beklenen koruma listede YOK → bu turda
-            # doğrulanmış DEĞİL (fail-closed; yeniden yerleşim PENDING
-            # olur, ancak sonraki turda doğrulanabilir)
-            return False
+            return self._recover_lost_protection(pos, cid, now)
         return True
+
+    def _recover_lost_protection(self, pos, cid, now):
+        """P1 2026-12-17 — beklenen koruma emri borsada artık AKTİF DEĞİL
+        (open listede yok / sorgu -2011 / terminal durum). Tetiklenmiş
+        olabilir → pozisyon durumu positionRisk ile AYRIŞTIRILIR:
+        flat → P_TRIGGERED + kapanış finalize; açık → yeniden yerleşim
+        (_place_protection İMZALI GET korumasıyla — mevcut yaşayan algo
+        bulunursa mükerrer stop ÜRETİLMEZ). Yeniden yerleşim sonucu
+        yapılandırılmış PROTECTION_RETRY olayıyla kayda geçer.
+
+        Dönüş her zaman False: bu turda koruma doğrulanmış DEĞİL
+        (fail-closed; yeniden yerleşim PENDING olur, ancak sonraki turda
+        doğrulanabilir) — _verify_protections_one'un önceki gövdesinin
+        birebir taşımasıdır."""
+        try:
+            amt = self._exchange_amt(pos["symbol"])
+        except (ExchangeUnavailable, BinanceApiError):
+            return False
+        if amt is None or abs(amt) < 1e-12:
+            self._update_live_pos(pos["pos_id"],
+                                  protection_status=P_TRIGGERED)
+            self._check_flat_and_finalize(pos["pos_id"])
+        else:
+            # koruma kaybolmuş ama pozisyon açık → YENİDEN yerleştir
+            self._update_live_pos(pos["pos_id"],
+                                  protection_status=P_PENDING)
+            res = self._place_protection(pos["pos_id"], now)
+            self.rm._event(
+                "PROTECTION_RETRY",
+                json.dumps({"pos_id": pos["pos_id"],
+                            "symbol": pos["symbol"], "cid": cid,
+                            "status": res.get("status"),
+                            "note": res.get("note", "")})[:400])
+            if res.get("status") == P_FAILED:
+                self.initiate_risk_exit(pos["pos_id"],
+                                        "PROTECTION_LOST")
+        return False
 
     def _drift_check(self, now):
         """Defter ↔ borsa pozisyon tutarlılığı (F-c/F-d: okunamayan durum
