@@ -779,6 +779,16 @@ class LiveCanary:
         # GÖREV 2026-11-28 recovery: koruma-temizliği kalan-iş taraması —
         # eşzamanlı iki recovery'nin çift event/çift iptal üretmemesi için
         self._cleanup_lock = threading.Lock()
+        # P1-B2 2026-12-17: koruma YERLEŞİM zinciri (durum okuma → imzalı
+        # GET → intent/cid yazımı → POST → borsa kabul kaydı) process-içi
+        # tek RLock altında — canary-strategy (giriş dolması →
+        # _on_entry_filled) ve canary-risk (kayıp-koruma kurtarması →
+        # _recover_lost_protection) thread'leri AYNI koruma kimliği için
+        # eşzamanlı POST üretemez (bağımsız kabul denetimi 2026-12-17
+        # bulgusu: GET→POST arası TOCTOU penceresi). RLock: kurtarma →
+        # yerleşim iç içe kazanım. Çok-process: acquire_worker_lock
+        # (flock, non-blocking) aynı DB için İKİNCİ süreci zaten reddeder.
+        self._protection_placement_lock = threading.RLock()
         self._lockfile = None
         self._stop = threading.Event()
         self._last_bar = {}
@@ -3777,6 +3787,24 @@ class LiveCanary:
         """STOP_MARKET CONDITIONAL koruma (§5). −5 USDT bütçesinden
         triggerPrice; closePosition=true; workingType=MARK_PRICE.
 
+        P1-B2 2026-12-17 — EŞZAMANLILIK KAPANIŞI: yerleşim zincirinin
+        TAMAMI (koruma kaydı/intent durumunu yeniden okuma → imzalı GET
+        → intent+client algo kimliği yazımı → POST → borsa kabul yanıtını
+        ve gerçek algo kimliğini DB'ye kayıt → durum netleştirme) tek
+        process-içi _protection_placement_lock (RLock) altında yürür.
+        canary-strategy (giriş dolması) ve canary-risk (kayıp-koruma
+        kurtarması) thread'leri aynı koruma kimliği için eşzamanlı POST
+        üretemez: ikinci gelen, kilidi aldıktan sonra durumu YENİDEN
+        okur — bu arada ilki yerleşimi tamamlamışsa mevcut emri BULUR
+        ve yeniden kullanır (mükerrer stop YOK)."""
+        with self._protection_placement_lock:
+            return self._place_protection_unlocked(pos_id, now_ms)
+
+    def _place_protection_unlocked(self, pos_id, now_ms):
+        """_place_protection'un kilitsiz gövdesi (yalnız
+        _protection_placement_lock altında çağrılır — doğrudan çağrma
+        YOK; tüm çağrı noktaları kilitli sarmalayıcıdan geçer).
+
         AŞAMA 5.4: bütçe/trigger/uygulanabilirlik matematiği TEK KAYNAK
         modüle taşındı (canary_stop_risk — birebir aynı formüller).
         Dinamik modda pozisyonun stop_risk_usdt'si (sizing sözleşmesi)
@@ -6385,33 +6413,101 @@ class LiveCanary:
         bulunursa mükerrer stop ÜRETİLMEZ). Yeniden yerleşim sonucu
         yapılandırılmış PROTECTION_RETRY olayıyla kayda geçer.
 
+        P1-B2 2026-12-17 — EŞZAMANLILIK: 'absent' kararı bu metodun
+        DIŞINDA verilir (_verify_protection_order_detailed'ın kilitsiz
+        doğrulama sorgusuyla) — bu arada başka worker (canary-strategy
+        giriş dolması yolu) AYNI cid'nin yerleşimini tamamlamış olabilir.
+        Kurtarma, _protection_placement_lock'i ALDIKTAN SONRA durumu
+        YENİDEN kontrol eder: borsada yaşayan emir bulunursa yeniden
+        yerleşim YAPILMAZ, mevcut emir kayda tazelenir ve doğrulama
+        devralınır (PROTECTION_PLACE_SKIPPED_EXISTING — path alanı
+        kurtarma-yeniden-kontrol olarak işaretlenir).
+
         Dönüş her zaman False: bu turda koruma doğrulanmış DEĞİL
         (fail-closed; yeniden yerleşim PENDING olur, ancak sonraki turda
         doğrulanabilir) — _verify_protections_one'un önceki gövdesinin
         birebir taşımasıdır."""
-        try:
-            amt = self._exchange_amt(pos["symbol"])
-        except (ExchangeUnavailable, BinanceApiError):
+        with self._protection_placement_lock:
+            # --- P1-B2: kilidi aldıktan sonra durumu YENİDEN doğrula ---
+            # (karar kilitsiz verildiyse bu arada yerleşim gerçekleşmiş
+            # olabilir; -2011/terminal → karar GEÇERLİ, kurtarma sürer)
+            try:
+                existing = self.exchange.query_algo_order(
+                    symbol=pos["symbol"], client_algo_id=cid)
+            except BinanceApiError as e:
+                if not e.is_unknown_order():
+                    # okunamadı → fail-closed: bu turda kurtarma YOK
+                    # (yeniden yerleşme kararı bayat/kanıtsız bilgiyle
+                    # VERİLEMEZ)
+                    self._stage_error_event(
+                        "PROTECTION_RECOVERY_RECHECK_ERROR",
+                        "recover_lost_protection.query_algo", e,
+                        symbol=pos["symbol"], pos_id=pos["pos_id"],
+                        client_id=cid,
+                        note="kurtarma öncesi yeniden sorgu okunamadı — "
+                             "bu turda kurtarma YOK (fail-closed)")
+                    return False
+                existing = None              # -2011: borsada emir YOK
+            except ExchangeUnavailable as e:
+                self._stage_error_event(
+                    "PROTECTION_RECOVERY_RECHECK_ERROR",
+                    "recover_lost_protection.query_algo", e,
+                    symbol=pos["symbol"], pos_id=pos["pos_id"],
+                    client_id=cid,
+                    note="kurtarma öncesi yeniden sorgu okunamadı — "
+                         "bu turda kurtarma YOK (fail-closed)")
+                return False
+            if isinstance(existing, dict) and \
+                    existing.get("clientAlgoId") == cid and \
+                    (existing.get("algoStatus") or existing.get("status")) \
+                    == "NEW":
+                # başka worker yerleşimi TAMAMLADI → mevcut emri kullan,
+                # ikinci POST ÜRETME (mükerrer stop kapanışı)
+                self._upsert_order(cid, "PROTECTION", pos["symbol"], "NEW",
+                                   pos_id=pos["pos_id"],
+                                   exchange_id=str(existing.get("algoId")
+                                                   or ""),
+                                   result=existing)
+                self.rm._event(
+                    "PROTECTION_PLACE_SKIPPED_EXISTING",
+                    json.dumps({"pos_id": pos["pos_id"],
+                                "symbol": pos["symbol"], "cid": cid,
+                                "algo_id": str(existing.get("algoId")),
+                                "trigger": existing.get("triggerPrice")
+                                or existing.get("stopPrice"),
+                                "path": "recovery_recheck",
+                                "note": "kurtarma yeniden kontrolünde "
+                                        "yaşayan koruma bulundu — "
+                                        "mükerrer stop üretilmedi"})[:400])
+                # mevcut emrin sözleşme doğrulamasını devral (başarı
+                # P_VERIFIED yazar); bu tur yine doğrulanmış SAYILMAZ
+                # (fail-closed dönüş sözleşmesi korunur)
+                self._verify_protection_order_detailed(pos["pos_id"], cid)
+                return False
+            # --- mevcut gövde (birebir): karar geçerli → kurtarma sürer ---
+            try:
+                amt = self._exchange_amt(pos["symbol"])
+            except (ExchangeUnavailable, BinanceApiError):
+                return False
+            if amt is None or abs(amt) < 1e-12:
+                self._update_live_pos(pos["pos_id"],
+                                      protection_status=P_TRIGGERED)
+                self._check_flat_and_finalize(pos["pos_id"])
+            else:
+                # koruma kaybolmuş ama pozisyon açık → YENİDEN yerleştir
+                self._update_live_pos(pos["pos_id"],
+                                      protection_status=P_PENDING)
+                res = self._place_protection(pos["pos_id"], now)
+                self.rm._event(
+                    "PROTECTION_RETRY",
+                    json.dumps({"pos_id": pos["pos_id"],
+                                "symbol": pos["symbol"], "cid": cid,
+                                "status": res.get("status"),
+                                "note": res.get("note", "")})[:400])
+                if res.get("status") == P_FAILED:
+                    self.initiate_risk_exit(pos["pos_id"],
+                                            "PROTECTION_LOST")
             return False
-        if amt is None or abs(amt) < 1e-12:
-            self._update_live_pos(pos["pos_id"],
-                                  protection_status=P_TRIGGERED)
-            self._check_flat_and_finalize(pos["pos_id"])
-        else:
-            # koruma kaybolmuş ama pozisyon açık → YENİDEN yerleştir
-            self._update_live_pos(pos["pos_id"],
-                                  protection_status=P_PENDING)
-            res = self._place_protection(pos["pos_id"], now)
-            self.rm._event(
-                "PROTECTION_RETRY",
-                json.dumps({"pos_id": pos["pos_id"],
-                            "symbol": pos["symbol"], "cid": cid,
-                            "status": res.get("status"),
-                            "note": res.get("note", "")})[:400])
-            if res.get("status") == P_FAILED:
-                self.initiate_risk_exit(pos["pos_id"],
-                                        "PROTECTION_LOST")
-        return False
 
     def _drift_check(self, now):
         """Defter ↔ borsa pozisyon tutarlılığı (F-c/F-d: okunamayan durum
