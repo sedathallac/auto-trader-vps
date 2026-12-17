@@ -150,7 +150,12 @@ class ProtectionTests(unittest.TestCase):
     def test_protection_externally_canceled_is_replaced(self):
         rec = open_one(self.lc, "ETHUSDT", 1)
         pos_id = rec["pos_id"]
+        # P1 2026-12-17: yerleşim öncesi imzalı GET koruması kaydın TAMAMINI
+        # okur — gerçek Binance yanıtı algoStatus/status'ü her zaman tutarlı
+        # taşır; fixture da ikisini birden bozar (önceki yalnız-status
+        # mutasyonu gerçekte olmayan çelişkili kayıt üretiyordu).
         self.ex.algos["C281P1"]["status"] = "CANCELED"  # dışarıdan silindi
+        self.ex.algos["C281P1"]["algoStatus"] = "CANCELED"
         self.clock.advance(60_000)                      # koruma kadansı
         self.lc.risk_tick()
         lp = self.lc._live_pos_row(pos_id)

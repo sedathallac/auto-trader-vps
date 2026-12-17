@@ -51,7 +51,13 @@ def run_cli(args, timeout=120):
 
 
 def cancel_protection(ex, cid):
+    # P1 2026-12-17: her iki durum alanı da set edilir — yerleşim öncesi
+    # imzalı GET koruması kaydın TAMAMINI okur; gerçek Binance yanıtı
+    # algoStatus/status'ü her zaman tutarlı taşır (yalnız-status mutasyonu
+    # gerçekte olmayan çelişkili kayıt üretiyordu). AŞAMA 10 fixture
+    # onarımıyla aynı desen.
     ex.algos[cid]["status"] = "CANCELED"
+    ex.algos[cid]["algoStatus"] = "CANCELED"
 
 
 # E.23-27/29: ayrı süreçte çalışan giriş child'ı — new_order, dosya

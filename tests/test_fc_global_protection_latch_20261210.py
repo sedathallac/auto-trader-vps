@@ -170,8 +170,17 @@ class GlobalProtectionLatchTests(unittest.TestCase):
                                                          order)
                     missing = rec1 if miss_idx == 0 else rec2
                     base = len(ex.post_calls)
-                    # sorgu HATA VERMEZ — emir yalnız listede yok
+                    # sorgu HATA VERMEZ — emir yalnız listede yok.
+                    # P1 2026-12-17: yerleşim öncesi imzalı GET koruması
+                    # kaydın TAMAMINI okur — gerçek Binance Query Algo
+                    # Order yanıtı algoStatus/status'ü her zaman TUTARLI
+                    # taşır; yalnız-status mutasyonu gerçekte olmayan
+                    # çelişkili kayıt üretiyordu (algoStatus=NEW kalıyordu
+                    # → mükerrer-stop koruması yerleşimi atlıyordu).
+                    # AŞAMA 10 fixture onarımıyla aynı desen.
                     ex.algos[f"C281P{missing['pos_id']}"]["status"] = \
+                        "CANCELED"
+                    ex.algos[f"C281P{missing['pos_id']}"]["algoStatus"] = \
                         "CANCELED"
                     self._fresh_tick(clock, ex, lc)
                     self.assertEqual(
