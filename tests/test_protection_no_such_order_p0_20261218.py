@@ -286,5 +286,101 @@ class TestS4PersistentGuardErrorFailClosed(P0Base):
         self.assertEqual(self._latch(), 0)
 
 
+# ---------------------------------------------------------------------------
+# S5 — -2013 "hiç yerleştirilmedi" demek DEĞİL: stop tetiklenmiş /
+#      pozisyon başka yoldan kapanmış olabilir → yeniden yerleştirme YOK,
+#      düzgün finalize (ters pozisyon AÇILMAZ)
+# ---------------------------------------------------------------------------
+class TestS5FlatPositionNoReplay(P0Base):
+    """Operatör denetim noktası (a): -2013 yalnız 'emir borsada yok'
+    demektir — emir TETİKLENMİŞ ve pozisyonu KAPATMIŞ olabilir. Bu
+    durumda yeniden stop POST edilmez, körlemesine çıkış emri
+    GÖNDERİLMEZ; pozisyon positionRisk kanıtıyla flat doğrulanır ve
+    deftere CLOSED işlenir (initiate_risk_exit :4348 — amt≈0 →
+    _resolve_unexpected_flat; _place_protection :3829 — amt≈0 →
+    P_FAILED + PROTECTION_NO_POSITION)."""
+
+    def test_s5_flat_position_finalizes_no_stop_no_reverse(self):
+        rec = open_one(self.lc, SYM, 1)
+        self._inject_pos13_state()
+        # pozisyon borsada BAŞKA YOLDAN kapandı (manuel kapatma ya da
+        # elle konan stop tetiklendi) — kanıt: tam-miktar ters fill.
+        # (KANITSIZ flat CLOSED YAZMAZ — fail-closed; matcher şartları:
+        # tek orderId, positionSide=BOTH, buyer=False, qty==units.)
+        pos = self.lc.rm._pos(1)
+        qty = abs(pos["units"])
+        self.clock.advance(30_000)     # kapanış fill'i girişten SONRA
+        self.ex.trades.append({
+            "time": self.clock(), "symbol": SYM, "side": "SELL",
+            "price": "99.50", "qty": str(qty), "commission": "0.0099",
+            "buyer": False, "orderId": 987001, "positionSide": "BOTH"})
+        self.ex.set_position(SYM, 0.0)
+        n_posts_before = len(self._algo_posts())   # open_one'ın ilki hariç
+
+        self._tick()
+        # yeniden stop POST EDİLMEDİ (pozisyon yok → yerleşilecek şey yok)
+        self.assertEqual(len(self._algo_posts()), n_posts_before,
+                         "flat pozisyon için stop POST edilmez")
+        # pozisyon düzgün finalize edildi
+        pos = self.lc.rm._pos(1)
+        self.assertEqual(pos["status"], "CLOSED",
+                         "flat kanıtlandı → deftere CLOSED yazılır")
+        # TERS pozisyon açılmadı (çıkış reduce-only; flat'ta emir yok)
+        self.assertEqual(
+            float(self.ex.positions[SYM]["positionAmt"]), 0.0)
+        # açık pozisyon kalmadı → sonraki tur latch'i temizler
+        self._tick()
+        self.assertEqual(self._latch(), 0)
+
+
+# ---------------------------------------------------------------------------
+# S6 — ELLE konan (bizim cid'imizi taşımayan) stop: benimsenmez, iptal
+#      edilmez, kendi stop'umuz yerleşir; çift stop reverse riski TAŞIMAZ
+# ---------------------------------------------------------------------------
+class TestS6ForeignManualStop(P0Base):
+    """Operatör denetim noktası (b): mükerrer-stop koruması 'sembolde
+    herhangi bir algo var' ölçütüyle ÇALIŞMAZ — guard DETERMİNİSTİK
+    cid (C281P{pos_id}) ile sorgular; doğrulama alan-birebir sözleşme
+    ister (yön, STOP_MARKET, MARK_PRICE, closePosition=true, zarar
+    tarafı, tick-grid trigger eşitliği — _verify_protection_order_
+    detailed :4117-4131). Yabancı (elle konmuş) stop NE benimsenir NE
+    iptal edilir; bot KENDİ stop'unu yerleştirir. İkisi de
+    closePosition=true (reduce-only) olduğundan çakışma ters pozisyon
+    AÇAMAZ. Bot'un elle konan stopu BENİMSEMESİ tek yol: API üzerinden
+    clientAlgoId=C281P{pos_id} ile VE sözleşmeye uygun konması
+    (S2c bu benimseme yolunu kanıtlar)."""
+
+    FOREIGN = "MANUAL001"
+
+    def test_s6_foreign_stop_not_adopted_not_cancelled(self):
+        rec = open_one(self.lc, SYM, 1)
+        self._inject_pos13_state()
+        # operatör panelinden/API'den kendi cid'iyle elle stop koydu
+        # (giriş 100; bizim stop ~95.05 — yabancı 96.0 = DAHA SIKI)
+        self.ex.new_algo_order(SYM, "SELL", "STOP_MARKET",
+                               trigger_price=96.0,
+                               close_position=True,
+                               client_algo_id=self.FOREIGN)
+        self.assertIn(self.FOREIGN, self.ex.algos)
+
+        self._tick()
+        # bot KENDİ deterministik cid'li stop'unu yerleştirdi
+        lp = self._lp()
+        self.assertEqual(lp["protection_client_id"], CID)
+        self.assertIn(CID, self.ex.algos)
+        self.assertTrue(any(e for e in self._events(
+            "PROTECTION_RETRY_NO_CID")))
+        # yabancı stop DOKUNULMADI: iptal edilmedi, benimsenmedi
+        self.assertIn(self.FOREIGN, self.ex.algos)
+        self.assertEqual(self.ex.algos[self.FOREIGN]["status"], "NEW")
+        self.assertNotEqual(lp["protection_client_id"], self.FOREIGN)
+        # doğrulama kendi cid'i üzerinden yapılır → latch açılır
+        self._tick()
+        self.assertEqual(self._lp()["protection_status"], P_VERIFIED)
+        self.assertEqual(self._latch(), 0)
+        # yabancı stop hâlâ duruyor (bot onu yönetmez — operatörün kararı)
+        self.assertEqual(self.ex.algos[self.FOREIGN]["status"], "NEW")
+
+
 if __name__ == "__main__":
     unittest.main()
