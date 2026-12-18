@@ -31,7 +31,6 @@ gerçek emir YOK). FakeExchange sorgu uçları bu düzeltmeyle üretim
 gerçeğine hizalandı: query_order/query_algo_order not-found → -2013;
 cancel_order/cancel_algo_order → -2011 (bkz. blok28_1_fake.py).
 """
-import json
 import os
 import sys
 import tempfile
@@ -175,7 +174,7 @@ class TestS2SoonDeadlockRecovery(P0Base):
         orig = self._patch_guard_error(
             -2015, "Invalid API-key, IP, or permissions for action.")
         try:
-            rec = open_one(self.lc, SYM, 1)
+            open_one(self.lc, SYM, 1)
         finally:
             self._restore_guard(orig)
         lp = self._lp()
@@ -201,8 +200,15 @@ class TestS2SoonDeadlockRecovery(P0Base):
     def test_s2c_retry_does_not_duplicate_live_algo(self):
         """İmzalı GET koruması korunur: borsada YAŞAYAN algo varken
         cid'siz PENDING retry'ı mükerrer stop ÜRETMEZ (guard emri bulur,
-        POST edilmez, kayıt tazelenir)."""
-        rec = open_one(self.lc, SYM, 1)
+        POST edilmez, kayıt tazelenir).
+
+        P1-1 REGRESYON (bağımsız inceleme 2026-12-18): 'algo canlı +
+        live_positions.cid=NULL' durumunda skip-existing yolu cid
+        YAZMADIĞINDAN sonraki turlar PENDING↔VERIFIED sonsuz salınımı
+        üretiyordu (latch hiç açılmaz). Artık cid yazılır + params
+        yerleşim bağlamından yeniden inşa edilir (no_recorded_trigger
+        kalıcı-PENDING varyantı da kapanır) → tam iyileşme."""
+        open_one(self.lc, SYM, 1)
         # pos13 durumu ÜRET ama borsadaki algo DURUYOR (silme):
         # cid kaydı silinmiş olsa bile guard imzalı GET ile bulmalı.
         self.lc._db_execute("DELETE FROM live_orders WHERE client_id=?",
@@ -219,6 +225,22 @@ class TestS2SoonDeadlockRecovery(P0Base):
         o = self.lc._order_row(CID)
         self.assertIsNotNone(o)
         self.assertEqual(o["status"], "NEW")
+        # P1-1: cid YAZILDI mı? (yazılmazsa sonsuz salınım)
+        self.assertEqual(self._lp()["protection_client_id"], CID)
+        # P1-1: ikinci tur — salınım YOK, doğrulama KALICI, latch AÇILIR
+        self._tick()
+        lp = self._lp()
+        self.assertEqual(lp["protection_client_id"], CID)
+        self.assertEqual(lp["protection_status"], P_VERIFIED)
+        self.assertEqual(self._latch(), 0)
+        # üçüncü tur: kararlı durum (yeniden yerleşim/olay tekrarı yok)
+        ev_before = len(self._events("PROTECTION_RETRY_NO_CID"))
+        self._tick()
+        self.assertEqual(lp["protection_status"], P_VERIFIED)
+        self.assertEqual(self._latch(), 0)
+        self.assertEqual(len(self._events("PROTECTION_RETRY_NO_CID")),
+                         ev_before,
+                         "doğrulanmış pozisyon için retry olayı üretilmez")
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +261,7 @@ class TestS3GuardNoSuchOrderProceeds(P0Base):
             raise BinanceApiError(-2013, "Order does not exist.")
         self.ex.query_algo_order = raise_2013
         try:
-            rec = open_one(self.lc, SYM, 1)
+            open_one(self.lc, SYM, 1)
         finally:
             self.ex.query_algo_order = orig
         self.assertTrue(calls, "guard sorgusu gerçekleşmeli")
@@ -263,7 +285,7 @@ class TestS4PersistentGuardErrorFailClosed(P0Base):
         orig = self._patch_guard_error(
             -2015, "Invalid API-key, IP, or permissions for action.")
         try:
-            rec = open_one(self.lc, SYM, 1)
+            open_one(self.lc, SYM, 1)
             self.assertIsNone(self._lp()["protection_client_id"])
             for _ in range(3):
                 cyc = self._tick()          # PATLAMAMALI
@@ -301,7 +323,7 @@ class TestS5FlatPositionNoReplay(P0Base):
     P_FAILED + PROTECTION_NO_POSITION)."""
 
     def test_s5_flat_position_finalizes_no_stop_no_reverse(self):
-        rec = open_one(self.lc, SYM, 1)
+        open_one(self.lc, SYM, 1)
         self._inject_pos13_state()
         # pozisyon borsada BAŞKA YOLDAN kapandı (manuel kapatma ya da
         # elle konan stop tetiklendi) — kanıt: tam-miktar ters fill.
@@ -353,7 +375,7 @@ class TestS6ForeignManualStop(P0Base):
     FOREIGN = "MANUAL001"
 
     def test_s6_foreign_stop_not_adopted_not_cancelled(self):
-        rec = open_one(self.lc, SYM, 1)
+        open_one(self.lc, SYM, 1)
         self._inject_pos13_state()
         # operatör panelinden/API'den kendi cid'iyle elle stop koydu
         # (giriş 100; bizim stop ~95.05 — yabancı 96.0 = DAHA SIKI)
@@ -380,6 +402,40 @@ class TestS6ForeignManualStop(P0Base):
         self.assertEqual(self._latch(), 0)
         # yabancı stop hâlâ duruyor (bot onu yönetmez — operatörün kararı)
         self.assertEqual(self.ex.algos[self.FOREIGN]["status"], "NEW")
+
+
+# ---------------------------------------------------------------------------
+# S7 — retry tükenme alarmı: kalıcı hatada sınırsız SESSİZ retry yok
+# ---------------------------------------------------------------------------
+class TestS7RetryExhaustionAlarm(P0Base):
+    """İnceleme P2-2 / operatör şartı: yeniden deneme sayacı sınırlı
+    görünür olmalı. Kalıcı guard hatasında retry DEVAM EDER (koruma
+    eksikken bırakmak güvenli değil) ama her 20. ardışık başarısızlıkta
+    PROTECTION_RETRY_EXHAUSTED alarmı yazılır; başarıda sayaç sıfırlanır."""
+
+    def test_s7_exhaustion_alarm_every_20_attempts(self):
+        orig = self._patch_guard_error(
+            -2015, "Invalid API-key, IP, or permissions for action.")
+        try:
+            open_one(self.lc, SYM, 1)
+            for _ in range(21):           # 21 ardışık başarısız tur
+                self._tick()
+            exhausted = self._events("PROTECTION_RETRY_EXHAUSTED")
+            self.assertEqual(len(exhausted), 1,
+                             "20. denemede TAM BİR alarm (sessiz değil, "
+                             "sel de değil)")
+            self.assertIn('"attempts": 20', exhausted[0])
+            retries = self._events("PROTECTION_RETRY_NO_CID")
+            self.assertEqual(len(retries), 21,
+                             "her deneme görünür olayla kayıtlı")
+        finally:
+            self._restore_guard(orig)
+        # başarıda sayaç sıfırlanır: iyileşme sonrası yeni tükenme YOK
+        self._tick()
+        self.assertEqual(self._lp()["protection_client_id"], CID)
+        for _ in range(5):
+            self._tick()
+        self.assertEqual(len(self._events("PROTECTION_RETRY_EXHAUSTED")), 1)
 
 
 if __name__ == "__main__":
