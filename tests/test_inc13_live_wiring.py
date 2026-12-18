@@ -208,9 +208,15 @@ class TestRunOnceWiresCoordinator(LiveWiringBase):
             captured["coordinator"] = coordinator
             return False
         auto_trader.open_coin = spy
-        orig_env = {k: os.environ.get(k) for k in ("BINANCE_KEY", "BINANCE_SECRET")}
+        orig_env = {k: os.environ.get(k) for k in
+                    ("BINANCE_KEY", "BINANCE_SECRET",
+                     "HB_USERNAME", "HB_PASSWORD")}
         os.environ["BINANCE_KEY"] = "k"
         os.environ["BINANCE_SECRET"] = "s"
+        # P0 2026-12-18: HB default'ları kaldırıldı — fail-closed yolun
+        # testi env sağlamak zorunda (canlı HB modu sözleşmesi).
+        os.environ["HB_USERNAME"] = "test_hb_user"
+        os.environ["HB_PASSWORD"] = "test_hb_pass"
 
         fake_risk = MagicMock()
         fake_risk.db_file = self.db          # temp db, NOT the real home ledger

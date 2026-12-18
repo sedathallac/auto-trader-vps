@@ -29,7 +29,6 @@ MIN_PCT_CHANGE = 3.0
 MAX_PCT_CHANGE = 15.0
 MAX_SPREAD_PCT = 0.5
 MIN_DEPTH_USDT = 50_000
-TARGET_NOTIONAL = 10.0
 LEVERAGE = 3
 # Faz 3: bilimsel kaldıraç/boyutlandırma bayrağı. off=canlı davranış değişmez,
 # compare=eski↔yeni yan yana loglanır (eski kullanılır), on=yeni formül kullanılır
@@ -1300,21 +1299,6 @@ def decide_side(coin):
     return None, None
 
 
-def calc_amount(price, filters):
-    if not filters:
-        return None
-    step = float(filters["LOT_SIZE"]["stepSize"])
-    min_q = float(filters["LOT_SIZE"]["minQty"])
-    min_n = float(filters.get("MIN_NOTIONAL", {}).get("notional", 5))
-    steps = max(1, int((TARGET_NOTIONAL / price) / step))
-    amt = steps * step
-    while amt * price < min_n:
-        amt += step
-    if amt < min_q:
-        amt = min_q
-    return round(amt, 8)
-
-
 def calculate_dynamic_leverage(atr_pct):
     """
     Dinamik kaldıraç: leverage = target_risk / ATR%
@@ -1342,18 +1326,6 @@ def get_real_slippage(binance, symbol):
     except Exception as e:
         log.warning(f"slippage hatası {symbol}: {e}")
         return 0.001
-
-
-def calculate_position_size_v2(balance_usdt, sl_pct, slippage_pct):
-    """Risk-bazlı boyutlandırma (Van Tharp)."""
-    risk_amount = balance_usdt * RISK_CONFIG["risk_per_trade_pct"]
-    effective_sl = sl_pct + slippage_pct
-    if effective_sl <= 0:
-        return None
-    notional = risk_amount / effective_sl
-    notional = min(notional, RISK_CONFIG["max_notional"])
-    notional = max(notional, RISK_CONFIG["min_notional"])
-    return notional, risk_amount, effective_sl
 
 
 def _verify_oneway(binance):
@@ -2027,10 +1999,20 @@ def run_once(dry_run=False):
         log.error(f"rezervasyon şeması init hatası: {e}")
     bk = os.environ.get("BINANCE_KEY")
     bs = os.environ.get("BINANCE_SECRET")
-    hu = os.environ.get("HB_USERNAME", "FURKAN")
-    hp = os.environ.get("HB_PASSWORD", "1973")
+    # P0 2026-12-18: HB kimlik bilgisi default'u KALDIRILDI (repo herkese
+    # açık; eski gömülü default 2026-12-11 temizliğinden kaçtı — gitleaks
+    # düşük-entropili default'ları yakalamıyor). Env yoksa fail-closed.
+    # HB_OFFLINE=1 modunda Hummingbot API'si hiç kullanılmadığından
+    # kimlik bilgisi istenmez (kalibrasyon/veri-toplama koşuları bozulmaz).
+    hu = os.environ.get("HB_USERNAME")
+    hp = os.environ.get("HB_PASSWORD")
     if not bk or not bs:
         log.error("BINANCE_KEY/SECRET yok")
+        return
+    if not HB_OFFLINE and not (hu and hp):
+        log.error("HB_USERNAME/HB_PASSWORD env'de yok — kaynak koda gömülü "
+                  "default kaldırıldı (P0 2026-12-18); canlı HB modu için "
+                  "env zorunludur")
         return
 
     binance = BinanceAPI(bk, bs)
