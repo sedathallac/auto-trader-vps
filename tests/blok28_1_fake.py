@@ -286,7 +286,10 @@ class FakeExchange:
             raise ExchangeUnavailable("simulated network outage")
         o = self._find_order(symbol, order_id, client_order_id)
         if o is None:
-            raise BinanceApiError(-2011, "Unknown order sent.")
+            # P0 2026-12-18: sorgu uçları üretimde -2013 NO_SUCH_ORDER
+            # döndürür ("Order does not exist"); -2011 cancel/amend
+            # reddidir. Fake artık üretim-gerçeği.
+            raise BinanceApiError(-2013, "Order does not exist.")
         # kısmi dolmuş emrin kalanı IPTAL olur (IOC benzeri)
         if o["status"] == "PARTIALLY_FILLED":
             o["status"] = "EXPIRED"
@@ -302,7 +305,8 @@ class FakeExchange:
             if client_algo_id is not None and \
                     a["clientAlgoId"] == client_algo_id:
                 return dict(a)
-        raise BinanceApiError(-2011, "Unknown algo order sent.")
+        # P0 2026-12-18: sorgu ucu — üretim -2013 NO_SUCH_ORDER döner.
+        raise BinanceApiError(-2013, "Order does not exist.")
 
     def leverage_brackets(self):
         self._signed_api_error()

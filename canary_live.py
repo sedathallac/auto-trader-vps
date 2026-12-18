@@ -6360,6 +6360,34 @@ class LiveCanary:
             if lp is None:
                 return False       # satır yok → doğrulanamaz (eksik)
         cid = lp.get("protection_client_id")
+        if lp["protection_status"] == P_PENDING and not cid:
+            # P0 2026-12-18 — SOON pos13 vakası: yerleşim guard'ı
+            # query_algo_order -2013 (NO_SUCH_ORDER) hatasıyla karşılaşmış,
+            # eski is_unknown_order eşlemesi bunu tanımadığından
+            # "mevcut algo sorgulanamadı (fail-closed)" P_PENDING'sine
+            # düşmüş ama cid YAZILMAMIŞTIR (cid yalnız POST başarısında
+            # yazılır). cid'siz PENDING için kurtarma yolu YOKTU:
+            # _recover_lost_protection cid ister, aşağıdaki PENDING dalı
+            # da cid'siz atlanır → pozisyon ömür boyu doğrulanamaz,
+            # protection_unverifiable global latch TÜM girişleri bloklar
+            # (VPS kanıtı: 12-17 18:50Z'den beri). Onarım: cid'siz PENDING
+            # = yerleşimin borsaya hiç başarılı kancası yok → yeniden
+            # yerleştir (_place_protection imzalı GET korumasıyla girer —
+            # borsada yaşayan bir algo bulunursa mükerrer stop ÜRETİLMEZ).
+            # Bu tur yine doğrulanmış SAYILMAZ (fail-closed dönüş
+            # sözleşmesi korunur); doğrulama sonraki turda cid üzerinden
+            # normal akışla yapılır.
+            res = self._place_protection(pos["pos_id"], now)
+            self.rm._event(
+                "PROTECTION_RETRY_NO_CID",
+                json.dumps({"pos_id": pos["pos_id"],
+                            "symbol": pos["symbol"],
+                            "status": res.get("status"),
+                            "note": res.get("note", "")})[:400])
+            if res.get("status") == P_FAILED:
+                self.initiate_risk_exit(pos["pos_id"],
+                                        "PROTECTION_LOST")
+            return False
         if lp["protection_status"] == P_PENDING and cid:
             o = self._order_row(cid)
             if o and o["status"] == O_REJECTED:
