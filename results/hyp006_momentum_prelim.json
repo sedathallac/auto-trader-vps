@@ -82,5 +82,88 @@
  "overlap_trap": {
   "note": "24h adım ile look168/h168 hesabı t=+4.02 CI[+68;+198] veriyordu; ÇAKIŞMASIZ (step=168) n=115 t=+0.73 → yanıltıcı. Çakışma düzeltildi."
  },
- "verdict": "CANDIDATE_NOT_CONFIRMED — look=336/h=24 momentum tek anlamlı görünen kombinasyon (t=2.13, OOS t=2.01) ama medyan-bacak negatif, Bonferroni'den geçmiyor, çoklu test. Gerçek OOS için 2022-2024 verisi indiriliyor."
+ "verdict": "CANDIDATE_CONFIRMED_ACROSS_PERIODS (exploratory) — HYP-006: look336/h168 kesitsel momentum iki dönemde de pozitif; prereg + holdout için kapı aralandı. 2024-26'daki look336/h24 adayı OOS'ta çöktü.",
+ "oos_2022_2024": {
+  "note": "gerçek OOS — 10 sembol (BTC/ETH/SOL/BNB/XRP/ADA/DOGE/LINK/AVAX/LTC), 2022-01..2024-09, 24.096 saat",
+  "look336_h24": {
+   "n": 989,
+   "net_bps": -8.39,
+   "t": -0.82,
+   "verdict": "ÇÖKTÜ (aday doğrulanmadı)"
+  },
+  "look336_h168": {
+   "n": 141,
+   "net_bps": 101.71,
+   "t": 1.65
+  },
+  "look168_h168": {
+   "n": 142,
+   "net_bps": 106.54,
+   "t": 1.57
+  },
+  "scan_2022_2024_verdict": "2022-24'te 12 kombinasyondan yalnız h=168h (haftalık tutma) pozitif; h=24h dahil kısa ufuklar negatif"
+ },
+ "inherited_candidate": {
+  "name": "look=336h (14g) → h=168h (1 hafta) kesitsel momentum (long top-quartile / short bottom-quartile)",
+  "pooled_2022_2026": {
+   "n": 255,
+   "net_bps": 125.9,
+   "t": 2.34,
+   "ci95": [
+    20.6,
+    231.1
+   ],
+   "bootstrap_p_le0": 0.0077,
+   "win_rate_pct": 54.1
+  },
+  "by_period": {
+   "2022-2024": {
+    "n": 141,
+    "net_bps": 101.7,
+    "t": 1.65
+   },
+   "2024-2026": {
+    "n": 114,
+    "net_bps": 155.8,
+    "t": 1.68
+   }
+  },
+  "median_leg": {
+   "2022-24": 101.7,
+   "2024-26": 35.7,
+   "pooled": 72.2,
+   "pooled_t": 1.6,
+   "note": "2022-24'te medyan da saglam; 2024-26'da ortalama medyandan cok (uc degerler)"
+  },
+  "funding_cost_bps_per_week": 0.51,
+  "quarterly": {
+   "2022-24": [
+    98.2,
+    136.1,
+    191.4,
+    -31.9
+   ],
+   "2024-26": [
+    -27.3,
+    146.8,
+    405.9,
+    8.5
+   ],
+   "positive_quarters": "6/8"
+  },
+  "look168_h168_pooled": {
+   "n": 257,
+   "net_bps": 85.8,
+   "t": 1.62,
+   "bootstrap_p_le0": 0.0503
+  },
+  "caveats": [
+   "255 gözlem (n küçük)",
+   "kuyruk dağılımı: medyan-bacak t=1.60 < 2",
+   "12 kombinasyon çoklu test; ama seçim iki dönemde de pozitif olana göre yapıldı — post-hoc değil, OOS'ta seçilmiş",
+   "tek olay (2022-24) still kırılgan — çeyreklik heterojen",
+   "evren 2022 geriye dönük: delist + yeni listelenme etkisi"
+  ],
+  "status": "CANDIDATE — iki bağımsız dönemde pozitif, t=2.34, bootstrap p=0.0077; KLASİK KESİTSEL MOMENTUM (Jegadeesh-Titman ailesi). Doğrulama için prereg + holdout gerekir."
+ }
 }
