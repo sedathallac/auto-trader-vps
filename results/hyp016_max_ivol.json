@@ -1,0 +1,46 @@
+{
+ "schema": "hyp016-max-ivol/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T08:53:48.065279+00:00",
+ "task": "HYP-016 — MAX (lottery) + idiosyncratic volatility kesitsel sinyalleri",
+ "results": {
+  "max_long_low_short_high": {
+   "pooled": {
+    "n": 255,
+    "net": -140.0,
+    "t": -2.32
+   },
+   "P1": -84.0,
+   "P2": -209.1
+  },
+  "ivol_long_low_short_high": {
+   "pooled": {
+    "n": 255,
+    "net": -102.4,
+    "t": -1.65
+   },
+   "P1": -20.1,
+   "P2": -204.3
+  },
+  "reversed_max_long_high_short_low": {
+   "pooled": {
+    "n": 255,
+    "net": 100.0,
+    "t": 1.66
+   },
+   "P1": 44.0,
+   "t": 0.71,
+   "P2": 169.1
+  },
+  "reversed_ivol": {
+   "pooled": {
+    "n": 255,
+    "net": 62.4,
+    "t": 1.01
+   },
+   "P1": -19.9,
+   "P2": 164.3
+  }
+ },
+ "verdict": "MAX/IVOL KESITSEL SİNYAL DEĞİL: klasik yön negatif (t=-2.32! ama tersi de zayıf t=1.66, P1 t=0.71); P2 güçlü, P1 zayıf → tutarsız. HYP-006 momentum ile aynı bilginin tersi olabilir; bağımsız aday DEĞİL."
+}
