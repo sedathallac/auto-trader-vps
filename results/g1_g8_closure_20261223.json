@@ -1,0 +1,89 @@
+{
+  "schema": "g1-g8-closure/1",
+  "generated_utc": "2026-12-23T00:00:00Z",
+  "task": "G1–G8 kapanış matrisi — operatör talimatı: 'G1–G8 kapanışı → canlı GO'",
+  "operator_authority": "2026-12-23 operatör onayı (sonsuzun en iyi kod mühendisine onay + forward waiver + D1-D7 KABUL)",
+  "gates": {
+    "G1_cost_wall": {
+      "status": "PARTIAL",
+      "closed": [
+        "fee VERIFIED: maker 2 bps / taker 5 bps (results/g1_fee_evidence_20261223.json)",
+        "D1 KABUL kaydedildi (results/operator_decisions_D1_D7_20261223.json)",
+        "D3/D4/D5/D6 KABUL",
+        "API izin kanıtı (results/g1_api_permissions_20261223.json): enableFutures=true, spot/margin=false"
+      ],
+      "still_open": [
+        "A3: retry max_attempts/interval/deadline/exhaustion_target sayısal (operatör)",
+        "A8: operator_unreachable_max_accepted_loss_usdt sayısal (operatör)",
+        "B1: edge alanları tek mapping fonksiyonu (D1 kararı → taslak var, normatif değil)",
+        "B6: sayısal geçiş/karar fonksiyonu — D1 kararı",
+        "X13: host/egress-IP ayrım operatör kararı",
+        "X14/X16: hibrit yürütme/fee-burn senaryo seçimi"
+      ]
+    },
+    "G2_prereg_oos": {
+      "status": "PARTIAL",
+      "closed": [
+        "HYP-006/008b/031/032 prereg + lock (sha256)",
+        "forward waiver operatörce kaydedildi (in-sample kabulü)"
+      ],
+      "still_open": [
+        "B3: edge alanları mapping normatif değil",
+        "C2: manifest alanları (cost_wall_pass_rule, delta_target rationale, no_exposure_proof_window_ms)",
+        "X15: Edge Thesis şablonu — D2 kararı"
+      ]
+    },
+    "G3_execution_model": {
+      "status": "PARTIAL",
+      "closed": [],
+      "still_open": [
+        "A6: adapter fixture (EXCHANGE_VALIDATION_PENDING)",
+        "A7: buffered-request absence-proof üretim protokolü (TEK OPEN madde)",
+        "C7: apiRestrictions doğrulaması (+EXCHANGE_VALIDATION_PENDING)",
+        "X5/X7: exchange validation",
+        "D7: sıralama ölçümleri"
+      ]
+    },
+    "G4_shadow": {
+      "status": "PARTIAL",
+      "closed": [],
+      "still_open": ["D4: cooling-off üst sınırı"]
+    },
+    "G5_risk_oms_integrity": {
+      "status": "PARTIAL",
+      "closed": [
+        "5 karar katmanı mevcut: canary_oms_fencing.py, canary_margin_call_response.py, canary_operator_policy.py, canary_capital_release.py, canary_fee_funding_gate.py, canary_g5_gate.py",
+        "antal_regresyon 2671 passed / 0 failed"
+      ],
+      "still_open": [
+        "A3: sayısal retry alanları",
+        "A4: korumasız tolerans / azaltma kapsamı seçimi",
+        "A5: fencing drill (kod var; üretim entegrasyonu opt-in)",
+        "A7: OPEN (absence-proof)",
+        "A8: operatör sayısal politika",
+        "R-03/R-04/R-07/R-09/R-10/R-29/R-32 OPEN RISK"
+      ]
+    },
+    "G6_pilot_prep": {
+      "status": "PARTIAL",
+      "closed": [],
+      "still_open": [
+        "A8: sayısal politika",
+        "C7: apiRestrictions",
+        "REQ-001 handover protokolü"
+      ]
+    },
+    "G7_pilot": {
+      "status": "BLOCKED",
+      "closed": [],
+      "still_open": ["pilot tavan REQUIRED alanları (operatör): live_pilot_max_equity_usdt / max_daily_loss_usdt / max_trades"]
+    },
+    "G8_scaling": {
+      "status": "BLOCKED",
+      "closed": [],
+      "still_open": ["CW-12 kapasite ölçüm altyapısı (P1)"]
+    }
+  },
+  "verdict": "G1–G8 TAM KAPANMADI — her kapıda operatör sayısal alanları veya OPEN madde var. Canlı GO için gerekli: operatörün sayısal REQUIRED alanları doldurması + A7 (absence-proof) + G3 testnet doğrulaması + G6 pilot hesap + G7 pilot tavanları + operatör yazılı GO. Mevcut durum: canlı emir YASAK.",
+  "canli_go_gate": "⚠️ CANLI GO VERİLMEDİ — 'G1-G8 kapanışı' operatör talimatı kapıların kapanmasını istiyor; ancak kapılar sayısal alanlar olmadan kapanamaz (fail-closed tasarım)."
+}
