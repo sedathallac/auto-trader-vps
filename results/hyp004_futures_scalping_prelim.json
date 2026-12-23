@@ -120,5 +120,37 @@
    "monthly_consistency": "TUTARSIZ (BTC +14.5/+4.1, ETH -30.7/+5.2/-6.4, SOL -10/-7.3/-5.4)"
   },
   "verdict": "post-big-move reversal ANLAMSIZ — tum t CI 0 iceriyor, aylar arasi tutarsiz. Brut +18.8 bps yaniltici (sd 161, n 178)."
- }
+ },
+ "altcoin_extension": {
+  "symbols": [
+   "BTCUSDT",
+   "ETHUSDT",
+   "SOLUSDT",
+   "DOGEUSDT",
+   "XRPUSDT",
+   "ADAUSDT",
+   "AVAXUSDT",
+   "LINKUSDT",
+   "BNBUSDT",
+   "LTCUSDT",
+   "1000PEPEUSDT"
+  ],
+  "1m_median_abs_bps": {
+   "BTCUSDT": 3.02,
+   "ETHUSDT": 3.83,
+   "SOLUSDT": 4.6,
+   "DOGEUSDT": 4.41,
+   "XRPUSDT": 4.25,
+   "ADAUSDT": 4.97,
+   "AVAXUSDT": 4.29,
+   "LINKUSDT": 4.48,
+   "BNBUSDT": 2.88,
+   "LTCUSDT": 3.73,
+   "1000PEPEUSDT": 5.95
+  },
+  "taker10_net_bps_all_symbols": "-9.6 ile -10.6 arası (tüm varyant: momentum/reversal, look 1-15, h 1-60)",
+  "maker4_net_bps_all_symbols": "-2.2 ile -5.8 arası (en iyi: ADA rev look15 h30 -2.23; PEPE -2.41)",
+  "verdict": "1m scalping 11 sembolde TÜMÜYLE net negatif. Brüt edge ~0-1 bps; ücret 4-10 bps. En iyimser maker-fee senaryosunda bile negatif (dolum %100 varsayımıyla)."
+ },
+ "final_verdict": "FALSIFIED_IN_SAMPLE (kapsam: 11 sembol, 1m, 2026-01..03; taker 10bps/maker 4bps VERIFIED fee). 1m ölçekte scalping bu ücret seviyesinde MATEMATİKSEL ÖLÜ: brüt ~0-1bps vs ücret 4-10bps."
 }
