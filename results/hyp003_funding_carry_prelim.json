@@ -1,0 +1,94 @@
+{
+ "schema": "hyp003-funding-carry-prelim/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T04:23:35.979469+00:00",
+ "task": "HYP-003 ön ölçüm — delta-nötr funding carry (spot+perp), 166 gün",
+ "data": {
+  "source": "~/results/raw_data/funding/*.csv (100 sembol, 166 gün, 500 kayıt/sembol)",
+  "spot_universe": "Binance spot exchangeInfo (538 TRADING USDT sembol)",
+  "fee_evidence": "results/g1_fee_evidence_20261223.json (maker 2 bps / taker 5 bps VERIFIED)"
+ },
+ "cost_model": {
+  "delta_neutral_round_trip_bps": 30,
+  "note": "spot taker 10 + perp taker 5 = 15 bps/yön × 2 (giriş+çıkış)=30 bps; tek giriş-çıkış (taşıma)"
+ },
+ "findings": {
+  "positive_funding_high_no_spot": {
+   "symbols": [
+    "XMRUSDT (spot BREAK)",
+    "POWERUSDT (spot yok)",
+    "TACUSDT (spot yok)",
+    "FIGHTUSDT (spot yok)",
+    "CYSUSDT (spot yok)"
+   ],
+   "verdict": "DİSİNCİL — delta-nötr kurulum İMKANSIZ (spot karşılığı yok)"
+  },
+  "positive_funding_spot_tradable": {
+   "top": [
+    [
+     "ZECUSDT",
+     2.81
+    ],
+    [
+     "UNIUSDT",
+     2.74
+    ],
+    [
+     "NEARUSDT",
+     2.72
+    ],
+    [
+     "LINKUSDT",
+     2.62
+    ],
+    [
+     "BTCUSDT",
+     2.57
+    ]
+   ],
+   "net_166d_pct_range": [
+    2.3,
+    2.5
+   ],
+   "annualized_net_pct": "~5-5.5%/yıl"
+  },
+  "negative_funding_spot_tradable": {
+   "top": [
+    [
+     "INITUSDT",
+     -33.6
+    ],
+    [
+     "KATUSDT",
+     -12.48
+    ],
+    [
+     "EDENUSDT",
+     -11.26
+    ],
+    [
+     "MMTUSDT",
+     -9.58
+    ],
+    [
+     "TRUMPUSDT",
+     -3.05
+    ],
+    [
+     "WLDUSDT",
+     -2.97
+    ]
+   ],
+   "persistence": {
+    "INITUSDT": "EVET (-26.46→-7.14)",
+    "KATUSDT": "EVET (-2.54→-9.94)",
+    "EDENUSDT": "HAYIR (+1.13→-12.38)",
+    "MMTUSDT": "HAYIR (+1.08→-10.66)",
+    "TRUMPUSDT": "EVET",
+    "WLDUSDT": "EVET"
+   },
+   "note": "long perp + short spot taşıyabilir; ama spot short = margin borrow gerektirir → ek maliyet+uygunluk; yeni-listing + yüksek volatilite gap riski"
+  }
+ },
+ "verdict": "EXPLORATORY — pozitif funding tarafı net ~5%/yıl (spot-tradable); negatif taraf yönünde işaret-tutarlı KAT/INIT çok daha büyük (KAT -12.5%, INIT -33.6% 166g); AMA spot-short maliyeti (margin borç) ve uygunluğu + gap/borrow riski ölçülmedi → prereg gerekli"
+}
