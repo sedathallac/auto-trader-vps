@@ -1,0 +1,19 @@
+{
+ "schema": "hyp018-regime-momentum/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T08:57:34.030677+00:00",
+ "task": "HYP-018 — rejim-koşullu momentum (kesitsel dispersiyon yüksek/düşük)",
+ "results": {
+  "P1": {
+   "all": 81.4,
+   "high_disp": 102.2,
+   "low_disp": 60.4
+  },
+  "P2": {
+   "all": 155.8,
+   "high_disp": 200.5,
+   "low_disp": 111.0
+  }
+ },
+ "verdict": "Rejim-koşullu momentum: yüksek-dispersiyonda daha güçlü (P1 +102, P2 +200) ama n yarısı → t düşük (1.09/1.40). Aynı aile; bağımsız aday değil."
+}
