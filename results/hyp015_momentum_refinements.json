@@ -1,0 +1,25 @@
+{
+ "schema": "hyp015-momentum-refinements/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T08:49:53.644209+00:00",
+ "task": "HYP-015 — momentum iyileştirmeleri (rank-weight, volume-filter) + loader-fix tutarlılık kontrolü",
+ "results": {
+  "P1": {
+   "base": 81.4,
+   "rank_weight": 60.4,
+   "volume_filter": 138.2
+  },
+  "P2": {
+   "base": 155.8,
+   "rank_weight": 138.5,
+   "volume_filter": 105.1
+  },
+  "pooled_base_fixed_loader": {
+   "n": 255,
+   "net": 114.7,
+   "t": 2.13
+  },
+  "note": "LOADER FIX sonrası havuz base +114.7 (t=2.13) — kilitli prereg'in exploration_evidence değeri +125.9 (t=2.34) idi; fark headerless-CSV düzeltmesinden (P1 101.7→81.4). KİLİTLİ IZGARA/forward aynı; sadece KEŞİF kanıtı düzeltildi."
+ },
+ "verdict": "rank-weight ve volume-filter iyileştirme sağlamıyor (base en iyi). Loader-fix keşif kanıtını hafifçe düşürdü (+125.9→+114.7, t 2.34→2.13) — aday hâlâ t>2."
+}
