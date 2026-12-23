@@ -1,0 +1,36 @@
+{
+ "schema": "hyp031-mom-max-turn-robust/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T11:05:09.292086+00:00",
+ "task": "HYP-031 en güçlü aday (mom+max+turn) derin sağlamlık",
+ "results": {
+  "pooled": {
+   "n": 255,
+   "net": 164.4,
+   "t": 3.3
+  },
+  "winsorized_1_99": {
+   "net": 147.4,
+   "t": 3.43
+  },
+  "quarters": [
+   106.5,
+   99.0,
+   118.6,
+   265.2
+  ],
+  "win_rate_pct": 55.3,
+  "worst": -3177,
+  "best": 3920,
+  "fee_60bps": 124.4,
+  "P1": {
+   "net": 70.6,
+   "t": 1.26
+  },
+  "P2": {
+   "net": 280.3,
+   "t": 3.24
+  }
+ },
+ "verdict": "EN GÜÇLÜ ADAY — 4 çeyrek de pozitif, winsorized t=3.43, fee 60 bps'e dayanıklı, kazanan %55.3. P1 zayıf (t=1.26) ama pozitif. 'Kârlı ve kanıtlanmış' iddiası için hâlâ forward gerekir; prereg + kilit operatör onayıyla."
+}
