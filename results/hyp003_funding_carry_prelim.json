@@ -90,5 +90,30 @@
    "note": "long perp + short spot taşıyabilir; ama spot short = margin borrow gerektirir → ek maliyet+uygunluk; yeni-listing + yüksek volatilite gap riski"
   }
  },
- "verdict": "EXPLORATORY — pozitif funding tarafı net ~5%/yıl (spot-tradable); negatif taraf yönünde işaret-tutarlı KAT/INIT çok daha büyük (KAT -12.5%, INIT -33.6% 166g); AMA spot-short maliyeti (margin borç) ve uygunluğu + gap/borrow riski ölçülmedi → prereg gerekli"
+ "verdict": "EXPLORATORY — pozitif funding tarafı net ~5%/yıl (spot-tradable); negatif taraf yönünde işaret-tutarlı KAT/INIT çok daha büyük (KAT -12.5%, INIT -33.6% 166g); AMA spot-short maliyeti (margin borç) ve uygunluğu + gap/borrow riski ölçülmedi → prereg gerekli",
+ "api_permission_constraint": {
+  "enableSpotAndMarginTrading": false,
+  "enableMargin": false,
+  "effect": "spot bacagi (long veya short) bu API ile YAPILAMAZ -> HYP-003 UYGULANAMAZ",
+  "evidence": "results/g1_api_permissions_20261223.json"
+ },
+ "futures_only_basis": {
+  "BTCUSDT_perp_vs_270326": {
+   "basis_pct": 0.93,
+   "days": 93.1,
+   "funding_93d_pct": 1.221,
+   "fee_roundtrip_pct": 0.2,
+   "net_long_perp_pct": -0.491,
+   "net_short_perp_pct": 0.091
+  },
+  "ETHUSDT_perp_vs_270326": {
+   "basis_pct": 0.809,
+   "days": 93.1,
+   "funding_93d_pct": 0.974,
+   "net_long_perp_pct": -0.365,
+   "net_short_perp_pct": -0.035
+  },
+  "annualized_best_pct": 0.36,
+  "verdict": "OLU — yillik ~%0.36 net; fee+funding basisi yiyor"
+ }
 }
