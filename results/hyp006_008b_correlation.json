@@ -1,0 +1,13 @@
+{
+ "schema": "hyp006-008b-correlation/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T09:05:50.704751+00:00",
+ "task": "HYP-006 vs HYP-008b kilitli adayların korelasyonu (Holm gerekçesi)",
+ "common_weeks": 255,
+ "correlation": 0.442,
+ "means": {
+  "HYP-006": 114.7,
+  "HYP-008b": 105.9
+ },
+ "note": "orta korelasyon (aynı aile) — Holm k=2 ön-kayıtta beyanlı; iki aday bağımsız değil"
+}
