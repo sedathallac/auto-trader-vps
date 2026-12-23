@@ -51,7 +51,7 @@ Yeni dosyalar (mevcut dosya DEĞİŞTİRİLMEDİ):
 
 | Dosya | Rol | sha256 (ilk 16) | Satır |
 |---|---|---|---|
-| `canary_capital_release.py` | §14.7 close-proof saf guard | 075b9bc8b3dda311 | 178 |
+| `canary_capital_release.py` | §14.7 close-proof saf guard | 075b9bc8b3dda311 | 173 |
 | `canary_fee_funding_gate.py` | §12.6 s.906 fee/funding-unknown saf karar | a0c1ed155d96c1d5 | 202 |
 | `tests/test_capital_release_close_proof_20261223.py` | 6 test (deterministik, offline) | 8080349f48ebee65 | 119 |
 | `tests/test_fee_funding_unknown_gate_20261223.py` | 7 test (deterministik, offline) | ae7d864b659aefd4 | 134 |

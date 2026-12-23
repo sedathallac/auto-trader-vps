@@ -140,7 +140,7 @@
      "provisional_positive_pnl_creditable(pnl_state) -> bool (satır 169) — PROVISIONAL pozitif PnL risk bütçesini büyütmez"
     ],
     "file": "canary_capital_release.py",
-    "lines": "178 satır (YAZILDI, flake8 temiz)",
+    "lines": "173 satır (YAZILDI, flake8 temiz)",
     "integration_points": ["ileride: OMS close-proof emit (canary_account_reconcile/close_coordinator sonrası)", "RiskService release saga (§3.2) — bu görevde entegre EDİLMEDİ (minimal değişiklik kuralı)"],
     "dependencies": ["§3.2 reservation saga (mevcut texte göre)", "close_coordinator.py CLOSED state"],
     "estimate": "S-M (guard yazıldı; üretim saga entegrasyonu M)",
