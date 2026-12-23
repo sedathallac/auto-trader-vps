@@ -1,0 +1,80 @@
+{
+ "schema": "hyp004-futures-scalping-prelim/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T04:54:15.404584+00:00",
+ "task": "HYP-004 — USD-M vadeli 1m scalping ön ölçümü (operatör kararı 2026-12-23)",
+ "data": {
+  "source": "data.binance.vision futures/um monthly klines 1m",
+  "symbols": [
+   "BTCUSDT",
+   "ETHUSDT",
+   "SOLUSDT"
+  ],
+  "window": "2026-01..2026-03 (3 ay)",
+  "rows_per_symbol": 129600
+ },
+ "fee": {
+  "maker_bps": 2.0,
+  "taker_bps": 5.0,
+  "roundtrip_taker_bps": 10.0,
+  "roundtrip_maker_bps": 4.0,
+  "source": "results/g1_fee_evidence_20261223.json VERIFIED"
+ },
+ "findings": {
+  "1m_move_dist": {
+   "BTCUSDT": {
+    "median_bps": 3.02,
+    "p99": 28.5,
+    "share_ge_10bps_pct": 12.0,
+    "share_ge_4bps_pct": 40.2
+   },
+   "ETHUSDT": {
+    "median_bps": 3.83,
+    "p99": 39.2,
+    "share_ge_10bps_pct": 17.6,
+    "share_ge_4bps_pct": 48.4
+   },
+   "SOLUSDT": {
+    "median_bps": 4.6,
+    "p99": 39.8,
+    "share_ge_10bps_pct": 21.3,
+    "share_ge_4bps_pct": 54.0
+   }
+  },
+  "autocorr_1m": {
+   "h1": -0.0214,
+   "h2": -0.0155,
+   "h3": -0.0111,
+   "h5": -0.0135,
+   "h10": -0.0082,
+   "note": "zayif reversal; buyuk hareket sonrasi ileri getiri -0.6..-2.6 bps (ucret alti)"
+  },
+  "momentum_taker_net_bps": {
+   "BTCUSDT": -10.0,
+   "ETHUSDT": -10.0,
+   "SOLUSDT": -10.0
+  },
+  "reversal_taker_net_bps": {
+   "BTCUSDT": -9.8,
+   "ETHUSDT": -9.9,
+   "SOLUSDT": -9.9
+  },
+  "maker_fee_momentum_net_bps": {
+   "BTCUSDT": -4.2,
+   "ETHUSDT": -4.0,
+   "SOLUSDT": -4.2,
+   "note": "iyimser: dolum %100 varsayimi"
+  },
+  "horizon_scan_gross_bps": {
+   "look5_h60_reversal": 0.59,
+   "look15_h30_reversal": 1.01,
+   "note": "en iyi brut edge ~+1 bps; ucret 4-10 bps'in COK ALTINDA"
+  },
+  "conditional_highvol_taker": {
+   "h1_taker70_forward_bps": -0.4,
+   "h1_taker30_forward_bps": 0.07
+  }
+ },
+ "verdict": "FALSIFIED_IN_SAMPLE (kapsam: BTC/ETH/SOL 1m, 2026-01..03, taker 10 bps / maker 4 bps). 1m scalping her varyantta net negatif; brut edge ~0-1 bps, ucret 4-10 bps. Scalping bu veriyle ve bu ucretle MATEMATIKSEL OLARAK OLU.",
+ "next": "scalping'in tek yasayan yolu: maker-only + gercek fill olasiligi (quote-shadow); veya daha uzun ufuk (5-60m) brüt edge buyuk mu?"
+}
