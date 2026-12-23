@@ -76,5 +76,49 @@
   }
  },
  "verdict": "FALSIFIED_IN_SAMPLE (kapsam: BTC/ETH/SOL 1m, 2026-01..03, taker 10 bps / maker 4 bps). 1m scalping her varyantta net negatif; brut edge ~0-1 bps, ucret 4-10 bps. Scalping bu veriyle ve bu ucretle MATEMATIKSEL OLARAK OLU.",
- "next": "scalping'in tek yasayan yolu: maker-only + gercek fill olasiligi (quote-shadow); veya daha uzun ufuk (5-60m) brüt edge buyuk mu?"
+ "next": "scalping'in tek yasayan yolu: maker-only + gercek fill olasiligi (quote-shadow); veya daha uzun ufuk (5-60m) brüt edge buyuk mu?",
+ "conditional_scan": {
+  "funding_time": {
+   "next5min_bps": -0.64,
+   "next15min_bps": -0.14,
+   "n": 269
+  },
+  "post_big_move_reversal_h60_taker_net": {
+   "BTCUSDT": {
+    "n": 178,
+    "mean_net_bps": 8.77,
+    "sd": 161.5,
+    "t": 0.72,
+    "ci95": [
+     -14.96,
+     32.49
+    ],
+    "median_net_bps": 6.01
+   },
+   "ETHUSDT": {
+    "n": 620,
+    "mean_net_bps": -1.07,
+    "sd": 168.7,
+    "t": -0.16,
+    "ci95": [
+     -14.35,
+     12.21
+    ],
+    "median_net_bps": 6.69
+   },
+   "SOLUSDT": {
+    "n": 645,
+    "mean_net_bps": -7.16,
+    "sd": 219.9,
+    "t": -0.83,
+    "ci95": [
+     -24.14,
+     9.81
+    ],
+    "median_net_bps": 1.9
+   },
+   "monthly_consistency": "TUTARSIZ (BTC +14.5/+4.1, ETH -30.7/+5.2/-6.4, SOL -10/-7.3/-5.4)"
+  },
+  "verdict": "post-big-move reversal ANLAMSIZ — tum t CI 0 iceriyor, aylar arasi tutarsiz. Brut +18.8 bps yaniltici (sd 161, n 178)."
+ }
 }
