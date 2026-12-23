@@ -1,0 +1,44 @@
+{
+ "schema": "hyp005-orderflow-metrics-prelim/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T05:22:25.816674+00:00",
+ "task": "HYP-005 — yeni sinyal kaynakları: OI/long-short ratio + aggTrades order flow (CVD)",
+ "data": {
+  "metrics": "BTCUSDT metrics 2026-12-01..21 (21 gün, 5dk, 6048 satır)",
+  "aggtrades": "BTCUSDT aggTrades 1 gün (2026-12-20, 1.709.166 satır)",
+  "klines_1m": "BTCUSDT 1m Aralık (21 gün)"
+ },
+ "findings": {
+  "oi_change_vs_forward_5m": {
+   "corr": 0.0124,
+   "n": 6046
+  },
+  "oi_change_vs_forward_1h": {
+   "corr": -0.0197
+  },
+  "oi_change_vs_forward_6h": {
+   "corr": -0.0517
+  },
+  "taker_lsr_vs_forward_5m": {
+   "corr": 0.0111,
+   "extreme_signal_avg_bps": -0.54,
+   "n": 1366
+  },
+  "top_trader_ratio_1h": {
+   "corr": -0.0341
+  },
+  "cvd_5m_vs_forward_5m": {
+   "corr": 0.0228,
+   "cvd>0.2_fwd_bps": 1.18,
+   "n": 319,
+   "cvd<-0.2_fwd_bps": -0.8
+  },
+  "verdict": "TÜM yeni sinyal kaynakları ~0 korelasyon; en iyi koşullu sinyal +1.18 bps (CVD), ücret 10 bps'in 1/8'i. Yeni sinyal kaynağı bu veriyle ölü."
+ },
+ "notes": [
+  "metrics 5dk granülerlik; 21 gün tek sembol → örneklem sınırlı",
+  "aggTrades 1 gün → CVD örneklem çok küçük (n=1430 5dk pencere)",
+  "likidasyon snapshot arşivde YOK (404) → ölçülemedi",
+  "bookTicker arşivde YOK (404) → ölçülemedi"
+ ]
+}
