@@ -18,8 +18,18 @@ Canlı emir / private API / VPS erişimi YOK (görev 2.10 §29.1 gereği
 | `1cac30e` | BÖLÜM 5: canlı geçiş kapı kontrol listesi | 1 dosya, +129 |
 | (bu commit) | BÖLÜM 6: regresyon kanıtı + bu final rapor | 2 dosya |
 
-Toplam: 16 teslim dosyası + 2 test dosyası + 2 araç; mevcut hiçbir
-dosya değiştirilmedi (tamamı YENİ dosya).
+**Toplam (kanıt: `git diff --shortstat 1208297..2e6cd29`):**
+
+```
+ 18 files changed, 2465 insertions(+)
+```
+
+18 dosya = 14 rapor/JSON (`reports/` 6 + `results/` 6 + `research/prereg_*` 2)
++ 2 test dosyası (`tests/test_a3_a8_operator_drills_20261222.py`,
+`tests/test_r03_fencing_drill_20261222.py`) + 2 araç
+(`tools/hyp001/net_prelim.py`, `tools/hyp002/second_scale_costwall.py`).
+Commit bazlı toplam: 6+7+2+1+2 = 18 dosya; 909+1177+142+129+108 = 2465 satır.
+Mevcut hiçbir dosya değiştirilmedi (tamamı YENİ dosya).
 
 ## 6.2 — sha256 kanıt zinciri (diskten, 2026-12-23)
 
@@ -55,6 +65,47 @@ research worktree temiz (HEAD `3fabd39`). Holdout HİÇ okunmadı.
 results/regression_g6.txt içinde). Silinen/gevşetilen test: 0.
 BÖLÜM 2'de yazılan 13 yeni test bu sayının içinde (izole koşumda da
 13 passed in 2,10 sn doğrulandı).
+
+### 6.3.1 — Test sayısı farkı açıklaması (2636 vs 2669): KAPSAM_FARKI
+
+Önceki G5 koşumu (`~/canary-v2-research-w21-w24-20261221/results/regression_g5.txt`,
+2026-12-22) **2669 passed** idi; bu koşum (BÖLÜM 6, 2e6cd29, 2026-12-23)
+**2636 passed**. Fark **33 test**'tir. Etiket: **KAPSAM_FARKI** (kayıp YOK).
+
+Kanıt (git + dosya sayımı, 2026-12-23):
+
+| Ölçüm | Bu worktree (2e6cd29) | research worktree (3fabd39) | Fark |
+|---|---|---|---|
+| `git ls-files 'tests/*.py' \| wc -l` | 174 (173 üst-düzey + `guard/sitecustomize.py`) | 190 (189 + `guard/sitecustomize.py`) | 16 |
+| diskte `ls tests/*.py \| wc -l` (üst düzey) | 187 (173 izlenen + 14 takipsiz mdr) | 189 (tamamı izlenen) | 2 |
+| `def test_` tüm diskteki tests/*.py | 2755 (2626 izlenen + 129 takipsiz mdr) | 2788 (tamamı izlenen) | 33 |
+| izlenen `def test_` | 2626 | 2788 | 162 |
+| `git ls-files 'tests/'` toplam | 175 (174 .py + `run_guarded.sh`) | 190 .py | — |
+
+Fark dosya bazında (research-only 4 dosya vs bu-dal-only 2 dosya):
+
+- Research-only **4 dosya** (bu worktree'de YOK — takipsiz mdr dosyaları
+  HARİÇ): `test_hyp001_gross_ceiling_20261222.py` (7), `test_w21_audit_recompute_20261221.py` (13),
+  `test_w22_leader_robustness_20261222.py` (11), `test_w23_run_families_20261221.py` (15)
+  = **46 test** (`pytest --collect-only` → `46 tests collected`).
+- Bu-dal-only **2 dosya** (research worktree'de YOK): `test_a3_a8_operator_drills_20261222.py` (9),
+  `test_r03_fencing_drill_20261222.py` (4) = **13 test** (`--collect-only` → `13 tests collected`).
+- 46 − 13 = **33 test** — fark tam olarak budur: araştırma dalındaki 4
+  W21-W24 araştırma test dosyası bu worktree'nin taban dalında (1208297 +
+  bu görevin 4 commit'i) yoktur; bu dalda yazılan 13 yeni drill testi de
+  research worktree'de yoktur.
+
+Test kaybı kontrolü (base 1208297 → HEAD 2e6cd29):
+`git diff --diff-filter=D --name-only 1208297..HEAD -- tests/` → **0 dosya**;
+`git diff --diff-filter=A` → yalnız 2 dosya (yukarıdaki drill dosyaları).
+`git ls-tree -r --name-only 1208297 tests/ | grep '\.py$' | wc -l` = 172;
+HEAD = 174. Takipsiz 14 mdr test dosyası (129 `def test_`) her iki koşumda
+da kapsama dahildir (research worktree'de izlenen 14 mdr dosyası ile aynı
+14 dosya; `comm -12` = 14).
+
+Not: 2669 satırındaki "G4 2660 + 9 yeni" açıklaması research worktree'nin
+kendi dal geçmişine aittir (W21-W24 araştırma dalı, `regression_g5.txt` satır 12);
+bu worktree'nin dal hattının sayımı değildir. Kayıp yok; kapsam farkı var.
 
 ## 6.4 — Geri dönüş planı
 
