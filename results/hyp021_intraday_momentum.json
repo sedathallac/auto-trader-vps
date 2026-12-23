@@ -1,0 +1,37 @@
+{
+ "schema": "hyp021-intraday-momentum/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T10:04:12.228530+00:00",
+ "task": "HYP-021 — gün-içi momentum (ilk saat → son saat; prev hour → next hour)",
+ "results": {
+  "P1": {
+   "first_hour_to_last": {
+    "n": 10009,
+    "net": -46.79,
+    "gross": -26.79,
+    "t": -11.16
+   },
+   "prev_hour_to_next": {
+    "n": 240574,
+    "net": -20.55,
+    "gross": -0.55,
+    "t": -112.6
+   }
+  },
+  "P2": {
+   "first_hour_to_last": {
+    "n": 48302,
+    "net": -17.74,
+    "gross": 2.26,
+    "t": -5.37
+   },
+   "prev_hour_to_next": {
+    "n": 1162511,
+    "net": -20.16,
+    "gross": -0.16,
+    "t": -147.97
+   }
+  }
+ },
+ "verdict": "ÖLÜ — t değerleri büyük AMA bu sadece -20 bps ücretin sabit çıkarılmasından (brüt ~0: -0.55/-0.16 bps). Gün-içi momentum yok."
+}
