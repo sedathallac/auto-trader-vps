@@ -1,0 +1,36 @@
+{
+ "schema": "hyp029-blend/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T10:27:33.712500+00:00",
+ "task": "HYP-029 — HYP-006 + HYP-008b blend (korelasyon 0.44) risk-ayarlı iyileşme",
+ "results": {
+  "HYP-006_alone": {
+   "final": 7018.3,
+   "dd_pct": -57.7,
+   "sharpe": 0.96
+  },
+  "HYP-008b_alone": {
+   "final": 6019.4,
+   "dd_pct": -59.4,
+   "sharpe": 0.9
+  },
+  "blend_50_50": {
+   "final": 8293.9,
+   "dd_pct": -51.3,
+   "mu_pct": 1.103,
+   "sd_pct": 7.27,
+   "sharpe": 1.09
+  },
+  "blend_70_30": {
+   "final": 8240.8,
+   "dd_pct": -52.1,
+   "sharpe": 1.08
+  },
+  "blend_30_70": {
+   "final": 7725.0,
+   "dd_pct": -51.8,
+   "sharpe": 1.05
+  }
+ },
+ "verdict": "BLEND İYİLEŞTİRİR — 50/50 blend Sharpe 0.96→1.09, DD -57.7→-51.3, final 7018→8294 (in-sample). Korelasyon 0.44 faydası. Pre-reg'li iki adaydan türetilmiş; ayrı hipotez olarak değerlendirilebilir."
+}
