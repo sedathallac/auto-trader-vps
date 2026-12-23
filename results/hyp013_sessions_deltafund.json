@@ -1,0 +1,27 @@
+{
+ "schema": "hyp013-sessions-deltafund/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T07:35:29.244417+00:00",
+ "task": "HYP-013 — seans etkileri + delta-funding ivmesi",
+ "results": {
+  "sessions": {
+   "Asia": -0.036,
+   "London": 0.192,
+   "US": -0.331,
+   "note": "bps — fee 20 alti"
+  },
+  "delta_funding": {
+   "th_0.0003": {
+    "n": 13467,
+    "bps": 8.8,
+    "t": 0.79
+   },
+   "th_0.0005": {
+    "n": 7547,
+    "bps": 6.7,
+    "t": 0.41
+   }
+  }
+ },
+ "verdict": "ÖLÜ — seans ±0.3 bps, delta-funding t=0.79"
+}
