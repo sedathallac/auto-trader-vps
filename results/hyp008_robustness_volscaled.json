@@ -1,0 +1,38 @@
+{
+ "schema": "hyp008-robustness-volscaled/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T06:52:23.925708+00:00",
+ "candidate": "vol-scaled look=168h h=168h kesitsel momentum (sinyal = 14g getiri / 14g haftalık σ), dolar-nötr, fee=20bps",
+ "results": {
+  "base": {
+   "n": 257,
+   "net": 109.2,
+   "t": 2.06
+  },
+  "beta": {
+   "beta": 0.004,
+   "adjusted_net": 109.0,
+   "t": 2.06
+  },
+  "trimmed5": {
+   "n": 233,
+   "net": 74.6,
+   "t": 2.02
+  },
+  "fee_sensitivity": {
+   "0": 129.2,
+   "10": 119.2,
+   "20": 109.2,
+   "30": 99.2,
+   "40": 89.2,
+   "60": 69.2
+  },
+  "period_consistency": {
+   "P1_first_half": 122.9,
+   "P2_second_half": 95.6
+  },
+  "win_rate_pct": 54.9
+ },
+ "verdict": "ROBUST-ADAY — beta~0, trimmed t=2.02, iki yarı tutarlı, fee 30bps'e kadar t>1.87. HYP-006 ana aday (look336/h168, t=2.34) ile KORELASYONLU olabilir (aynı aile) → bağımsız prereg gerekip gerekmediği operatör kararı.",
+ "note": "HYP-006 (look336/h168) forward kliliği sürüyor; bu ikinci adayın ayrı prereg kilidi operatör onayıyla."
+}
