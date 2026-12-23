@@ -270,10 +270,10 @@ class PredictionRecord:
     # belirlenen işlem yapılabilirlik durumu (None = eski akış/uyumluluk).
     execution_status: Optional[str] = None
     # P0 ULTRA (BÖLÜM F) 2026-12-14: ENTRY karar kaynağı etiketi + Academic
-    # V2 denetim izi. source="v2" kayıtları yalnız CANARY_ENTRY_SOURCE=v2
-    # arm'indeyken beyin üretir; canary_live guard'ı v2 arm iken başka
-    # kaynaklı adayı V2_SOURCE_MISMATCH ile REDder. v2_composite_z bu
-    # KAYDIN YÖNÜNE göre yön-skorudur (dir_long_z / dir_short_z).
+    # V2 denetim izi. OPERATÖR KARARI 2026-12-23: v2 giriş kaynağı arşive
+    # kaldırıldı (archive/v2/) — yeni kayıtlar üretilmez; aşağıdaki v2_*
+    # alanları TARİHSEL BRAIN_DB kayıtlarının deserializasyonu için
+    # KORUNUR (şema sözleşmesi; silinMEZ).
     source: str = "legacy"
     v2_model_version: Optional[str] = None
     v2_composite_z: Optional[float] = None

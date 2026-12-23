@@ -39,7 +39,17 @@ import tempfile
 import time
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# ARŞİV (2026-12-23, operatör kararı): V2 arşive kaldırıldı — bu suit
+# tarihsel referanstır. Canlı koddan v2 arm'i kaldırıldığı için yeni
+# kodla ÇALIŞMAZ; canlı suite'te toplanmaz (bkz. archive/v2/README.md).
+_HERE = os.path.dirname(os.path.abspath(__file__))                 # archive/v2
+_ROOT = os.path.dirname(os.path.dirname(_HERE))                     # repo kökü
+sys.path.insert(0, _HERE)
+sys.path.insert(0, _ROOT)
+raise unittest.SkipTest(
+    "V2 arsive kaldirildi (2026-12-23) — tarihsel referans; canli koddan "
+    "v2 arm'i kaldirildi, bu suit yeni kodla calismaz "
+    "(archive/v2/README.md)")
 
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary,  # noqa: E402
                                  prime, T0)
@@ -769,9 +779,9 @@ class TestT7FreshnessModelContract(unittest.TestCase):
 
 
 # --------------------------------------------------------------- T8
-EXPORT_PATH = os.path.join(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__))), "canary_research", "academic_v2",
-    "export_v2_weights.py")
+# ARŞİV: export aracı da archive/v2/ altına taşındı (2026-12-23)
+EXPORT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "export_v2_weights.py")
 P_VAL_END_MS = 1772323200000        # 2026-03-01T00:00Z (prereg §7.1)
 EXPORT_N = 1500
 
