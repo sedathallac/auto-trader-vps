@@ -1,0 +1,27 @@
+{
+ "schema": "hyp006-entry-timing-check/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T09:01:07.563296+00:00",
+ "task": "HYP-006 gerçekçilik: sinyal kapanışta → giriş open(t+1) → çıkış open(t+1+H)",
+ "results": {
+  "entry_close": {
+   "pooled": {
+    "n": 255,
+    "net": 114.7,
+    "t": 2.13
+   },
+   "P1": 81.4,
+   "P2": 155.8
+  },
+  "entry_open": {
+   "pooled": {
+    "n": 255,
+    "net": 114.7,
+    "t": 2.13
+   },
+   "P1": 81.5,
+   "P2": 155.7
+  }
+ },
+ "verdict": "DUYARLI DEĞİL — open(t+1)≈close(t) kriptoda; sinyal giriş zamanlamasından bağımsız, sonuç korunuyor. Gerçekçilik testi GEÇTİ."
+}
