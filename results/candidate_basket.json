@@ -81,5 +81,11 @@
   "HYP-006-look336h168 (kilitli+forward)",
   "HYP-008b-volscaled (kilitli+forward)",
   "HYP-029-blend (in-sample iyileşme)"
- ]
+ ],
+ "operator_decision_forward_waiver": {
+  "utc": "2026-12-23T12:03:36.329846+00:00",
+  "decision": "operatör: '26 hafta asla yok bunu atla diğerlerini tamamla' — FORWARD BEKLEME YOK",
+  "risk_record": "Bu, kanıtın IN-SAMPLE (2022-2026) kaldığı kabulüdür: forward doğrulama yapılmadan canlıya geçiş operatör kararıdır. Önceki prereg'lerin forward_only kuralı bu kararla operatörce askıya alındı.",
+  "binding": "canlı emir yine G1-G8 + operatör yazılı onayına bağlı (bu karar GO değil, bekleme kaldırma)"
+ }
 }
