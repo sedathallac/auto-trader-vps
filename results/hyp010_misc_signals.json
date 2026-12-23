@@ -1,0 +1,23 @@
+{
+ "schema": "hyp010-misc-signals/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T07:27:17.627782+00:00",
+ "findings": {
+  "day_boundary": {
+   "n": 812,
+   "bps": -1.1,
+   "t": -0.41
+  },
+  "beta_dispersion_hi": {
+   "n": 115,
+   "bps": 168.2,
+   "t": 1.3
+  },
+  "beta_dispersion_lo": {
+   "n": 115,
+   "bps": 24.6,
+   "t": 0.29
+  }
+ },
+ "verdict": "ZAYif/OLU — gun siniri -1.1bps (t=-0.41), beta-dispersion t=1.30 (anlamsiz)"
+}
