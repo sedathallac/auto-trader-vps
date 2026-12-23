@@ -91,5 +91,42 @@
    "verdict": "ölü (fee altı)"
   }
  },
- "verdict": "HYP-009: reversal ÖLÜ. Funding-extreme momentum ZAYIF ADAY — |f|>0.4% → ort +421 bps/24h, med +295, kaz %67, saat-küme t=2.29 AMA n=49 ve tek dönem → doğrulanamaz. Ayrı prereg + veri gerekir. HYP-006/008b kilitli adayları korunuyor."
+ "verdict": "HYP-009: reversal OLU; funding-extreme uzun veride COKTU (t=0.41). Yalniz HYP-006/008b kilitli adaylar.",
+ "long_period_test_2p25yr": {
+  "note": "funding uzun gecmis (2024-01..2026-12, 100 sembol) + 1h kline (2024-09..2026-12)",
+  "thresholds": {
+   "0.002": {
+    "n": 722,
+    "gross": 104.3,
+    "net": 84.3,
+    "median": 71.5,
+    "win_pct": 55.8,
+    "hour_cluster_t": 1.89
+   },
+   "0.003": {
+    "n": 461,
+    "net": 5.0,
+    "t": 0.57
+   },
+   "0.004": {
+    "n": 323,
+    "net": 25.8,
+    "median": 85.7,
+    "win_pct": 53.9,
+    "hour_cluster_t": 0.41
+   },
+   "0.005": {
+    "n": 235,
+    "net": 21.0,
+    "t": 0.63
+   }
+  },
+  "period_split_004": {
+   "first_half_net": -130.7,
+   "first_half_win_pct": 49.1,
+   "second_half_net": 181.4,
+   "second_half_win_pct": 58.6
+  },
+  "verdict": "UZUN VERIDE COKTU — |f|>0.4% net +25.8 (t=0.41), ilk yari negatif (-130.7). 166 gunluk sinyal DONEMSEL idi. HYP-009b RED."
+ }
 }
