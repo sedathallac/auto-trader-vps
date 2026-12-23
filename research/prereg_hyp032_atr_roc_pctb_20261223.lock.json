@@ -1,0 +1,10 @@
+{
+ "schema": "prereg-lock/1",
+ "task_id": "CANARY-V2-HYP032-ATR-ROC-PCTB-20261223",
+ "prereg_path": "research/prereg_hyp032_atr_roc_pctb_20261223.json",
+ "prereg_sha256": "0bd8a4a41461eaf788e4729e2e2087f16a8505251320ab2dbbfe2bf80c34ed81",
+ "locked_utc": "2026-12-23T11:45:00Z",
+ "approved_by": "operatör — 2026-12-23 onayı (sepet + forward waiver)",
+ "approval_scope": "HYP-032 prereg kilit; forward bekleme operatörce kaldırıldı",
+ "rule": "Kilit sonrası ızgara değişmez. Holm k=4."
+}

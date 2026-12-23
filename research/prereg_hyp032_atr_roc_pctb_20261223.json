@@ -1,0 +1,50 @@
+{
+  "schema": "prereg-hyp032-atr-roc-pctb/1",
+  "task_id": "CANARY-V2-HYP032-ATR-ROC-PCTB-20261223",
+  "phase": "HYP-032 — ATR + ROC + Bollinger %B kompoziti (sepetin ikinci adayı)",
+  "status": "PROPOSED — operatör onayı verildi (2026-12-23); sha256 ile kilitlenecek",
+  "created_utc": "2026-12-23T00:00:00Z",
+  "author": "araştırma/kaptan (Claude Code)",
+  "relation_to_existing_prereg": "HYP-006/HYP-008b/HYP-031 ile aynı kesitsel aileden (korelasyon 0.666); ayrı prereg + ayrı lock.",
+  "prereg_discipline": {
+    "rule": "Kilit sonrası ızgara değişmez.",
+    "exploration_disclosure": "TÜM geçmiş veri (2022-2026) keşif amaçlı okundu; operatör 2026-12-23 forward bekleme şartını kaldırdı — hüküm in-sample kanıta dayanır.",
+    "forward_only": false,
+    "operator_forward_waiver": true
+  },
+  "hypothesis": {
+    "id": "HYP-032-ATR-ROC-PCTB",
+    "statement": "Her kesitte 3 faktörün z-score kompoziti (ATR% + ROC + Bollinger %B, hepsi pozitif yön) ile en yüksek/en düşük çeyrek arasında dolar-nötr haftalık pozisyon ücret (20 bps) sonrası pozitif net getiri üretir.",
+    "null": "net ortalama <= 0 bps/hafta",
+    "direction": "tek yönlü (net > 0)"
+  },
+  "grid_locked": {
+    "lookback_L_hours": 336,
+    "holding_H_hours": 168,
+    "rebalance_step_hours": 168,
+    "factors": {
+      "atr": "lookback son 5 noktada (high-low)/close ortalaması (pozitif yön: yüksek vol → long)",
+      "roc": "close(t)/close(t-336) - 1 (pozitif yön)",
+      "pctb": "Bollinger %B: (close - 5-nokta mid) / (2*sd) (pozitif yön: üst bant → long)"
+    },
+    "composite": "z(atr) + z(roc) + z(pctb)",
+    "quantile": 0.25,
+    "fee_roundtrip_bps": 20.0,
+    "weighting": "eşit ağırlık, dolar-nötr",
+    "min_symbols_per_cross_section": 5,
+    "note": "Izgara KAPALI."
+  },
+  "exploration_evidence": {
+    "note": "KEŞİF (in-sample)",
+    "pooled": {"n": 255, "net_bps": 154.7, "t": 2.81},
+    "trimmed_5pct": {"net_bps": 112.0},
+    "by_period": {"P1_2022_2024": 121.4, "P2_2024_2026": 195.8},
+    "corr_with_hyp031": 0.666,
+    "blend_031_032_50_50": {"net": 159.5, "t": 3.33, "trimmed": 125.5}
+  },
+  "falsification": {
+    "rule": "net ortalama <= 0 → FALSIFIED; > 0 ama CI alt <= 0 → INCONCLUSIVE_DATA",
+    "holm": "HYP-006 + HYP-008b + HYP-031 + HYP-032 birleşik Holm k=4"
+  },
+  "next_step": "operatör onayı -> sha256 kilidi -> canlı önkoşullar (G1-G8) + operatör yazılı GO."
+}
