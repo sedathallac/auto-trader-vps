@@ -7,7 +7,7 @@
   {
    "id": "HYP-031-mom-max-turn",
    "name": "momentum + MAX + turnover kompoziti (z-score)",
-   "status": "LOCKED-CANDIDATE",
+   "status": "TOP-CANDIDATE",
    "t": 3.3,
    "trimmed_t": 4.0,
    "net_bps_week": 164.4,
@@ -16,19 +16,26 @@
    "fee_60bps": 124.4,
    "prereg": "YOK (henüz)",
    "forward": "YOK",
-   "note": "en güçlü"
+   "note": "Sepetin en güçlü adayı: Sharpe 1.49, t=3.30, trimmed 4.00, 6 hafta max kayıp, likidite/entry geçti",
+   "sharpe": 1.49,
+   "dd_pct": -45.3,
+   "final_equity_255w": 29729.4,
+   "win_pct": 55.3,
+   "longest_loss_streak": 6,
+   "entry_timing_ok": true,
+   "liquidity_ok": true
   },
   {
    "id": "HYP-032-atr-roc-pctb",
    "name": "ATR+ROC+Bollinger %B kompoziti (yüksek vol + momentum + üst bant)",
-   "status": "LOCKED-CANDIDATE",
+   "status": "SECOND-CANDIDATE",
    "t": 2.81,
    "net_bps_week": 154.7,
    "P1": 121.4,
    "P2": 195.8,
    "prereg": "YOK",
    "forward": "YOK",
-   "note": "iki dönem de güçlü"
+   "note": "İkinci güçlü aday (t=2.81, iki dönem de pozitif); HYP-031 ile korelasyon 0.666"
   },
   {
    "id": "HYP-006-look336h168",
@@ -66,5 +73,13 @@
   "HYP-031+032 korelasyon + blend",
   "forward doğrulama (26 hafta)"
  ],
- "live_activation_gate": "En iyi aday seçilince: prereg kilidi + forward doğrulama (26h hafta) + G1-G8 kapıları + OPERATÖR YAZILI ONAYI. Şimdilik canlı emir YOK."
+ "live_activation_gate": "En iyi aday seçilince: prereg kilidi + forward doğrulama (26h hafta) + G1-G8 kapıları + OPERATÖR YAZILI ONAYI. Şimdilik canlı emir YOK.",
+ "updated_utc": "2026-12-23T11:27:37.415464+00:00",
+ "ranking": [
+  "HYP-031-mom-max-turn (TOP, Sharpe 1.49)",
+  "HYP-032-atr-roc-pctb (SECOND, t=2.81)",
+  "HYP-006-look336h168 (kilitli+forward)",
+  "HYP-008b-volscaled (kilitli+forward)",
+  "HYP-029-blend (in-sample iyileşme)"
+ ]
 }
