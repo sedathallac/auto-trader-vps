@@ -7,7 +7,7 @@
   {
    "id": "HYP-031-mom-max-turn",
    "name": "momentum + MAX + turnover kompoziti (z-score)",
-   "status": "LOCKED-FORWARD",
+   "status": "LOCKED (TOP, forward waiver)",
    "t": 3.3,
    "trimmed_t": 4.0,
    "net_bps_week": 164.4,
@@ -16,7 +16,7 @@
    "fee_60bps": 124.4,
    "prereg": "research/prereg_hyp031_mommax_turn_20261223.json (sha e884cae4)",
    "forward": "AKTİF (forward_hyp006 verisi; forward_eval_hyp031.py)",
-   "note": "TOp aday — kilitlendi, forward değerlendirici yazıldı (26 hafta)",
+   "note": "EN GÜÇLÜ — kilitli (sha e884cae4); forward bekleme operatörce kaldırıldı (in-sample kabulü)",
    "sharpe": 1.49,
    "dd_pct": -45.3,
    "final_equity_255w": 29729.4,
@@ -28,14 +28,14 @@
   {
    "id": "HYP-032-atr-roc-pctb",
    "name": "ATR+ROC+Bollinger %B kompoziti (yüksek vol + momentum + üst bant)",
-   "status": "SECOND-CANDIDATE",
+   "status": "LOCKED (forward waiver)",
    "t": 2.81,
    "net_bps_week": 154.7,
    "P1": 121.4,
    "P2": 195.8,
-   "prereg": "YOK",
+   "prereg": "research/prereg_hyp032_atr_roc_pctb_20261223.json (sha 0bd8a4a4)",
    "forward": "YOK",
-   "note": "İkinci güçlü aday (t=2.81, iki dönem de pozitif); HYP-031 ile korelasyon 0.666"
+   "note": "İkinci aday — kilitlendi; forward bekleme operatörce kaldırıldı (in-sample kabulü)"
   },
   {
    "id": "HYP-006-look336h168",
@@ -74,7 +74,7 @@
   "forward doğrulama (26 hafta)"
  ],
  "live_activation_gate": "En iyi aday seçilince: prereg kilidi + forward doğrulama (26h hafta) + G1-G8 kapıları + OPERATÖR YAZILI ONAYI. Şimdilik canlı emir YOK.",
- "updated_utc": "2026-12-23T11:37:51.939937+00:00",
+ "updated_utc": "2026-12-23T12:17:37.897165+00:00",
  "ranking": [
   "HYP-031-mom-max-turn (TOP, Sharpe 1.49)",
   "HYP-032-atr-roc-pctb (SECOND, t=2.81)",
@@ -87,5 +87,6 @@
   "decision": "operatör: '26 hafta asla yok bunu atla diğerlerini tamamla' — FORWARD BEKLEME YOK",
   "risk_record": "Bu, kanıtın IN-SAMPLE (2022-2026) kaldığı kabulüdür: forward doğrulama yapılmadan canlıya geçiş operatör kararıdır. Önceki prereg'lerin forward_only kuralı bu kararla operatörce askıya alındı.",
   "binding": "canlı emir yine G1-G8 + operatör yazılı onayına bağlı (bu karar GO değil, bekleme kaldırma)"
- }
+ },
+ "basket_state": "ALL LOCKED — 4 kilitli aday (HYP-031, HYP-032, HYP-006, HYP-008b) + 1 blend; forward bekleme kaldırıldı; canlı için G1-G8 + operatör yazılı GO"
 }
