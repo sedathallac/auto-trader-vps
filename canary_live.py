@@ -2291,6 +2291,29 @@ class LiveCanary:
                         "politika: aynı sembolde ikinci pozisyon yok, reversal "
                         "önce çıkışın flat doğrulamasını ister")
                     break
+        # G5 kapı entegrasyonu (opt-in, 2026-12-23): CANARY_G5_GATE=1 ise
+        # beş G5 bloklayıcısının (fencing/margin-call/operator/fee-funding)
+        # karar katmanı _entry_blockers'a bağlanır. Varsayılan KAPALI →
+        # mevcut davranış birebir korunur. Manifest yoksa fail-closed DENY.
+        if str(os.environ.get("CANARY_G5_GATE") or "0") == "1":
+            try:
+                import canary_g5_gate as _g5
+                _mraw = os.environ.get("CANARY_G5_MANIFEST")
+                _manifest = json.loads(_mraw) if _mraw else {}
+                _ev = {
+                    "fencing": {},
+                    "margin": {"open_state": bool(opens),
+                               "margin_call": False},
+                    "operator": {"now_ms": now_ms, "last_response_ms": None,
+                                 "realized_loss_usdt": 0.0},
+                    "release": {},
+                    "fee_fund": {},
+                }
+                _d = _g5.evaluate_g5_entry_gate(_manifest, _ev)
+                if not _d.allow:
+                    reasons.append("G5_GATE_DENY: " + "; ".join(_d.reasons))
+            except Exception as _e:  # fail-closed
+                reasons.append(f"G5_GATE_ERROR: {type(_e).__name__}")
         return reasons
 
     def _sizing(self, symbol, ref_px, notional=CANARY_NOTIONAL):
