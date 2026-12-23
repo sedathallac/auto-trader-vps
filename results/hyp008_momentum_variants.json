@@ -1,0 +1,64 @@
+{
+ "schema": "hyp008-momentum-variants/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T06:48:25.202700+00:00",
+ "task": "HYP-008 — momentum varyantları (vol-scaled, skip-recent, uzun lookback, long-only)",
+ "data": {
+  "P1": "2022-24 (10 sym)",
+  "P2": "2024-26 (100 sym)",
+  "fee_bps": 20.0
+ },
+ "pooled_results": {
+  "base_look336_h168": {
+   "n": 255,
+   "net": 125.9,
+   "t": 2.34,
+   "P1": 101.7,
+   "P2": 155.8,
+   "status": "KİLİTLİ ADAY (HYP-006)"
+  },
+  "vol_scaled_look336_h168": {
+   "n": 255,
+   "net": 97.1,
+   "t": 1.96,
+   "P1": 27.3,
+   "P2": 183.5
+  },
+  "vol_scaled_look168_h168": {
+   "n": 257,
+   "net": 109.2,
+   "t": 2.06,
+   "P1": 83.9,
+   "P2": 140.5,
+   "status": "İKİNCİ ADAY (t=2.06)"
+  },
+  "long_only_look336_h168": {
+   "n": 255,
+   "net": 101.9,
+   "t": 1.51,
+   "P1": 47.3,
+   "P2": 169.4
+  },
+  "look672_h168": {
+   "n": 251,
+   "net": 71.2,
+   "t": 1.37
+  },
+  "look1344_h168": {
+   "n": 243,
+   "net": 61.8,
+   "t": 1.07
+  },
+  "vol_scaled_look672_h168": {
+   "n": 251,
+   "net": 72.6,
+   "t": 1.56
+  },
+  "vol_scaled_look1344_h168": {
+   "n": 243,
+   "net": 74.0,
+   "t": 1.45
+  }
+ },
+ "verdict": "HYP-008: base look336/h168 (t=2.34) en güçlü; vol-scaled look168/h168 (t=2.06) ikinci aday. Diğer varyantlar zayıf. HYP-006 adayı zaten kilitli+forward; vol-scaled look168/h168 ayrı prereg adayı olabilir."
+}
