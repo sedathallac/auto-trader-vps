@@ -152,5 +152,23 @@
   "maker4_net_bps_all_symbols": "-2.2 ile -5.8 arası (en iyi: ADA rev look15 h30 -2.23; PEPE -2.41)",
   "verdict": "1m scalping 11 sembolde TÜMÜYLE net negatif. Brüt edge ~0-1 bps; ücret 4-10 bps. En iyimser maker-fee senaryosunda bile negatif (dolum %100 varsayımıyla)."
  },
- "final_verdict": "FALSIFIED_IN_SAMPLE (kapsam: 11 sembol, 1m, 2026-01..03; taker 10bps/maker 4bps VERIFIED fee). 1m ölçekte scalping bu ücret seviyesinde MATEMATİKSEL ÖLÜ: brüt ~0-1bps vs ücret 4-10bps."
+ "final_verdict": "FALSIFIED_IN_SAMPLE (kapsam: 11 sembol, 1m, 2026-01..03; taker 10bps/maker 4bps VERIFIED fee). 1m ölçekte scalping bu ücret seviyesinde MATEMATİKSEL ÖLÜ: brüt ~0-1bps vs ücret 4-10bps.",
+ "classic_scalping_signals_gross_15m_bps": {
+  "breakout": {
+   "BTCUSDT": -0.85,
+   "ETHUSDT": -0.45,
+   "SOLUSDT": -1.25
+  },
+  "vwap_reversion": {
+   "BTCUSDT": 0.92,
+   "ETHUSDT": 1.1,
+   "SOLUSDT": 1.41
+  },
+  "volume_spike": {
+   "BTCUSDT": -0.4,
+   "ETHUSDT": -0.7,
+   "SOLUSDT": -1.05
+  },
+  "note": "EN İYİ brüt ~+1.4 bps (SOL VWAP-rev); ücret 4-10 bps → net -3..-9 bps"
+ }
 }
