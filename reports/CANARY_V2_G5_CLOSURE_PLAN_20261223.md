@@ -108,3 +108,49 @@ kırmızılar önceden-var: takipsiz `tests/test_market_data_recorder_*.py` +
   ölçülmedi.
 - Modül entegrasyonu yapılmadığı için gerçek çağrı zincirinde çalışma
   kanıtı YOK (yalnız izole birim testleri).
+
+---
+
+## BÖLÜM B2 (2026-12-23, bu ek) — B1/B2/B3 karar katmanları + orkestratör
+
+**Commit'ler:** `c3539ab` (B1/B2/B3 modülleri + 15 test), `c09a000`
+(canary_g5_gate orkestratör + 7 test).
+
+### Yeni modüller (saf karar katmanı; ağ/DB/saat YOK)
+
+| Bloklayıcı | Modül | Satır | Test |
+|---|---|---:|---:|
+| G5-B1 epoch/lease fencing | `canary_oms_fencing.py` | 194 | 7 |
+| G5-B2 margin_call_response | `canary_margin_call_response.py` | 229 | 4 |
+| G5-B3 A8 operator unreachable | `canary_operator_policy.py` | 184 | 4 |
+| (orkestratör) | `canary_g5_gate.py` | 180 | 7 |
+
+- **B1** (§3.6/§3.4/§3.3): `validate_fencing_manifest`,
+  `check_epoch_monotonic`, `check_permit_epoch`, `stale_leader_cannot_sign`,
+  `signer_submit`, `evaluate_signer_gate`. Epoch monoton değil / lease
+  geçersiz / manifest eksik → `SIGNER_DENIED` (fail-closed).
+- **B2** (§14.1/§14.2/§12.6/§14.6): `validate_margin_call_manifest`,
+  `MarginCallResponder` (on_margin_call → RETRY/EXHAUSTED, reduce accepted
+  → EMERGENCY_REDUCTION, rejected → PROTECTION_FAILED + terminal latch,
+  filled → CLOSE_PARTIAL / CLOSED_PENDING_RECON), `evaluate_margin_call`.
+- **B3** (§3.8/§17.2): `validate_operator_unreachable_policy` (manifest
+  REQUIRED alanları; sayı UYDURMAZ), `on_operator_unreachable` (SLA aşımı
+  → entry_disabled, risk artırma YOK), `loss_threshold_breach`,
+  `evaluate_operator_unreachable`.
+- **Orkestratör** `canary_g5_gate.evaluate_g5_entry_gate(manifest, evidence)`:
+  5 bloklayıcının HEPSİ allow ise `G5_ALLOW`; herhangi biri deny → `G5_DENY`,
+  `per_blocker` raporlanır. **B4 (close-proof) release anına özgüdür —
+  entry'yi bloklamaz**, raporlanır.
+
+### KALAN İŞ (canlıya geçiş için hâlâ yetersiz)
+1. **ÜRETİM ENTEGRASYONU YOK:** `canary_g5_gate.evaluate_g5_entry_gate`
+   çağrısı `canary_live._entry_blockers` içine bağlanmadı (mevcut dosya
+   değişikliği minimal tutuldu). Bu bağlanmadan kapılar canlı akışta
+   etkisizdir.
+2. **Operatör manifest alanları REQUIRED:** fencing (oms_fencing_method,
+   leader_lease_ttl_ms, fencing_epoch_source), margin_call_response
+   (max_attempts, retry_interval_ms, total_deadline_ms, exhaustion_target),
+   operator (operator_response_sla_seconds, alarm_escalation_sequence,
+   operator_unreachable_policy) → boşsa doğrulama RED, fail-closed.
+3. **G5 hükmü değişmedi: FAIL** — karar katmanı tamam, entegrasyon yok,
+   canlı emir YASAK.
