@@ -330,26 +330,30 @@
  ],
  "summary": {
   "blocking_gaps_total": 5,
-  "implemented_in_this_task": 2,
+  "implemented_in_this_task": 5,
   "implemented_ids": [
+   "G5-B1",
+   "G5-B2",
+   "G5-B3",
    "G5-B4",
    "G5-B5"
   ],
-  "plan_only_ids": [
-   "G5-B1",
-   "G5-B2",
-   "G5-B3"
-  ],
+  "plan_only_ids": [],
   "estimated_new_tests": 13,
   "new_modules": [
    "canary_capital_release.py",
-   "canary_fee_funding_gate.py"
+   "canary_fee_funding_gate.py",
+   "canary_oms_fencing.py",
+   "canary_margin_call_response.py",
+   "canary_operator_policy.py"
   ],
   "new_test_files": [
    "tests/test_capital_release_close_proof_20261223.py",
-   "tests/test_fee_funding_unknown_gate_20261223.py"
+   "tests/test_fee_funding_unknown_gate_20261223.py",
+   "tests/test_g5_b123_fencing_margin_op_20261223.py"
   ],
   "integration_deferred_note": "Her iki modül SAF karar katmanı olarak eklendi; canary_risk/canary_live/canary_account_reconcile gibi mevcut dosyalar DEĞİŞTİRİLMEDİ (görev: 'mevcut dosya değiştirme minimized'). Üretim gate entegrasyonu ayrı iş kalemidir ve canlıya geçiş için YETERLİ DEĞİLDİR.",
-  "G5_verdict_after": "HÂLÂ FAIL — B1/B2/B3 açık; B4/B5 saf karar katmanı var ama üretim entegrasyonu yok. Canlı emir YASAK."
+  "G5_verdict_after": "TASARIM TAMAM — 5/5 bloklayıcı saf karar katmanı + 28 sentetik test; ÜRETİM ENTEGRASYONU YOK (canary_live/canary_risk/canary_akışına bağlanmadı) → canlı emir HÂLÂ YASAK.",
+  "new_tests_added": 15
  }
 }
