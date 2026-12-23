@@ -1,0 +1,28 @@
+{
+ "schema": "hyp026-combo-takerflow/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T10:19:29.333577+00:00",
+ "task": "HYP-026 — kombo skor (1g reversal + 2w momentum) + taker-flow kesitsel",
+ "results": {
+  "combo": {
+   "pooled": {
+    "n": 255,
+    "net": 19.4,
+    "t": 0.45
+   },
+   "P1": -70.4,
+   "t": 1.95,
+   "P2": 130.4
+  },
+  "taker_flow": {
+   "pooled": {
+    "n": 255,
+    "net": -86.4,
+    "t": -1.91
+   },
+   "P1": -71.0,
+   "P2": -105.4
+  }
+ },
+ "verdict": "ZAYIF/TUTARSIZ — combo t=0.45 (P1 -70/P2 +130), taker-flow t=-1.91 (tutarlı negatif ama ters yön zayıf). Aday değil."
+}
