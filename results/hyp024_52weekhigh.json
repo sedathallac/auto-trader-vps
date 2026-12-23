@@ -1,0 +1,26 @@
+{
+ "schema": "hyp024-52weekhigh/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T10:14:25.595103+00:00",
+ "task": "HYP-024 — 52-hafta yüksek yakınlığı (George & Hwang 2004)",
+ "results": {
+  "P1": {
+   "26w": 78.3,
+   "t": 1.1,
+   "52w": 13.5,
+   "13w": 70.6
+  },
+  "P2": {
+   "26w": 2.2,
+   "t": 0.3,
+   "52w": -39.5,
+   "13w": 30.1
+  },
+  "pooled_52w": {
+   "n": 155,
+   "net": -8.4,
+   "t": -0.11
+  }
+ },
+ "verdict": "ÖLÜ — t≈0; 52-hafta yüksek yakınlığı bu piyasada sinyal değil."
+}
