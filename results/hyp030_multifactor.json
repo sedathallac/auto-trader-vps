@@ -1,0 +1,54 @@
+{
+ "schema": "hyp030-multifactor/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T11:01:00.975163+00:00",
+ "task": "HYP-030 — coklu faktor kompozit (momentum + vol + skew + MAX z-score)",
+ "results": {
+  "mom_only": {
+   "n": 255,
+   "net": 114.7,
+   "t": 2.13
+  },
+  "mom_plus_max": {
+   "pooled": {
+    "n": 255,
+    "net": 134.2,
+    "t": 2.78
+   },
+   "P1": 45.3,
+   "t": 3.02,
+   "P2": 244.2,
+   "trimmed5": {
+    "n": 231,
+    "net": 114.6,
+    "t": 3.22
+   },
+   "fee_sensitivity": {
+    "0": 154.2,
+    "20": 134.2,
+    "40": 114.2
+   }
+  },
+  "max_only": {
+   "net": 74.2,
+   "t": 1.28
+  },
+  "mom_plus_vol_neg": {
+   "net": 40.6,
+   "t": 0.68
+  },
+  "mom_plus_skew_neg": {
+   "net": 76.1,
+   "t": 1.49
+  },
+  "all_standard_neg": {
+   "net": -30.9,
+   "t": -0.56
+  }
+ },
+ "corr": {
+  "mom_vs_mom_max": 0.644,
+  "mom_vs_max": 0.195
+ },
+ "verdict": "YENİ GÜÇLÜ ADAY: mom+max kompoziti t=2.78 (base 2.13'ten yuksek), trimmed t=3.22, fee 40bps'e kadar pozitif. P1 zayif (t=0.79) P2 guclu (t=3.02) — donemsel varyans buyuk. HYP-006 ailesiyle korele (0.644)."
+}
