@@ -1,0 +1,16 @@
+{
+ "schema": "hyp006-realistic-sim/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T09:02:22.408893+00:00",
+ "task": "HYP-006 gerçekçi simülasyon — 1000 USDT, top/bottom 10 eşit ağırlık, fee 20 + spread 4 bps",
+ "results": {
+  "n_weeks": 114,
+  "avg_week_pct": 1.864,
+  "t": 1.67,
+  "estimated_26w_usdt": 1616,
+  "annualized_pct": 161.3,
+  "monthly_volatility": "-9.47% .. +8.20% (çok oynak)",
+  "note": "P2 (2024-26) in-sample; P1 10 sembol → n_side=10 için yetersiz"
+ },
+ "verdict": "Beşeri: +1.86%/hafta (t=1.67) ↔ yıllık ~+161% (bileşik) — ama P2 in-sample, oynaklık yüksek (-9.5% ay). Bu, HYP-006 forward doğrulamasının neden kritik olduğunu gösteriyor."
+}
