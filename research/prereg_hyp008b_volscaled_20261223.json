@@ -1,0 +1,49 @@
+{
+  "schema": "prereg-hyp008b-volscaled/1",
+  "task_id": "CANARY-V2-HYP008B-VOLSCALED-20261223",
+  "phase": "HYP-008b — vol-scaled kesitsel momentum (ikinci aday)",
+  "status": "PROPOSED — operatör onayı (2026-12-23 'a') verildi; sha256 ile kilitlenecek",
+  "created_utc": "2026-12-23T00:00:00Z",
+  "author": "araştırma/kaptan (Claude Code)",
+  "relation_to_existing_prereg": "HYP-006 (look336/h168) ile AYNI AİLEDEN ve KORELASYONLU; ayrı prereg + ayrı lock. HYP-006 kilidi bozulmadı (sha256 f8650a7c...).",
+  "prereg_discipline": {
+    "rule": "Kilit sonrası ızgara/eşik/bölme/endpoint değiştirilemez. Holdout yalnız BİR kez okunur.",
+    "exploration_disclosure": "TÜM veri (2022-2026) keşif amaçlı okundu. Bu veriyle holdout YAPILAMAZ; yalnız FORWARD doğrulama geçerli.",
+    "holdout_read_count_limit": 1,
+    "forward_only": true,
+    "multiple_testing_note": "HYP-006 ve HYP-008b ayrı prereg; her biri kendi forward penceresinde test edilir. İkisi de aynı aileden → korelasyon göz önünde; birleşik birleştirici düzeltme (Holm k=2) raporlamada uygulanır."
+  },
+  "hypothesis": {
+    "id": "HYP-008b-VOLSCALED",
+    "statement": "Son 7 günün (168 saat) getirisi 7 günlük haftalık getiri σ'sına bölünerek (vol-scaled) hesaplanan sinyalle en yüksek çeyrek LONG / en düşük çeyrek SHORT yapılan dolar-nötr haftalık (168 saat) portföy, ücret (20 bps) sonrası pozitif net getiri üretir.",
+    "null": "net ortalama <= 0 bps/hafta",
+    "direction": "tek yönlü (net > 0)"
+  },
+  "grid_locked": {
+    "lookback_L_hours": 168,
+    "holding_H_hours": 168,
+    "signal": "r / sigma; r = 168h getirisi; sigma = lookback içi haftalık getirilerin stdev'i (24h adımlar)",
+    "quantile": 0.25,
+    "rebalance_step_hours": 168,
+    "fee_roundtrip_bps": 20.0,
+    "funding_cost_included": true,
+    "weighting": "eşit ağırlık, dolar-nötr",
+    "min_symbols_per_cross_section": 20,
+    "note": "Izgara KAPALI."
+  },
+  "exploration_evidence": {
+    "note": "KEŞİF (holdout DEĞİL)",
+    "pooled": {"n": 257, "net_bps": 109.2, "t": 2.06, "win_rate_pct": 54.9},
+    "by_period": {"P1_2022_2024": 122.9, "P2_2024_2026": 95.6},
+    "beta": 0.004,
+    "trimmed_5pct": {"net_bps": 74.6, "t": 2.02},
+    "fee_sensitivity": {"0": 129.2, "10": 119.2, "20": 109.2, "30": 99.2, "40": 89.2, "60": 69.2},
+    "correlation_with_hyp006": "aynı aile (momentum); ayrı örneklemde bağımsız test edilir"
+  },
+  "falsification": {
+    "rule": "FORWARD net ortalama <= 0 → FALSIFIED; > 0 ama CI alt <= 0 → INCONCLUSIVE_DATA",
+    "min_weeks": 26,
+    "holm": "HYP-006 + HYP-008b birleşik Holm k=2"
+  },
+  "next_step": "operatör onayı -> sha256 kilidi -> forward recorder (aynı 1h veri; ayrı analiz). Canlı emir yok."
+}

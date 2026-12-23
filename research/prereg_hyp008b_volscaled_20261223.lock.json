@@ -1,0 +1,10 @@
+{
+ "schema": "prereg-lock/1",
+ "task_id": "CANARY-V2-HYP008B-VOLSCALED-20261223",
+ "prereg_path": "research/prereg_hyp008b_volscaled_20261223.json",
+ "prereg_sha256": "171332251a44638d9077b6bc8cd059a5c463ff45c9954fccee0807a8319d82f8",
+ "locked_utc": "2026-12-23T09:50:00Z",
+ "approved_by": "operatör — 2026-12-23 mesajı: 'a' (ikinci aday ayrı prereg + kilit)",
+ "approval_scope": "HYP-008b prereg kilidi + forward izleme (canlı emir YOK)",
+ "rule": "Kilit sonrası ızgara değişmez. Forward pencere 2026-12-23T00:00Z'den. Holm k=2 (HYP-006 ile)."
+}
