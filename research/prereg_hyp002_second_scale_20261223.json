@@ -1,0 +1,57 @@
+{
+  "schema": "prereg-hyp002-second-scale/1",
+  "task_id": "CANARY-V2-REAL-MONEY-PREP-20261222",
+  "phase": "BÖLÜM 3 eki — operatör strateji hedefi (2026-12-23): 'saniye saniye al-sat, komisyon sonrası kalan cent, 7/24'",
+  "status": "PROPOSED — operatör onayı bekleniyor; onaydan SONRA hash'lenerek kilitlenir",
+  "created_utc": "2026-12-23T00:00:00Z",
+  "author": "denetim/araştırma ajanı (Claude Code)",
+  "relation_to_existing_prereg": "research/prereg_w21_w24.json ve research/prereg_hyp001_net_20261222.json'den AYRI; onlara DOKUNULMADI",
+  "hypothesis": {
+    "id": "HYP-002",
+    "statement": "Saniye-ölçeği taker al-sat döngüsü, (2×spread + 2×taker ücreti) maliyet duvarını geçen brüt hareketleri tutarlı biçimde yakalayabilir.",
+    "null": "tam-öngörü tavanı bile maliyet duvarını geçemiyor: |ΔP(1s)| ≤ 2×spread + 2×taker_fee çoğunlukla",
+    "operational_requirement": "7/24 kesintisiz çalışma (watchdog + recovery + kill-switch zaten sistemde)",
+  },
+  "why_this_prereg_exists": {
+    "operator_goal": "saniye saniye al-sat, komisyon sonrası kalan cent'i kapat, 7/24 (2026-12-23 mesajı)",
+    "prior_evidence": "W23 mean-reversion ailesi net −9,60 bps (FALSIFIED_IN_SAMPLE); HYP-001-NET keşif dilimi net −9,78 bps; önceki gerçek-para botları zarar etti (operatör beyanı)",
+    "honest_warning": "Bu hedef profili (yüksek devir + fee-dominant) bilinen zarar rejimidir; prereg, iddiayı ölçülebilir hale getirir — otomatik onaylamaz"
+  },
+  "grid_locked": {
+    "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"],
+    "horizons_s": [1, 5, 60],
+    "data_source": "bookTicker (spread) + trade (fiyat yolu) kayıtları, schema canary-mdr-raw/2",
+    "order_size_usd": 60.0
+  },
+  "cost_model": {
+    "fees": "taker 5,0 bps/taraf PROVISIONAL (VIP0 USDT-M; web doğrulaması JS-engellendi; hesap-specific kanıt GEREKLİ — B5); duyarlılık ×1,5",
+    "spread": "kayıtlı bookTicker üst-seviyesinden GERÇEK ölçüm",
+    "round_trip_cost": "2×spread_median + 2×taker_fee"
+  },
+  "primary_endpoint": {
+    "name": "perfect_foresight_share_1s",
+    "definition": "|ΔP(1s)| > gidiş-dönüş maliyeti olan saniyelerin payı (tam-öngörü ÜST SINIRI — herhangi bir gerçek kural bunun altında kalır)",
+    "decision_rule": {
+      "falsified": "pay < %1 (yani tam-öngörü bile 100 döngüden <1'inde kâr edemez) → FALSIFIED_IN_SAMPLE",
+      "inconclusive": "kayıt süresi < 7 gün → INCONCLUSIVE_DATA (rejim kapsamı yetersiz)",
+      "supported": "pay > %10 VE net beklenti > δ_min → SUPPORTED_NOT_VALIDATED (yalnız bu durumda kural arayışına izin)"
+    }
+  },
+  "exploration_disclosure": {
+    "label": "EXPLORATORY (prereg öncesi keşif; kanıt olarak KULLANILMAZ)",
+    "result_file": "results/hyp002_second_scale_prelim.json",
+    "data": "mdr-alpha + mdr-smoke3 + mdr-xasset; ~10 dk/sembol, 2026-12-21",
+    "spread_median_bps": {"BTCUSDT": 0.0218, "ETHUSDT": 0.0659, "SOLUSDT": 1.6893, "BNBUSDT": 0.2236},
+    "round_trip_cost_bps": {"BTCUSDT": 10.04, "ETHUSDT": 10.13, "SOLUSDT": 13.38, "BNBUSDT": 10.45},
+    "share_1s_move_gt_cost": {"BTCUSDT": 0.0, "ETHUSDT": 0.0, "SOLUSDT": 0.0, "BNBUSDT": 0.0},
+    "verdict_exploratory": "INCONCLUSIVE_DATA (süre ~10 dk; rejim kapsamı yetersiz) — ANCAK tam-öngörü payı 4/4 sembolde 0.0/göstergesidir; 60 saniyede bile pay %0-7,6"
+  },
+  "prerequisite_for_confirmatory_run": {
+    "recordings": "≥ 7 gün kesintisiz bookTicker+trade kaydı (4 sembol; mevcut kayıtlar ~10 dk) — G1 girdi kampanyasının parçası",
+    "fee_evidence": "hesabın GERÇEK fee kademesi (apiRestrictions/commRate kanalıyla operatör)"
+  },
+  "alternative_path_if_falsified": {
+    "maker_mode": "D4 (önce C: quote-shadow) — maker 2 bps/taraf + spread ödenmez; dolum/adverse-selection riski SimEx + gölge çalışmayla ölçülür (X14/MAKER_DISCOVERY_ONLY)",
+    "longer_horizons": "HYP-001-NET ve sonraki aileler (prereg disipliniyle)"
+  }
+}

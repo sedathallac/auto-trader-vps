@@ -1,0 +1,79 @@
+{
+  "schema": "prereg-hyp001-net/1",
+  "task_id": "CANARY-V2-REAL-MONEY-PREP-20261222",
+  "phase": "BÖLÜM 3 — HYP-001 net uç noktası (canlıya geçişin ÖN KOŞULU)",
+  "status": "PROPOSED — operatör onayı bekleniyor; onaydan SONRA hash'lenerek kilitlenir",
+  "created_utc": "2026-12-23T00:00:00Z",
+  "author": "denetim/araştırma ajanı (Claude Code)",
+  "relation_to_existing_prereg": "research/prereg_w21_w24.json (diğer oturum/worktree) ile İLİŞKİSİZ ve ondan AYRI; o dosyaya ve .lock.json'una DOKUNULMADI",
+  "prereg_discipline": {
+    "rule": "Kilit sonrası ızgara/eşik/bölme/endpoint değiştirilemez. Holdout yalnız BİR kez, yalnız kilitlenen konfigürasyonla okunur. Her koşu results/trial_registry.jsonl'ye eklenir.",
+    "holdout_read_count_limit": 1,
+    "pre_registration_disclosure": "Keşif dilimi (ilk %50) prereg kilitlenmeden ÖNCE koşuldu ve sonucu aşağıda 'exploration_disclosure' alanında BEYAN EDİLDİ (tools/hyp001/net_prelim.py, 2026-12-23). Holdout (%30) HİÇ okunmadı."
+  },
+  "hypothesis": {
+    "id": "HYP-001-NET",
+    "statement": "Kesitsel reversal sinyalinin (dünün en kötüsü LONG / en iyisi SHORT) NET getirisi — VIP0 taker ücreti + hacim-dilimli kayma + funding ödemesi sonrası — pozitiftir.",
+    "null": "net ortalama ≤ 0 bps",
+    "direction": "tek yönlü (net > δ_min)",
+    "motivation": "Brüt tavan (medyan 127,97 bps, perfect-foresight) KANIT DEĞİL, yalnız üst sınırdır; asıl uç nokta net'tir."
+  },
+  "grid_locked": {
+    "signal_grid": "günlük 00:00 UTC",
+    "lookback_L_bars": 24,
+    "holding_H_bars": 8,
+    "k_per_side": 10,
+    "universe": "ilk 100 sembol; 60 USD ≥ 1,5×minNotional filtresi (sembol-sabiti; BTCUSDT/BTCUSDC hariç)",
+    "entry": "open[t+1] (sinyal saatinden 1 saat sonra)",
+    "exit": "open[t+1+8]",
+    "position_size_usd": 60.0,
+    "weighting": "eşit ağırlık, portföy ortalaması",
+    "min_positions_per_day": 20 (tam 2×k; eksik gün atlanır)
+  },
+  "data": {
+    "klines": "~/results/raw_data/klines/*_1h.csv (100 sembol; ts-asc; dupe/gap denetimi tools/hyp001/gross_ceiling.py ile daha önce yapıldı: 0/0)",
+    "funding": "~/results/raw_data/funding/*_funding.csv (kapsam 2026-07-08 → 2026-12-21)",
+    "constraints": "~/results/processed_data/symbol_constraints.json"
+  },
+  "splits": {
+    "exploration": "kronolojik ilk %50 — KULLANILDI (2026-12-23; sonuç beyan edildi)",
+    "buffer": "%50-%70 — hiç kullanılmadı",
+    "holdout": "kronolojik son %30 — TEK KULLANIM; yalnız kilit sonrası, yalnız seçilen konfigürasyonla",
+    "note": "funding verisi yalnız 2026-07+ kapsar → funding-dahil net yalnız holdout diliminde ölçülebilir; keşif diliminde funding UNKNOWN'dur (0 SAYILMAZ)"
+  },
+  "cost_model": {
+    "fees": "taker 5,0 bps/taraf (10 bps gidiş-dönüş) — PROVISIONAL; VIP0 USDT-M resmî tarife sayfası JS-render olduğundan web'den DOĞRULANAMADI; canlı karar öncesi hesabın GERÇEK fee kademesi kanıtlanmalı (B5)",
+    "fee_sensitivity": "×1,5 (7,5 bps/taraf)",
+    "slippage": "slip_bps/taraf = 10 × sqrt(60 / giriş-saati quote hacmi USD) — PROVISIONAL beyanlı model; duyarlılık ×1,5",
+    "funding": "pencere içi (giriş, çıkış] her 8s settlement'ı: −yön × oran; kapsam dışı → UNKNOWN, asla 0 sayılmaz; primary endpoint funding-bilinen pencerelerle raporlanır, UNKNOWN payı ayrıca beyan edilir"
+  },
+  "primary_endpoint": {
+    "name": "net_bps_mean_holdout",
+    "definition": "holdout günlerinin portföy net ortalaması (bps)",
+    "delta_min_bps": 3.0,
+    "decision_rule": {
+      "supported": "CI95 alt ucu > δ_min (3 bps) → SUPPORTED_NOT_VALIDATED",
+      "falsified": "CI95 üst ucu < 0 → FALSIFIED_IN_SAMPLE",
+      "inconclusive": "diğer durumlar veya MDE > δ_min → INCONCLUSIVE_DATA (holdout yine TÜKETİLMİŞ sayılır; yeni veri gerekir)"
+    }
+  },
+  "power_analysis": {
+    "exploration_estimate": "σ ≈ 80,6 bps/gün; n_holdout ≈ 243 gün → SE ≈ 5,2 bps; MDE(α=5%, güç=80%) ≈ 14,5 bps",
+    "implication": "MDE > δ_min → δ_min düzeyinde etkiyi güvenle tespit gücü YOK; küçük pozitif net iddiası bu veriyle DOĞRULANAMAZ (bu da başlı başına bir kapı kararıdır)"
+  },
+  "multiple_testing": {
+    "primary_endpoints_in_family": 1,
+    "related_family": "HYP-002 (saniye-ölçeği scalping; ayrı prereg: research/prereg_hyp002_second_scale_20261223.json)",
+    "rule": "aile başına tek primary endpoint; ikincil çıktılar yalnız açıklayıcı, karar vermez"
+  },
+  "exploration_disclosure": {
+    "label": "EXPLORATORY (prereg öncesi keşif; kanıt olarak KULLANILMAZ)",
+    "result_file": "results/hyp001_net_prelim.json",
+    "n_days": 405,
+    "gross_bps_mean": 0.3184,
+    "net_bps_mean_funding_unknown": -9.7831,
+    "net_bps_ci95": [-17.6367, -1.9294],
+    "funding_unknown_day_share": 1.0,
+    "verdict_exploratory": "FALSIFIED_IN_SAMPLE (funding hariç net; CI üst ucu < 0)"
+  }
+}
