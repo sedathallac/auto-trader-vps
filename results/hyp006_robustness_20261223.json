@@ -1,0 +1,94 @@
+{
+ "schema": "hyp006-robustness/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T06:15:10.453486+00:00",
+ "task": "HYP-006 sağlamlık testleri — beta, likidite, konsantrasyon, maliyet, kapasite, delist",
+ "candidate": "look=336h → h=168h kesitsel momentum, dolar-nötr, 20 bps fee, pooled n=255",
+ "results": {
+  "base": {
+   "n": 255,
+   "net_bps": 125.9,
+   "t": 2.34,
+   "ci95": [
+    20.6,
+    231.1
+   ]
+  },
+  "beta_neutral": {
+   "beta": -0.127,
+   "net_bps": 132.1,
+   "t": 2.49,
+   "ci95": [
+    27.9,
+    236.3
+   ],
+   "note": "beta ~0; mkt-nötr zaten"
+  },
+  "liquidity_filter": {
+   "no_filter": 125.9,
+   "min_qv_50k": 131.3,
+   "min_qv_200k": 144.1,
+   "min_qv_1m": 114.8,
+   "min_qv_5m": 128.6,
+   "note": "tüm filtrelerde pozitif; likidite filtreleri sonucu bozmuyor"
+  },
+  "trimmed_5pct": {
+   "n": 231,
+   "net_bps": 120.6,
+   "t": 3.2,
+   "ci95": [
+    46.8,
+    194.3
+   ],
+   "note": "uç değerlerden bağımsız — trimmed t daha güçlü"
+  },
+  "leg_split": {
+   "long_gross_bps": 121.9,
+   "short_gross_bps": -24.0,
+   "note": "long bacağı kazanıyor; short bacağı küçük negatif → tek-bacak long da düşünülebilir"
+  },
+  "cost_sensitivity": {
+   "0": 145.9,
+   "10": 135.9,
+   "20": 125.9,
+   "30": 115.9,
+   "40": 105.9,
+   "60": 85.9,
+   "note": "40 bps'e kadar pozitif (t>1.96); 60 bps'te anlamsız"
+  },
+  "concentration": {
+   "ZEC_excluded": 130.4,
+   "SOL_excluded": 152.7,
+   "XRP_excluded": 162.9,
+   "top3_excluded": 126.5,
+   "note": "en büyük katkılı semboller çıkarılınca pozitif kalıyor (t 1.31-1.75)"
+  },
+  "cross_section_size": {
+   "P1_10sym": {
+    "n": 141,
+    "net": 101.7,
+    "t": 1.65,
+    "leg_median": 2
+   },
+   "P2_100sym": {
+    "n": 114,
+    "net": 155.8,
+    "t": 1.68,
+    "leg_median": 12
+   },
+   "note": "10 sembolden 100 sembole ölçekte pozitif kalıyor"
+  },
+  "survivorship": {
+   "P2_alive_at_end": "100/100",
+   "P1_alive_at_end": "10/10",
+   "note": "P2 evreni bugün yaşayan semboller → survivorship bias İYİMSER etkisi olabilir; hükme yazılacak"
+  },
+  "capacity": {
+   "p5_min_qv_1h": 17739,
+   "p25_min_qv_1h": 74151,
+   "p50_min_qv_1h": 3304999,
+   "note": "1000 USDT emir kesitlerinin %90'ında 1h qv'nin <5%'i; kapasite sınırı düşük likit sembollerde"
+  }
+ },
+ "verdict": "ROBUST — beta-nötr, likidite filtreleri, trimmed uç değer, konsantrasyon çıkarma, maliyet 40bps'e kadar tüm sağlamlık testlerinde pozitif; zayıflık: survivorship bias (iyimser), n=255, medyan-bacak t=1.60."
+}
