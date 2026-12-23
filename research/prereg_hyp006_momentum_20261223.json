@@ -1,0 +1,56 @@
+{
+  "schema": "prereg-hyp006-momentum/1",
+  "task_id": "CANARY-V2-HYP006-MOMENTUM-20261223",
+  "phase": "HYP-006 — kesitsel haftalık momentum (iki dönemde pozitif aday)",
+  "status": "PROPOSED — operatör onayı bekleniyor; onaydan SONRA hash'lenerek kilitlenir",
+  "created_utc": "2026-12-23T00:00:00Z",
+  "author": "araştırma/kaptan (Claude Code) — operatör talimatı 2026-12-23",
+  "relation_to_existing_prereg": "hyp001/hyp002/w21w24 ile AYRI; onlara dokunulmadı",
+  "prereg_discipline": {
+    "rule": "Kilit sonrası ızgara/eşik/bölme/endpoint değiştirilemez. Holdout yalnız BİR kez okunur.",
+    "exploration_disclosure": "TÜM veri keşif amaçlı okundu (2022-01..2024-09 10 sembol, 24.096 saat; 2024-09-30..2026-12-21 99 sembol, 19.500 saat). Bu veriyle holdout YAPILAMAZ; yalnız FORWARD doğrulama geçerli.",
+    "holdout_read_count_limit": 1,
+    "forward_only": true
+  },
+  "hypothesis": {
+    "id": "HYP-006-MOMENTUM",
+    "statement": "Son 14 günün (336 saat) getirisine göre her kesitte en yüksek çeyrek (Q4) LONG, en düşük çeyrek (Q1) SHORT; dolar-nötr, haftalık (168 saat) tutma; ücret 20 bps sonrası net pozitif.",
+    "null": "net ortalama <= 0 bps/hafta",
+    "direction": "tek yönlü (net > 0)",
+    "motivation": "Jegadeesh-Titman tipi kesitsel momentum ailesi; iki bağımsız dönemde pozitif (bkz. exploration_evidence)."
+  },
+  "grid_locked": {
+    "lookback_L_hours": 336,
+    "holding_H_hours": 168,
+    "quantile": 0.25,
+    "rebalance_step_hours": 168,
+    "fee_roundtrip_bps": 20.0,
+    "funding_cost_included": true,
+    "entry": "close-to-close (t -> t+168)",
+    "universe": "ilk 100 USDT perp (likit); eksik barlı sembol o kesitte dışlanır",
+    "weighting": "eşit ağırlık, dolar-nötr (long notional = short notional)",
+    "min_symbols_per_cross_section": 20,
+    "note": "Izgara KAPALI: bu parametreler kilit sonrası değişmez."
+  },
+  "exploration_evidence": {
+    "note": "KEŞİF (holdout DEĞİL) — kilit öncesi okundu, beyan ediliyor",
+    "periods": {
+      "2022-2024": {"symbols": 10, "n": 141, "net_bps": 101.7, "t": 1.65},
+      "2024-2026": {"symbols": 99, "n": 114, "net_bps": 155.8, "t": 1.68},
+      "pooled": {"n": 255, "net_bps": 125.9, "t": 2.34, "ci95": [20.6, 231.1], "bootstrap_p_le0": 0.0077, "win_rate_pct": 54.1}
+    },
+    "median_leg": {"2022-24": 101.7, "2024-26": 35.7, "pooled": 72.2, "pooled_t": 1.60},
+    "funding_cost_bps_per_week": 0.51,
+    "quarters_positive": "6/8",
+    "related_candidate_rejected": {
+      "look336_h24": {"2024-2026_t": 2.13, "2022-2024_net_bps": -8.39, "2022-2024_t": -0.82,
+        "verdict": "OOS'ta çöktü — bu aday REDDEDİLDİ"}
+    }
+  },
+  "falsification": {
+    "rule": "FORWARD pencerede net ortalama <= 0 bps/hafta ise FALSIFIED; net > 0 ama bootstrap CI alt sınırı <= 0 ise INCONCLUSIVE_DATA",
+    "min_weeks": 26,
+    "power_note": "26 hafta (≈6 ay) yalnız kaba bir ön sinyal; t>=2 için daha uzun forward gerekir (n=255'te t=2.34 sınırda)"
+  },
+  "next_step": "operatör onayı -> prereg sha256 kilidi -> FORWARD veri toplama (>=26 hafta) -> tek-okuma değerlendirme. Şimdilik CANLI EMİR YOK (G1-G8 kapıları açık)."
+}
