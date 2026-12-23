@@ -1,0 +1,86 @@
+{
+ "schema": "hyp006-momentum-prelim/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T05:42:32.611765+00:00",
+ "task": "HYP-006 — kesitsel momentum (99 sembol, 1h, 2.25 yıl) ön tarama + aday doğrulama",
+ "data": {
+  "source": "~/results/raw_data/klines (100 sembol, 1h, 2024-09-30..2026-12-21, 19.500 saat)",
+  "n_symbols": 99,
+  "n_hours": 19500
+ },
+ "scan_nonoverlap": {
+  "note": "step=h (çakışmasız); net = long-top-quartile - short-bottom-quartile - 20bps",
+  "results": {
+   "look24_h24": {
+    "n": 811,
+    "net_bps": -9.84,
+    "t": -0.87
+   },
+   "look72_h72": {
+    "n": 269,
+    "net_bps": 32.2,
+    "t": 0.9
+   },
+   "look168_h168": {
+    "n": 115,
+    "net_bps": 61.45,
+    "t": 0.73
+   },
+   "look336_h24": {
+    "n": 798,
+    "net_bps": 24.51,
+    "t": 2.13,
+    "ci95": [
+     1.9,
+     47.1
+    ]
+   },
+   "look336_h72": {
+    "n": 266,
+    "net_bps": 73.33,
+    "t": 2.03
+   },
+   "look336_h168": {
+    "n": 114,
+    "net_bps": 156.34,
+    "t": 1.68
+   }
+  }
+ },
+ "candidate": {
+  "name": "look=336h (14g) → h=24h momentum (long winner/short loser)",
+  "fee_sensitivity": {
+   "0": 44.51,
+   "10": 34.51,
+   "20": 24.51,
+   "30": 14.51,
+   "40": 4.51
+  },
+  "is_oos": {
+   "IS_half": 15.3,
+   "OOS_half": 33.73,
+   "OOS_t": 2.01,
+   "OOS_ci95": [
+    0.8,
+    66.7
+   ]
+  },
+  "quarters": [
+   23.0,
+   7.51,
+   37.61,
+   28.26
+  ],
+  "win_rate_pct": 53.4,
+  "robustness_flags": [
+   "medyan-bacak NEGATİF (-13.78) → ortalama uç değerlere dayalı",
+   "quantile=0.10 t=1.29, quantile=0.50 t=0.82 → sadece Q1/Q4 dilimi çalışıyor",
+   "12 kombinasyon test → Bonferroni α=0.00417; t=2.13 p=0.033 → geçmiyor",
+   "funding maliyeti küçük (~0.07 bps/24h ort)"
+  ]
+ },
+ "overlap_trap": {
+  "note": "24h adım ile look168/h168 hesabı t=+4.02 CI[+68;+198] veriyordu; ÇAKIŞMASIZ (step=168) n=115 t=+0.73 → yanıltıcı. Çakışma düzeltildi."
+ },
+ "verdict": "CANDIDATE_NOT_CONFIRMED — look=336/h=24 momentum tek anlamlı görünen kombinasyon (t=2.13, OOS t=2.01) ama medyan-bacak negatif, Bonferroni'den geçmiyor, çoklu test. Gerçek OOS için 2022-2024 verisi indiriliyor."
+}
