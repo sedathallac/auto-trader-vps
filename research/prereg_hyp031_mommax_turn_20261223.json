@@ -1,0 +1,58 @@
+{
+  "schema": "prereg-hyp031-mommax-turn/1",
+  "task_id": "CANARY-V2-HYP031-MOMMAX-TURN-20261223",
+  "phase": "HYP-031 — momentum + MAX + turnover kompoziti (sepetin en güçlü adayı)",
+  "status": "PROPOSED — operatör onayı verildi (2026-12-23: 'operator olarak globalin en iyi kod mühendisine onay verdim'); sha256 ile kilitlenecek",
+  "created_utc": "2026-12-23T00:00:00Z",
+  "author": "araştırma/kaptan (Claude Code)",
+  "relation_to_existing_prereg": "HYP-006/HYP-008b ile AYNI AİLEDEN (momentum) ve korele; ayrı prereg + ayrı lock. HYP-006 kilidi bozulmadı.",
+  "prereg_discipline": {
+    "rule": "Kilit sonrası ızgara/eşik/bölme/endpoint değiştirilemez. Holdout yalnız BİR kez okunur.",
+    "exploration_disclosure": "TÜM geçmiş veri (2022-2026) keşif amaçlı okundu. Bu veriyle holdout YAPILAMAZ; yalnız FORWARD doğrulama geçerli.",
+    "holdout_read_count_limit": 1,
+    "forward_only": true,
+    "multiple_testing_note": "HYP-006, HYP-008b, HYP-031 ayrı prereg; Holm k=3 ailesi (aynı momentum ailesi)."
+  },
+  "hypothesis": {
+    "id": "HYP-031-MOMMAX-TURN",
+    "statement": "Her kesitte 3 faktörün z-score kompoziti (momentum + MAX + turnover, hepsi pozitif yön) ile en yüksek/ en düşük çeyrek arasında dolar-nötr haftalık pozisyon ücret (20 bps) sonrası pozitif net getiri üretir.",
+    "null": "net ortalama <= 0 bps/hafta",
+    "direction": "tek yönlü (net > 0)"
+  },
+  "grid_locked": {
+    "lookback_L_hours": 336,
+    "holding_H_hours": 168,
+    "rebalance_step_hours": 168,
+    "factors": {
+      "mom": "close(t)/close(t-336) - 1 (pozitif yön: yüksek → long)",
+      "max": "lookback içindeki 24h aralıklı getirilerin MAKSİMUMU (pozitif yön)",
+      "turn": "qv son 168h toplamı / qv önceki 168h toplamı (pozitif yön)"
+    },
+    "composite": "z(mom) + z(max) + z(turn), her kesitte z-score (mean/std)",
+    "quantile": 0.25,
+    "fee_roundtrip_bps": 20.0,
+    "weighting": "eşit ağırlık, dolar-nötr",
+    "min_symbols_per_cross_section": 5,
+    "note": "Izgara KAPALI — kilit sonrası değişmez."
+  },
+  "exploration_evidence": {
+    "note": "KEŞİF (holdout DEĞİL)",
+    "pooled": {"n": 255, "net_bps": 164.4, "t": 3.30},
+    "trimmed_5pct": {"net_bps": 139.6, "t": 4.00},
+    "by_period": {"P1_2022_2024": {"net": 70.6, "t": 1.26}, "P2_2024_2026": {"net": 280.3, "t": 3.24}},
+    "quarters": [106.5, 99.0, 118.6, 265.2],
+    "win_rate_pct": 55.3,
+    "fee_sensitivity": {"0": 184.4, "20": 164.4, "60": 124.4},
+    "risk": {"sharpe": 1.49, "dd_pct": -45.3, "longest_loss_streak_weeks": 6,
+             "half_size": {"dd_pct": -25.3, "sharpe": 1.49}},
+    "entry_timing": "open(t+1) girişte aynı sonuç (164.4)",
+    "liquidity_filters": {"min_qv_50k": 165.1, "min_qv_200k": 156.2, "min_qv_1m": 127.8},
+    "corr_with_hyp006": "momentum ailesi; corr(mom, mom+max)=0.644; corr(031,032)=0.666"
+  },
+  "falsification": {
+    "rule": "FORWARD net ortalama <= 0 → FALSIFIED; > 0 ama bootstrap CI alt <= 0 → INCONCLUSIVE_DATA",
+    "min_weeks": 26,
+    "holm": "HYP-006 + HYP-008b + HYP-031 birleşik Holm k=3"
+  },
+  "next_step": "operatör onayı -> sha256 kilidi -> forward recorder (mevcut 1h veri; HYP-031 ayrı hesap) -> 26+ hafta -> tek-okuma değerlendirme. Canlı emir yok (G1-G8)."
+}
