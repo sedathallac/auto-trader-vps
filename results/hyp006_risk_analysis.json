@@ -1,0 +1,26 @@
+{
+ "schema": "hyp006-risk-analysis/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T09:45:11.505426+00:00",
+ "task": "HYP-006 derin risk analizi (255 hafta, P1+P2, full-compound)",
+ "results": {
+  "weeks": 255,
+  "final_equity_usdt": 7018.3,
+  "start_usdt": 1000,
+  "peak_usdt": 7018.3,
+  "max_drawdown_pct": -57.7,
+  "max_drawdown_week": 172,
+  "longest_loss_streak_weeks": 10,
+  "win_rate_pct": 53.3,
+  "avg_week_pct": 1.147,
+  "sd_week_pct": 8.608,
+  "worst_week_pct": -42.0,
+  "best_week_pct": 31.7,
+  "weekly_sharpe": 0.133,
+  "annualized_sharpe_approx": 0.96,
+  "p_week_le_minus20pct": 1.2,
+  "proj_13w_usdt": 1159.8,
+  "proj_26w_usdt": 1345.1
+ },
+ "verdict": "YUKSEK RISK — max drawdown -57.7%, 10 hafta kayip serisi, en kotu hafta -42%. Sharpe ~0.96 (iyi degil ama pozitif). Hedef 26 hafta +34.5% ama drawdown onu 2 katina cikarabilir. Pozisyon buyuklugu/sermaye tahsisi kritik."
+}
