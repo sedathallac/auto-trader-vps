@@ -897,3 +897,58 @@ class TestH8SourceGuardAndOrdering(H8LiveBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestH9ExitContract(H8LiveBase):
+    """H9 — HYP-031 arm'inde çıkış sözleşmesi (2026-12-24 mimari düzeltme):
+
+    (a) legacy H1 hedef-flip çıkışı arm'de KAPALI (yanlış erken çıkış yok),
+    (b) holding_H=168h tutma çıkışı: süre dolunca reduce-only çıkış."""
+
+    def _pos_id(self, sym):
+        rows = [p for p in self.lc.rm.open_positions()
+                if p["symbol"] == sym]
+        return rows[0]["pos_id"] if rows else None
+
+    def test_legacy_quality_flip_exit_is_disabled_for_hyp031(self):
+        # pozisyon aç; legacy motor yönü ters olsa bile _quality_target_exits
+        # hyp031 arm'inde HİÇBİR çıkış tetiklemez
+        self._make([hyp031_brain_record(SYM, 1, composite_z=1.5)])
+        self._tick()
+        pos_id = self._pos_id(SYM)
+        self.assertIsNotNone(pos_id)
+        # legacy motor yönünü pozisyonun TERSİNE zorla (-1), sonra doğrudan
+        # _quality_target_exits çağır — arm guard'ı çıkışı engellemeli
+        self.lc.engine._state(SYM)["dir"] = -1
+        before = {p["pos_id"]: p["status"]
+                  for p in self.lc.rm.open_positions()}
+        self.lc._quality_target_exits(self.clock())
+        after = {p["pos_id"]: p["status"]
+                 for p in self.lc.rm.open_positions()}
+        self.assertEqual(before, after)
+        logs = [r for r in self._orders_log()
+                if r.get("kind") == "QUALITY_REVERSAL_EXIT"]
+        self.assertEqual(logs, [])
+
+    def test_holding_expiry_triggers_exit_after_168h(self):
+        # pozisyon aç (entry_ts = T0 civarı), saati 168h ileri al → çıkış
+        self._make([hyp031_brain_record(SYM, 1, composite_z=1.5)])
+        self._tick()
+        pos_id = self._pos_id(SYM)
+        self.assertIsNotNone(pos_id)
+        pos = [p for p in self.lc.rm.open_positions()
+               if p["pos_id"] == pos_id][0]
+        # 168h dolmadan: tutma çıkışı tetiklenmez
+        self.lc._hyp031_holding_exits(int(pos["entry_ts"]) + 168 * 3600 * 1000 - 1)
+        logs = [r for r in self._orders_log()
+                if r.get("kind") == "HYP031_HOLDING_EXIT"]
+        self.assertEqual(logs, [])
+        # 168h dolunca: çıkış tetiklenir (reduce-only; HYP031_HOLDING_EXIT)
+        now_after = int(pos["entry_ts"]) + 168 * 3600 * 1000
+        self.lc._hyp031_holding_exits(now_after)
+        logs = [r for r in self._orders_log()
+                if r.get("kind") == "HYP031_HOLDING_EXIT"]
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]["symbol"], SYM)
+        self.assertEqual(logs[0]["hold_ms"], 168 * 3600 * 1000)
+        self.assertGreaterEqual(logs[0]["elapsed_ms"], logs[0]["hold_ms"])

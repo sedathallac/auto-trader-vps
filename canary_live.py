@@ -103,6 +103,7 @@ from canary_tf_gate import (evaluate_unanimous_direction,
                             FIVE_TF_UNANIMOUS_BLOCK)
 from canary_entry_source import (ENTRY_SOURCE_LEGACY, ENTRY_SOURCE_HYP031,
                                  validate_entry_source)
+from canary_hyp031 import HOLD_H as _HYP031_HOLD_H  # 168h tutma sözleşmesi
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -6218,6 +6219,14 @@ class LiveCanary:
                     "EXIT_PROGRESS_ERROR", "risk_tick.progress_exit", e,
                     symbol=pos["symbol"], pos_id=pos["pos_id"],
                     note="bu pozisyonun çıkışı sonraki tick yeniden denenir")
+        # 6.3) HYP-031 arm'i: holding_H (168h) tutma çıkışı (prereg
+        # holding_H=168h; haftalık kesitsel momentum sözleşmesinin ÇIKIŞ
+        # kuralı — bakım: giriş kaynağı arm'ine özgü).
+        if self.entry_source == ENTRY_SOURCE_HYP031:
+            try:
+                self._hyp031_holding_exits(now)
+            except Exception as e:
+                cyc["hyp031_hold_exit_error"] = f"{type(e).__name__}: {e}"
         # 6.4) GÖREV 2026-11-28 recovery: commit sonrası koruma temizliği
         # KALAN İŞLERİ (CLOSED + P_CLEANUP) — her tick idempotent taranır;
         # Binance erişilemezse pending KALIR, sonraki tick yeniden dener.
@@ -7776,6 +7785,36 @@ class LiveCanary:
             st["price_age_ms"] = now_ms - pmeta.get("ts", now_ms)
         decisions.append((symbol, d, px, bar_ot, None, close_px))
 
+    def _hyp031_holding_exits(self, now_ms):
+        """HYP-031 arm'i: holding_H (168h) tutma çıkışı (prereg holding_H).
+
+        Giriş kaynağı arm'ine özgü ÇIKIŞ kuralı — her açık pozisyon
+        entry_ts + HOLD_H*3600000'e ulaşınca reduce-only çıkışa alınır
+        (idempotent; initiate_risk_exit zaten sürüyorsa dokunmaz).
+        Çıkış zamanı birebir prereg holding_H'ye dayanır — uydurma eşik
+        YOK; haftalık rotasyonun doğal karşılığı: holding sonunda
+        pozisyon kapanır, sonraki haftanın kesiti yeniden değerlendirilir.
+        Risk katmanı (SL/SAFE_EXIT/HALT) bundan bağımsız sürer."""
+        hold_ms = _HYP031_HOLD_H * 3600000
+        for pos in self.rm.open_positions():
+            lp = self._live_pos_row(pos["pos_id"])
+            if lp and lp["exit_status"] not in (X_NONE, X_CONFIRMED):
+                continue          # çıkış akışı zaten sürüyor — dokunma
+            entry_ts = pos.get("entry_ts")
+            if entry_ts is None:
+                continue
+            elapsed = now_ms - int(entry_ts)
+            if elapsed < hold_ms:
+                continue
+            res = self.initiate_risk_exit(pos["pos_id"],
+                                          "HYP031_HOLDING_EXIT")
+            self._log("live_orders.jsonl", {
+                "t": now_ms, "kind": "HYP031_HOLDING_EXIT",
+                "pos_id": pos["pos_id"], "symbol": pos["symbol"],
+                "direction": pos["direction"], "elapsed_ms": elapsed,
+                "hold_ms": hold_ms, "result": res,
+                "reason": "prereg holding_H=168h doldu — reduce-only çıkış"})
+
     def _quality_target_exits(self, now_ms, states=None):
         """BLOK32 (yalnız QUALITY politika): hedef yön değiştiğinde (flip
         TÜKETİLDİ — kalite geçsin geçmesin; kalibrasyon semantiği: çıkış
@@ -7784,7 +7823,15 @@ class LiveCanary:
         borsada flat doğrulaması + koruma/defter mutabakatından SONRAki
         barlarda değerlendirilir (same-symbol kapısı bunu zorlar —
         rm pozisyonu yalnız flat-doğrulanmış kapanışta defterden düşer).
-        FLIP_ONLY'da çıkışlar olay tabanlı kalır (değişiklik YOK)."""
+        FLIP_ONLY'da çıkışlar olay tabanlı kalır (değişiklik YOK).
+
+        HYP-031 arm'i (2026-12-24): legacy H1 hedef-flip çıkışı GEÇERSİZ —
+        HYP-031 pozisyonlarının çıkışı kendi tutma sözleşmesidir
+        (holding_H=168h, _hyp031_holding_exits) + risk katmanı (SL/HALT).
+        Legacy motor yönü HYP-031 yönüyle çelişince yanlış erken çıkış
+        üretilmesin diye bu yol arm'de kapatılır."""
+        if self.entry_source == ENTRY_SOURCE_HYP031:
+            return
         for pos in self.rm.open_positions():
             sym = pos["symbol"]
             d = self.engine.direction(sym)
