@@ -48,6 +48,7 @@ _ENV_KEYS = ("CANARY_MONITOR_REPO", "CANARY_MONITOR_DB",
              "CANARY_MONITOR_BASELINE", "CANARY_MONITOR_LOCK",
              "CANARY_MONITOR_ALERT_ENV", "CANARY_MONITOR_BOT_LOG",
              "CANARY_MONITOR_BRAIN_CYCLE_LOG",
+             "CANARY_MONITOR_RUNNER_STATE",
              "CANARY_RELEASE_MANIFEST")
 
 
@@ -101,6 +102,8 @@ def env(tmp_path, monkeypatch):
         "CANARY_MONITOR_BOT_LOG": str(tmp_path / "live_orders.jsonl"),
         "CANARY_MONITOR_BRAIN_CYCLE_LOG":
             str(tmp_path / "brain_cycles.jsonl"),
+        "CANARY_MONITOR_RUNNER_STATE":
+            str(tmp_path / "runner_start.json"),
         "CANARY_RELEASE_MANIFEST": str(tmp_path / "release_manifest.json"),
     }
     for k, v in paths.items():

@@ -72,6 +72,12 @@ ALERT_ENV = os.environ.get(
     "/opt/futures-canary-monitor/alert.env")   # operatör doldurur
 BOT_LOG = os.environ.get(
     "CANARY_MONITOR_BOT_LOG", "/var/log/futures-canary/live_orders.jsonl")
+# 2026-12-24 (P3-1): runner'ın RUNNER_START aynası — canary_runner her
+# başlangıçta canlı DB ile AYNI dizine atomik yazar; monitor buradan
+# okur (log pencere taraması yalnız yedek yol — ayna yoksa/bozuksa).
+RUNNER_STATE = os.environ.get(
+    "CANARY_MONITOR_RUNNER_STATE",
+    "/var/lib/futures-canary/runner_start.json")
 # P0 ULTRA (BÖLÜM F/§7.7): beyin döngü kaydı (brain_cycles.jsonl).
 # OPERATÖR KARARI 2026-12-23: v2 kaynağı arşive kaldırıldı —
 # V2_SOURCE_UNAVAILABLE denetimi emekli; sabit gelecekteki beyin
@@ -91,9 +97,16 @@ BRAIN_STALE_MS = 5 * 3600 * 1000       # canary_brain_adapter.DEFAULT_MAX_AGE_MS
 STALE_HEARTBEAT_MS = 45 * 60 * 1000    # 3 periyot — monitorün kendisi bayatsa
 UNCLEAR_ORDER_AGE_MS = 10 * 60 * 1000  # INTENT/SUBMITTED/UNKNOWN bu kadar beklerse belirsiz
 UNKNOWN = "UNKNOWN"
-# runner:release kontrolü için geriye dönük log okuma penceresi (RUNNER_START
-# kaydı restart'ta yeniden yazılır; son 512 KB yeterli).
-_BOT_LOG_TAIL_BYTES = 512 * 1024
+# Son RUNNER_START kaydını bulma stratejisi (2026-12-24 P3-1 düzeltmesi):
+#   1. runner'ın başlangıçta atomik yazdığı durum aynası (rotasyon-dayanıklı;
+#      canary_runner._write_runner_start_mirror — log rotasyonu kaydı silse
+#      bile ayna kalır),
+#   2. yoksa BOT_LOG'ta GERİYE DOĞRU parça tarama (aşağıda).
+# Eski sabit 512KB ileri-pencere KANITLANMIŞ yetersizdi: RUNNER_START'ın
+# liq_verified sözlüğü TEK SATIRI ~500KB ve günlük trafik kaydı saatlerde
+# pencere dışına taşıyordu → kronik runner:release UNKNOWN (2026-12-24
+# kanıtı; 2026-12-14'ten beri biliniyordu).
+_BOT_LOG_BACKWARD_CHUNK = 4 * 1024 * 1024
 
 
 def _ro(path):
@@ -120,31 +133,74 @@ def _pid_alive(pid):
         return False
 
 
-def _bot_log_tail_records():
-    """Bot logunun son _BOT_LOG_TAIL_BYTES baytındaki JSON kayıtları
-    (eski→yeni sıra; okunamazsa boş liste — tahmin YOK)."""
-    return _jsonl_tail_records(BOT_LOG)
-
-
-def _jsonl_tail_records(path):
-    """Genel jsonl kuyruğu okuyucu (BOT_LOG + BRAIN_CYCLE_LOG aynı
-    pencere sözleşmesiyle; okunamazsa boş liste)."""
+def _read_runner_state():
+    """Runner'ın başlangıçta atomik yazdığı RUNNER_START aynası
+    (canary_runner._write_runner_start_mirror). Okunamazsa/bozuksa
+    None — tahmin ÜRETİLMEZ, geriye dönük log taramasına düşülür."""
     try:
-        size = os.path.getsize(path)
-        with open(path, errors="replace") as f:
-            if size > _BOT_LOG_TAIL_BYTES:
-                f.seek(size - _BOT_LOG_TAIL_BYTES)
-                f.readline()          # kesilmiş satırı at
-            lines = f.read().splitlines()
+        with open(RUNNER_STATE) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _parse_runner_start_line(line):
+    """Tek jsonl satırı → RUNNER_START kaydı | None (eşleşme yoksa
+    ya da satır bozuksa None; arama daha eski satırlarla sürer)."""
+    if b'"RUNNER_START"' not in line:
+        return None
+    try:
+        rec = json.loads(line)
+    except ValueError:
+        return None
+    return rec if rec.get("kind") == "RUNNER_START" else None
+
+
+def _scan_bot_log_last_runner_start():
+    """BOT_LOG'u BAŞTAN SONA geriye doğru parça parça tarayıp son
+    RUNNER_START kaydını döndürür (bulunamazsa None).
+
+    Sabit boyutlu ileri pencere yerine tam geriye tarama: dosya ne
+    kadar büyüse de SON kayıt bulunur (çöküş modu yok). Kayıt satırı
+    4MB'lık parça sınırını AŞABİLDİĞİNDEN (liq_verified ~500KB; güvenlik
+    payı) eksik satır kuyruğu (`carry`) bir sonraki — dosyanın başına
+    doğru — parçayla birleştirilir. Yalnız okunur; hata → None."""
+    carry = b""
+    try:
+        with open(BOT_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            while pos > 0:
+                n = min(_BOT_LOG_BACKWARD_CHUNK, pos)
+                pos -= n
+                f.seek(pos)
+                data = f.read(n) + carry
+                i = data.find(b"\n")
+                if i < 0:
+                    # parça tek satırın ortasında — tamamı kuyruğa
+                    carry = data
+                    continue
+                # data[:i] hâlâ eksik satırın KUYRUĞU (başı daha geride);
+                # data[i+1:] ise TAM satırlar (eski→yeni sıra)
+                carry = data[:i]
+                for line in reversed(data[i + 1:].splitlines()):
+                    rec = _parse_runner_start_line(line)
+                    if rec is not None:
+                        return rec
+            # dosyanın en başındaki (başı kesilmemiş) ilk satır
+            return _parse_runner_start_line(carry)
     except OSError:
-        return []
-    out = []
-    for line in lines:
-        try:
-            out.append(json.loads(line))
-        except ValueError:
-            continue
-    return out
+        return None
+
+
+def _last_runner_start_record():
+    """Son RUNNER_START kaydı — önce durum aynası (rotasyon-dayanıklı),
+    yoksa BOT_LOG geriye taraması. İkisi de boşsa None (tahmin YOK)."""
+    rec = _read_runner_state()
+    if rec is not None:
+        return rec
+    return _scan_bot_log_last_runner_start()
 
 
 def _last_runner_release():
@@ -152,11 +208,9 @@ def _last_runner_release():
 
     Monitor ve CANARY'nin AYNI release kimliğini doğrulaması (P0-A):
     çalışmakta olan sürecin bildirdiği HEAD, manifestteki onaylı commit
-    ile karşılaştırılır. Log okunamazsa/kayıt yoksa None (tahmin YOK)."""
-    for rec in reversed(_bot_log_tail_records()):
-        if rec.get("kind") == "RUNNER_START":
-            return rec.get("git_head")
-    return None
+    ile karşılaştırılır. Kayıt okunamazsa None (tahmin YOK)."""
+    rec = _last_runner_start_record()
+    return rec.get("git_head") if rec else None
 
 
 def _last_runner_entry_source():
@@ -166,10 +220,8 @@ def _last_runner_entry_source():
     bildiriminden okunur (env tahmini YOK). OPERATÖR KARARI 2026-12-23:
     "v2" arşive kaldırıldı — bu okuma yalnızca eski-env tespiti için
     kaldı (entry:v2_source WARN uyarısı)."""
-    for rec in reversed(_bot_log_tail_records()):
-        if rec.get("kind") == "RUNNER_START":
-            return rec.get("entry_source")
-    return None
+    rec = _last_runner_start_record()
+    return rec.get("entry_source") if rec else None
 
 
 # ---- operatör e-posta alarm kanalı (onaylı 2026-12-05; kimlik
