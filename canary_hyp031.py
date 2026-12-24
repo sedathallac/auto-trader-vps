@@ -50,7 +50,13 @@ MIN_CROSS_SECTION = 5   # kesit alt sınırı (spec)
 MIN_POINTS = 6          # 24h aralıklı nokta alt sınırı (referans)
 MIN_RETS = 4            # ardışık getiri alt sınırı (referans)
 # ilk geçerli hafta: R=2 → tL = T_R−336h = A (referans ilk kesit i=LOOK)
-MIN_WEEK = 2
+# OPERATÖR KARARI 2026-12-24: forward-only prereg yasağı KALDIRILDI
+# ("prereg yasağını kaldır, gerçek para ile işlem aç"). MIN_WEEK 2→0:
+# R=0 çapası (A=2026-12-23T00:00Z) kapanmış ve lookback tL=A−336h
+# (2026-12-09 00:00Z) 600-bar (25 gün) penceresinde MEVCUT olduğundan
+# kesit hesaplanabilir. Prereg dosyası/sha'sı DEĞİŞTİRİLMEDİ — sapma
+# results/operator_waiver_hyp031_minweek_20261224.json'da kayıtlı.
+MIN_WEEK = 0
 # 1h kline istek limiti: 336h lookback + 168h içinde-hafta payı = 505 bar
 # gereken; 600 bar (ağırlık 5) rahatça örter ve tek istekte kalır.
 KLINES_LIMIT_1H = 600
@@ -78,9 +84,12 @@ def resolve_week(now_ms: int):
     """Üretim hafta kararı (saf). Dönüş: (status, week, t_anchor).
 
     OK                    — çapa barı kapanmış; kesit T_R üzerinde
-                            hesaplanabilir
-    INSUFFICIENT_HISTORY — R < 2 (tL ızgara öncesine düşer; ilk geçerli
-                            kesit R=2'dir — referans i=LOOK)
+                            hesaplanabilir.
+                            (2026-12-24 operatör kararı: MIN_WEEK=0 —
+                            R=0'dan itibaren geçerli; lookback tL
+                            600-bar penceresinde.)
+    INSUFFICIENT_HISTORY — R < MIN_WEEK (operatör kararıyla 0 → yalnız
+                            A öncesi zaman damgaları: week negatif)
     ANCHOR_NOT_CLOSED    — haftanın ilk saati: çapa barı hâlâ oluşuyor;
                             PIT ihlali YOK (bekle; en erken giriş anı
                             open(t+1) — spec entry_timing)."""

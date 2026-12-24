@@ -327,12 +327,18 @@ class TestH3WeekAnchorArithmetic(unittest.TestCase):
                          ANCHOR_EPOCH_MS)
 
     def test_resolve_week_insufficient_history(self):
-        for now in (ANCHOR_EPOCH_MS, ANCHOR_EPOCH_MS + 100 * HOUR_MS,
-                    ANCHOR_EPOCH_MS + WEEK, ANCHOR_EPOCH_MS + 2 * WEEK - 1):
+        # OPERATÖR KARARI 2026-12-24: MIN_WEEK=0 → yalnız A ÖNCESİ
+        # (negatif hafta) geçersiz. A ile başlayan R=0 artık geçerli
+        # (çapa kapanmışsa OK / ilk saatte ANCHOR_NOT_CLOSED).
+        for now in (ANCHOR_EPOCH_MS - 1, ANCHOR_EPOCH_MS - WEEK):
             status, week, t = resolve_week(now)
             self.assertEqual(status, HYP031_STATUS_INSUFFICIENT_HISTORY)
-            self.assertLess(week, 2)
+            self.assertLess(week, 0)
             self.assertIsNone(t)
+        # R=0 çapa kapanmış (A + 1h) → OK (MIN_WEEK=0 politikası)
+        st, wk, ta = resolve_week(ANCHOR_EPOCH_MS + HOUR_MS)
+        self.assertEqual((st, wk, ta), (HYP031_STATUS_OK, 0,
+                                        ANCHOR_EPOCH_MS))
 
     def test_resolve_week_anchor_not_closed_then_ok(self):
         anchor = anchor_open_ms(2)
@@ -619,7 +625,9 @@ class TestH5WeeklyCache(_BrainArmBase):
 class TestH6FailClosed(_BrainArmBase):
 
     def test_insufficient_history_no_records(self):
-        now = ANCHOR_EPOCH_MS + 100 * HOUR_MS      # hafta 0
+        # MIN_WEEK=0 (operatör kararı 2026-12-24): A ÖNCESİ zamanlar
+        # INSUFFICIENT_HISTORY → aday ÜRETİLMEZ (fail-closed).
+        now = ANCHOR_EPOCH_MS - 100 * HOUR_MS     # negatif hafta
         runner = _make_runner(self.tmp.name, now_ms=now)
         self._patch_network(runner)
         try:
