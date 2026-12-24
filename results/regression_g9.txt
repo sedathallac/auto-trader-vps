@@ -1,0 +1,4 @@
+Komut: python3 -m pytest tests/ -q
+Tarih: 2026-12-24 (V2 arşiv + HYP-031 canlı giriş kaynağı sonrası)
+Not: 2671→2634 (V2 testleri archive/v2/ altına taşındı: 37 test)
+2634 passed, 118 skipped, 1 xfailed, 12 warnings, 33 subtests passed in 831.86s (0:13:51)
