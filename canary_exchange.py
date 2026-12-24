@@ -54,7 +54,8 @@ import requests
 BASE_URL = "https://fapi.binance.com"
 
 # Binance hata kodları (dokümante semantikler)
-CODE_UNKNOWN_ORDER = -2011        # cancel/fill yarışı: emir zaten yok (doldu/iptal)
+CODE_UNKNOWN_ORDER = -2011        # cancel/amend reddi: emir zaten yok (doldu/iptal)
+CODE_NO_SUCH_ORDER = -2013        # sorgu uçları: "Order does not exist" (P0 2026-12-18)
 CODE_IMMEDIATELY_TRIGGER = -2021  # "Order would immediately trigger"
 CODE_TIMESTAMP_RECVWINDOW = -1021  # timestamp, recvWindow dışında (reddedildi)
 # "Invalid API-key, IP, or permissions for action" — kimlik/IP/izin; GEÇİCİ DEĞİL
@@ -140,7 +141,19 @@ class BinanceApiError(ExchangeError):
         super().__init__(f"BINANCE {code}: {msg}")
 
     def is_unknown_order(self):
-        return self.code == CODE_UNKNOWN_ORDER
+        """Emir borsada YOK semantiği — uçtan bağımsız.
+
+        P0 2026-12-18: Binance -2013 NO_SUCH_ORDER'i ("Order does not
+        exist", SORGU uçları: query_order/query_algo_order) -2011'in
+        yanına eşler. VPS kanıtı: SOON pos13 — place_protection içindeki
+        query_algo_order -2013 döndü, yalnız -2011 tanıyan eski eşleme
+        bunu "mevcut algo sorgulanamadı (fail-closed)" PENDING'sine
+        düşürdü; cid yazılmadığı için kurtarma yolu da yoktu → 12-17
+        18:50Z'den beri protection_unverifiable global latch. -2011
+        (CANCEL_REJECTED, cancel/amend) ve -2013 (sorgu) ikisi de
+        "emir borsada değil" demek; -2015 gibi kimlik hataları bu
+        kümenin DIŞINDA kalır."""
+        return self.code in (CODE_UNKNOWN_ORDER, CODE_NO_SUCH_ORDER)
 
     def is_immediately_trigger(self):
         return self.code == CODE_IMMEDIATELY_TRIGGER

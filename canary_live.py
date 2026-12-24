@@ -3922,11 +3922,23 @@ class LiveCanary:
             # mevcut emir YAŞIYOR — yenisini ÜRETME. Kaydı borsa
             # gerçekliğinden tazele (atomik tek yazım) ve doğrulamayı
             # devral (trigger uyuşmazlığı/sözleşme kontrolü orada).
+            # P0 2026-12-18 (bağımsız inceleme P1-1): cid'yi live_positions'a
+            # DA yaz — bu yol cid'siz çağrıldığında (PENDING+cid=NULL retry
+            # dalı, DB cid kaybı) cid YAZILMADAN kalırsa sonraki tur
+            # P_VERIFIED+cid=None → open_algo_orders'ta None eşleşmez →
+            # _recover_lost_protection(None) → skip-existing → VERIFIED
+            # ... PENDING↔VERIFIED sonsuz salınımı, latch hiç açılmaz
+            # (pos13 ölü kilidi sınıfının komşu durumda yeniden doğuşu).
             self._upsert_order(cid, "PROTECTION", symbol, "NEW",
                                pos_id=pos_id,
                                exchange_id=str(existing.get("algoId")
                                                or ""),
-                               result=existing)
+                               result=existing,
+                               params=self._skip_existing_params(
+                                   pos, side, existing, qty, budget,
+                                   pos["entry_comm"], est_exit_comm,
+                                   funding, tick))
+            self._update_live_pos(pos_id, protection_client_id=cid)
             self.rm._event(
                 "PROTECTION_PLACE_SKIPPED_EXISTING",
                 json.dumps({"pos_id": pos_id, "symbol": symbol, "cid": cid,
@@ -4010,6 +4022,37 @@ class LiveCanary:
         return {"status": P_VERIFIED if verified else P_PENDING,
                 "trigger_price": stop, "client_id": cid,
                 "stop_budget": budget, "verified": verified}
+
+    def _skip_existing_params(self, pos, side, existing, qty, budget,
+                              entry_comm, est_exit_comm, funding, tick):
+        """P0 2026-12-18 (inceleme P1-1 sert varyantı): skip-existing
+        yolunda live_orders satırı yoksa/params'sızsa doğrulama
+        no_recorded_trigger ile KALICI PENDING üretiyordu. Params'ı
+        YERLEŞİM BAĞLAMINDAN (pozisyon + borsa kaydı) yeniden inşa et:
+        trigger borsa kaydından (K1: borsa SL otoritesi), sözleşme
+        bağlamı (stopBudget/entryComm/estExitComm/tickSize) pozisyon
+        gerçekliğinden. Alan-birebir + stop-sözleşme kontrolleri
+        değişmez; yalnızca 'bizim gönderdiğimiz fiyat' kanıtı bu
+        senaryoda zaten YOK (kayıt silinmiş) — sözleşme kontrolü
+        asıl korumadır ve borsa trigger'ıyla yeniden sınanır."""
+        try:
+            trig = float(existing.get("triggerPrice")
+                         or existing.get("stopPrice") or 0)
+        except (TypeError, ValueError):
+            trig = 0
+        return {
+            "type": "STOP_MARKET", "side": side,
+            "triggerPrice": trig,
+            "workingType": "MARK_PRICE",
+            "closePosition": True,
+            "contractQty": qty,
+            "stopBudget": budget,
+            "entryComm": entry_comm,
+            "estExitComm": est_exit_comm,
+            "fundingAtPlace": funding,
+            "tickSize": tick,
+            "triggerPriceSource": "skip_existing_exchange_record",
+        }
 
     def _verify_protection_order(self, pos_id, cid):
         """Koruma emrinin borsada GERÇEKTEN açık ve doğru olduğunu doğrula
@@ -6364,6 +6407,64 @@ class LiveCanary:
             if lp is None:
                 return False       # satır yok → doğrulanamaz (eksik)
         cid = lp.get("protection_client_id")
+        if lp["protection_status"] == P_PENDING and not cid:
+            # P0 2026-12-18 — SOON pos13 vakası: yerleşim guard'ı
+            # query_algo_order -2013 (NO_SUCH_ORDER) hatasıyla karşılaşmış,
+            # eski is_unknown_order eşlemesi bunu tanımadığından
+            # "mevcut algo sorgulanamadı (fail-closed)" P_PENDING'sine
+            # düşmüş ama cid YAZILMAMIŞTIR (cid yalnız POST başarısında
+            # yazılır). cid'siz PENDING için kurtarma yolu YOKTU:
+            # _recover_lost_protection cid ister, aşağıdaki PENDING dalı
+            # da cid'siz atlanır → pozisyon ömür boyu doğrulanamaz,
+            # protection_unverifiable global latch TÜM girişleri bloklar
+            # (VPS kanıtı: 12-17 18:50Z'den beri). Onarım: cid'siz PENDING
+            # = yerleşimin borsaya hiç başarılı kancası yok → yeniden
+            # yerleştir (_place_protection imzalı GET korumasıyla girer —
+            # borsada yaşayan bir algo bulunursa mükerrer stop ÜRETİLMEZ).
+            # Bu tur yine doğrulanmış SAYILMAZ (fail-closed dönüş
+            # sözleşmesi korunur); doğrulama sonraki turda cid üzerinden
+            # normal akışla yapılır.
+            res = self._place_protection(pos["pos_id"], now)
+            # P0 2026-12-18 (inceleme P1-1): POST ve skip-existing yolları
+            # client_id döndürür — cid'yi BURADA da yaz (savunma ikinci
+            # katman: skip-existing kök yazımı + bu yazım).
+            if not hasattr(self, "_prot_no_cid_fails"):
+                self._prot_no_cid_fails = {}
+            rcid = res.get("client_id")
+            n_fail = None
+            if rcid:
+                self._update_live_pos(pos["pos_id"],
+                                      protection_client_id=rcid)
+                self._prot_no_cid_fails.pop(pos["pos_id"], None)
+            else:
+                # P2-2 (inceleme): kalıcı hatada sınırsız sessiz retry
+                # YOK — ardışık başarısızlık sayacı; her 20. denemede
+                # görünür PROTECTION_RETRY_EXHAUSTED alarmı (retry DEVAM
+                # EDER — koruma eksikken denemeyi bırakmak güvenli değil;
+                # −5 SAFE_EXIT bağımsız korumayı sürdürür).
+                n_fail = 1 + self._prot_no_cid_fails.get(pos["pos_id"], 0)
+                self._prot_no_cid_fails[pos["pos_id"]] = n_fail
+                if n_fail % 20 == 0:
+                    self.rm._event(
+                        "PROTECTION_RETRY_EXHAUSTED",
+                        json.dumps({"pos_id": pos["pos_id"],
+                                    "symbol": pos["symbol"],
+                                    "attempts": n_fail,
+                                    "note": "cid'siz koruma retry'i 20'nin "
+                                            "katında hâlâ başarısız — "
+                                            "operatör müdahalesi"})[:400])
+            self.rm._event(
+                "PROTECTION_RETRY_NO_CID",
+                json.dumps({"pos_id": pos["pos_id"],
+                            "symbol": pos["symbol"],
+                            "cid": rcid,
+                            "status": res.get("status"),
+                            "attempt": n_fail,
+                            "note": res.get("note", "")})[:400])
+            if res.get("status") == P_FAILED:
+                self.initiate_risk_exit(pos["pos_id"],
+                                        "PROTECTION_LOST")
+            return False
         if lp["protection_status"] == P_PENDING and cid:
             o = self._order_row(cid)
             if o and o["status"] == O_REJECTED:
