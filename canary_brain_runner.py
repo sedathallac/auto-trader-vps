@@ -57,16 +57,27 @@ from canary_brain import (BrainScanner,
                           gate_execution_reasons,
                           eligible_symbols, cycle_decision,
                           DECISION_CANDIDATE, DECISION_REJECTED,
+                          BR_INSUFFICIENT_HISTORY,
+                          BR_COSTS_EXCEED_EXPECTED_EDGE,
                           BR_STALE_MARKET_DATA,
                           EXECUTION_STATUS_ELIGIBLE,
+                          EXECUTION_STATUS_BLOCKED,
+                          PredictionRecord,
                           roundtrip_cost_pct,
                           calibration_confidence, MODEL_VERSION)
 from canary_brain_sizing import SizingBrain
 # GİRİŞ karar kaynağı etiketi — OPERATÖR KARARI 2026-12-23: "v2"
 # (Academic V2) arşive kaldırıldı (archive/v2/); validate_entry_source
 # "v2"yi bilinçli REDder (legacy'ye sessiz geri düşüş YOK, fail-closed).
+# HYP-031 (2026-12-24): yeni giriş kaynağı — haftalık kesitsel momentum.
 from canary_entry_source import (ENTRY_SOURCE_LEGACY,
+                                 ENTRY_SOURCE_HYP031,
                                  validate_entry_source)
+from canary_hyp031 import (HOLD_H, HYP031_MODEL_ID, HYP031_REGIME,
+                           KLINES_LIMIT_1H, MIN_CROSS_SECTION,
+                           HYP031_STATUS_OK,
+                           compute_cross_section, resolve_week,
+                           select_quartiles)
 
 # AŞAMA 7 (S7-D) 2026-11-28: public GET transport retry üst sınırı —
 # canary_exchange ile AYNI politika (geçici ağ/5xx; 4xx retry YOK).
@@ -148,6 +159,10 @@ W_TICKER_24H = 35
 W_BOOK_TICKER = 2
 W_PREMIUM = 10
 W_KLINES_410 = 2
+# HYP-031: 1h kline (limit 600 → 500≤limit≤1000 bandı, ağırlık 5).
+# Haftalık önbellek sayesinde bu ağırlık haftada BİR kez harcanır
+# (~520 sembol × 5 ≈ 2600 ağırlık ≈ 7 dk @ 400/dk bütçe).
+W_KLINES_1H = 5
 
 KLINES_LIMIT = 410            # lookback 180 + alt pencereler + sigma/vol
 MARKET_SNAPSHOT_DELAY_S = 60  # bar kapanışı sonrası anlık görüntü gecikmesi
@@ -307,7 +322,8 @@ class BrainRunner:
         # hızlı hata (yanlış BRAIN_WEIGHT_BUDGET_1M ile sessiz donma /
         # sonsuz bekleme YOK). acquire seviyesinde dinamik koruma da var.
         heaviest = max(W_EXCHANGE_INFO, W_TICKER_24H, W_BOOK_TICKER,
-                       W_PREMIUM, W_KLINES_410, 5)   # 5 = imzalı balance
+                       W_PREMIUM, W_KLINES_410, W_KLINES_1H,
+                       5)   # 5 = imzalı balance
         if heaviest > weight_budget_1m:
             raise ValueError(
                 f"BrainRunner: weight_budget_1m ({weight_budget_1m}) "
@@ -345,6 +361,11 @@ class BrainRunner:
         self.log_dir = log_dir
         os.makedirs(log_dir, exist_ok=True)
         self._now_ms = now_ms or (lambda: int(time.time() * 1000))
+        # HYP-031: haftalık 1h bar önbelleği — {"week": R, "bars": {...}}.
+        # Kesit faktörleri T_R çapa barında DONAR; hafta içinde yeniden
+        # hesap YOK (restart → soğuk önbellek → bir kez yeniden çekilir;
+        # idempotent — aynı hafta aynı kesit).
+        self._hyp031_cache = None
 
     # ---- ağ (bütün çağrılar scheduler'dan) --------------------------------
     def _get(self, path, params=None, weight=1):
@@ -539,14 +560,18 @@ class BrainRunner:
     # ---- boyutlama (legacy akıştan ÇIKARMA; davranış birebir) ----------------
     def _size_direction(self, s, d, gates, closes, sigma_bar, bar_ts_s,
                         held_risk, held_series, account, budget_per,
-                        budget_total_consumed):
+                        budget_total_consumed, hold_bars=None):
         """Maliyet + korelasyon + bütçe sözleşmeleriyle yön boyutlaması.
         Legacy run_cycle bloğundan kelimesi kelimesine ÇIKARILDİ (V2 yolu
         aynı sözleşmeyi paylaşır — ayrı boyutlama mantığı İCAT EDİLMEZ).
+        hold_bars (opsiyonel): maliyet modelinin tutma-süresi girdisi.
+        None → legacy kalibrasyon beklentisi (cq_model_hold_bars; mevcut
+        çağrıların davranışı DEĞİŞMEZ). HYP-031 arm'i prereg holding_H'yi
+        (168h = 42×4h bar) geçirir — kendi tutma sözleşmesi budur.
         Dönüş: SizingBrain çıktısı | None (maliyet hesaplanamadı)."""
         costs = roundtrip_cost_pct(
             gates[s].spread_pct, gates[s].last_funding_rate,
-            cq_model_hold_bars(d))
+            hold_bars if hold_bars is not None else cq_model_hold_bars(d))
         if costs is None:
             return None
         held = []
@@ -574,6 +599,178 @@ class BrainRunner:
             brackets=None,     # bracket entegrasyonu takip; canlı emir
                                 # yokken tavan UNVERIFIED kalabilir
             )
+
+    # ---- HYP-031 arm'i (haftalık kesitsel momentum) ---------------------------
+    def _klines_closed_1h(self, symbol, now_ms):
+        """1h kline — yalnız TAM kapanmış barlar (close_time ≤ now; PIT).
+        Dönüş: {open_ts: (close, quote_volume)}. Limit 600 (≥505 bar
+        gereken: 336h lookback + hafta-içi pay) → tek istek."""
+        rows = self._get("/fapi/v1/klines",
+                         {"symbol": symbol, "interval": "1h",
+                          "limit": KLINES_LIMIT_1H}, W_KLINES_1H)
+        out = {}
+        for k in rows:
+            open_ts, close_time = int(k[0]), int(k[6])
+            if close_time <= now_ms:
+                out[open_ts] = (float(k[4]), float(k[7]))
+        return out
+
+    def _hyp031_bars(self, analysis, now_ms, week):
+        """Haftalık 1h bar önbelleği. Kesit faktörleri T_R çapa barında
+        DONAR — hafta içinde aynı kesit yeniden hesaplanmaz; yalnız hafta
+        değişince (veya soğuk başlangıç/restart) yeniden çekilir. Çağrı
+        yalnız resolve_week OK döndükten sonra yapılır (çapa barı kapanmış
+        → çekilen pencere T_R'yi içerir). Dönüş: (bars, fetch_errors)."""
+        if self._hyp031_cache is not None \
+                and self._hyp031_cache["week"] == week:
+            return self._hyp031_cache["bars"], {}
+        bars = {}
+        errors = {}
+        for s in analysis:
+            try:
+                bars[s] = self._klines_closed_1h(s, now_ms)
+            except Exception as e:
+                errors[s] = f"{type(e).__name__}"
+        self._hyp031_cache = {"week": week, "bars": bars}
+        return bars, errors
+
+    def _hyp031_records(self, cycle_id, now_ms, analysis, gates,
+                        exec_reasons, engine, warm, bar_ts, held_risk,
+                        held_series, account, budget_per,
+                        budget_total_consumed):
+        """HYP-031 kayıt üretimi — donmuş prereg sözleşmesi.
+
+        - Hafta çözümü resolve_week ile (R≥2 + çapa barı KAPANMIŞ; değilse
+          aday ÜRETİLMEZ — fail-closed, not kayda geçer).
+        - Kayıt YALNIZ kartil üyelerine (üst kk LONG, alt kk SHORT);
+          signal_score = composite_z. expected_net UYDURULMAZ (None) —
+          hyp031 dalında sıralama composite_z üzerindedir (brain_runner
+          _global_ranking_key + canary_live order key hyp031 dalları).
+        - Adaylık kapıları: veri bütünlüğü (gate) + 4h replay warm
+          (sigma/boyutlama girdisi) + maliyet hesaplanabilir + execution
+          engeli YOK (P0-B: skor üretilir, engel yalnız adaylığı bağlar).
+          Çıkış RİSK KATMANINDA (V2 T6 deseni: giriş kaynağı çıkış
+          söylemez); haftalık rotasyon kartil değişimiyle doğal olur.
+        - BİLİNÇLİ üretim eşlemesi (belgeli): prereg'in eş-ağırlık
+          dolar-nötr bacakları → eş-sayı kartil bacakları + mevcut
+          pozisyon-başına risk bütçesi (canary_brain_sizing). YENİ
+          boyutlama sistemi icat EDİLMEZ.
+        Dönüş: (records, candidates, info) — info funnel gözlemlenebilirliği."""
+        info = {"source": ENTRY_SOURCE_HYP031,
+                "model_id": HYP031_MODEL_ID}
+        records = []
+        candidates = []
+        status, week, t_anchor = resolve_week(now_ms)
+        info["week"] = week
+        info["anchor_open_ms"] = t_anchor
+        info["status"] = status
+        if status != HYP031_STATUS_OK:
+            info["note"] = (f"hyp031 {status} (week={week}) — aday "
+                            "ÜRETİLMEDİ (fail-closed)")
+            return records, candidates, info
+        bars, fetch_errors_1h = self._hyp031_bars(analysis, now_ms, week)
+        info["bars_fetched"] = len(bars)
+        info["bars_fetch_errors"] = len(fetch_errors_1h)
+        comp, factors = compute_cross_section(bars, t_anchor)
+        info["cross_section_n"] = len(factors)
+        if comp is None:
+            info["note"] = (f"hyp031 kesit {len(factors)} sembol < "
+                            f"{MIN_CROSS_SECTION} — aday ÜRETİLMEDİ "
+                            "(fail-closed)")
+            return records, candidates, info
+        longs, shorts = select_quartiles(comp)
+        info["long_quartile"] = longs
+        info["short_quartile"] = shorts
+        for sym, d in ([(s, 1) for s in longs]
+                       + [(s, -1) for s in shorts]):
+            rec = self._hyp031_record(
+                sym, d, cycle_id=cycle_id, now_ms=now_ms, week=week,
+                t_anchor=t_anchor, composite_z=comp[sym],
+                factors=factors[sym], gates=gates,
+                exec_reasons=exec_reasons.get(sym, ()),
+                engine=engine, warm=warm.get(sym, False),
+                bar_ts=bar_ts, held_risk=held_risk,
+                held_series=held_series, account=account,
+                budget_per=budget_per,
+                budget_total_consumed=budget_total_consumed)
+            records.append(rec)
+            if rec.decision == DECISION_CANDIDATE:
+                candidates.append(rec)
+        return records, candidates, info
+
+    def _hyp031_record(self, s, d, *, cycle_id, now_ms, week, t_anchor,
+                       composite_z, factors, gates, exec_reasons, engine,
+                       warm, bar_ts, held_risk, held_series, account,
+                       budget_per, budget_total_consumed):
+        """Tek kartil üyesi için PredictionRecord (legacy evaluate kapı
+        düzeninin HYP-031 eşlemesi: veri → geçmiş → maliyet → execution)."""
+        gate = gates.get(s)
+        reasons = []
+        sizing_out = None
+        sigma_bar = None
+        closes = None
+        if gate is None or not gate.eligible:
+            reasons.extend(gate.reasons if gate is not None
+                           else ("BR_GATE_REJECTED:not_in_analysis",))
+        if not warm or s not in engine.symbols:
+            reasons.append(BR_INSUFFICIENT_HISTORY)
+        else:
+            st = engine._state(s)
+            closes = st["closes"]
+            sigma_bar = (math.sqrt(st["var"])
+                         if st["var"] is not None and st["var"] > 0
+                         else None)
+            if sigma_bar is None:
+                reasons.append(f"{BR_INSUFFICIENT_HISTORY}:sigma_unavailable")
+        # maliyet modeli: prereg holding_H = 168h = 42×4h bar (legacy
+        # kalibrasyon tutma beklentisi hyp031 kaydına AKTARILMAZ)
+        costs = (roundtrip_cost_pct(gate.spread_pct,
+                                    gate.last_funding_rate, HOLD_H / 4.0)
+                 if gate is not None else None)
+        if costs is None:
+            reasons.append(f"{BR_COSTS_EXCEED_EXPECTED_EDGE}:"
+                           "costs_uncomputable")
+        elif not reasons and sigma_bar is not None and closes is not None:
+            sizing_out = self._size_direction(
+                s, d, gates, closes, sigma_bar, bar_ts[s], held_risk,
+                held_series, account, budget_per, budget_total_consumed,
+                hold_bars=HOLD_H / 4.0)
+        # P0-B: execution engelleri skor ÜRETİLDİKTEN sonra adaylığı bağlar
+        reasons.extend(exec_reasons)
+        decision = (DECISION_REJECTED if reasons else DECISION_CANDIDATE)
+        return PredictionRecord(
+            symbol=s, direction=d, ts=now_ms, cycle_id=cycle_id,
+            decision=decision, regime=HYP031_REGIME,
+            signal_score=(round(composite_z, 6)
+                          if math.isfinite(composite_z) else None),
+            quality_threshold=None, quality_pass=None,
+            calibrated_probability=None, probability_is_calibrated=False,
+            expected_gross_return_pct=None, expected_net_return_pct=None,
+            expected_transaction_costs_pct=(round(costs, 4)
+                                            if costs is not None else None),
+            funding_estimate_pct=None, slippage_estimate_pct=None,
+            prediction_uncertainty_pct=None,
+            stop_distance_pct=(sizing_out or {}).get("stop_distance_pct"),
+            expected_holding_bars=HOLD_H / 4.0,
+            expected_holding_hours=float(HOLD_H),
+            rejection_reasons=tuple(reasons),
+            model_version=HYP031_MODEL_ID,
+            price=(gate.price if gate is not None else None),
+            spread_pct=(gate.spread_pct if gate is not None else None),
+            quote_volume_24h=(gate.quote_volume_24h
+                              if gate is not None else None),
+            market_data_age_ms=(gate.market_data_age_ms
+                                if gate is not None else None),
+            last_funding_rate=(gate.last_funding_rate
+                               if gate is not None else None),
+            momentum=factors.get("mom"), sigma_bar=sigma_bar,
+            sizing=sizing_out,
+            execution_status=(EXECUTION_STATUS_BLOCKED if exec_reasons
+                              else (EXECUTION_STATUS_ELIGIBLE
+                                    if gate is not None and gate.eligible
+                                    else None)),
+            source=ENTRY_SOURCE_HYP031,
+            notes=(f"hyp031 week={week} anchor={t_anchor}",))
 
     # ---- ana döngü -------------------------------------------------------------
     def run_cycle(self) -> dict:
@@ -687,14 +884,29 @@ class BrainRunner:
             for s in held_syms if s in engine.symbols
             and engine._state(s)["n"] > 181}
 
-        # 6) her sembol+yön değerlendirmesi
+        # 6) her sembol+yön değerlendirmesi — GİRİŞ KAYNAĞI dispatch'i
+        #    (P0 ULTRA BÖLÜM F deseni): hyp031 arm'i kayıtları haftalık
+        #    kesitten üretir; legacy döngü gövdesi DEĞİŞMEDİ (yalnız bu
+        #    arm'de çalışmaz — çift kaynak karışması YOK).
         records = []
         candidates = []
         # GÖREV 9 §8 sayaçları
         quality_computed_syms = set()
         signal_scored_syms = set()
-        # legacy yolu (değişmez)
-        for s in warm_syms:
+        hyp031_info = None
+        if self.entry_source == ENTRY_SOURCE_HYP031:
+            records, candidates, hyp031_info = self._hyp031_records(
+                cycle_id, now_ms, analysis, gates, exec_reasons, engine,
+                warm, bar_ts, held_risk, held_series, account, budget_per,
+                budget_total_consumed)
+            # hyp031: skor üretimi = kompozite giren semboller (kalite
+            # modeli bu arm'de ÇALIŞMAZ — quality_computed_syms boş kalır)
+            signal_scored_syms.update(hyp031_info.get("long_quartile") or ())
+            signal_scored_syms.update(hyp031_info.get("short_quartile") or ())
+            if hyp031_info.get("note"):
+                notes.append(hyp031_info["note"])
+        # legacy yolu (değişmez; hyp031 arm'inde boş evren)
+        for s in (warm_syms if hyp031_info is None else ()):
             st = engine._state(s)
             closes, n = st["closes"], st["n"]
             m = (closes[-1] / closes[n - 1 - engine.lookback] - 1.0
@@ -827,7 +1039,8 @@ class BrainRunner:
             # ilk 20 yalnızca GÖRÜNTÜLEME çıktısıdır, aday sayısını
             # sınırlamaz. strategy_engines: bu döngüde her sembolü
             # değerlendiren mevcut motorların envanteri (§3).
-            "strategy_engines": [MODEL_VERSION],
+            "strategy_engines": ([MODEL_VERSION] if hyp031_info is None
+                                 else [MODEL_VERSION, HYP031_MODEL_ID]),
             "global_ranking_n": len(records),
             "global_ranking_top20": global_ranking_top(records),
             # GÖREV 9 §8 (2026-12-02) — tarama gözlemlenebilirliği.
@@ -859,6 +1072,9 @@ class BrainRunner:
         # düşme YOK; fail-closed kararın gerekçesi kayda geçer)
         if scanner_info is not None:
             funnel["scanner"] = scanner_info
+        # HYP-031: hafta/kesit/kartil gözlemlenebilirliği (red dahil)
+        if hyp031_info is not None:
+            funnel["hyp031"] = hyp031_info
 
         summary = {"cycle_id": cycle_id, "ts": now_ms, "decision": decision,
                    "universe_eligible": len(symbols),
@@ -992,6 +1208,15 @@ GLOBAL_RANKING_DISPLAY_N = 20
 
 
 def _global_ranking_key(r):
+    # HYP-031 (2026-12-24): hyp031 kayıtlarında expected_net YOKTUR
+    # (uydurulmaz — kenar iddiası kesitsel kompozittedir). Sıralama bu
+    # dalda signal_score (= composite_z) üzerindedir; eksik skor → sona.
+    # Legacy anahtar sözleşmesi DONMUŞ — değişmedi.
+    if getattr(r, "source", "legacy") == ENTRY_SOURCE_HYP031:
+        score = r.signal_score
+        return (1 if score is None else 0,
+                -(score if isinstance(score, (int, float)) else 0.0),
+                r.symbol, r.direction)
     exp = r.expected_net_return_pct
     score = r.signal_score
     missing = exp is None or score is None

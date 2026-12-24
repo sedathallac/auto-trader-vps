@@ -13,10 +13,15 @@ ve iki süreç (brain runner + canary_live) AYNI etiketi okumalı.
 from __future__ import annotations
 
 ENTRY_SOURCE_LEGACY = "legacy"
+# HYP-031 (2026-12-24): haftalık kesitsel momentum (mom+max+turn kompozit,
+# kartil long/short) — kilitli prereg
+# research/prereg_hyp031_mommax_turn_20261223.json; hesap modülü
+# canary_hyp031.py (parametreler DONMUŞ; spec sapması = kabul RED).
+ENTRY_SOURCE_HYP031 = "hyp031"
 
 # Geçerli giriş karar kaynakları (canary_live + canary_brain_runner
 # kurulum doğrulaması bu kümenin DIŞINA hızlı hata verir).
-ENTRY_SOURCES = ("legacy",)
+ENTRY_SOURCES = ("legacy", ENTRY_SOURCE_HYP031)
 
 # Arşive kaldırılan kaynaklar — bilinçli RED, ayrı hata iletisiyle
 # (operatör CANARY_ENTRY_SOURCE'i bilinçli güncellemeli).
