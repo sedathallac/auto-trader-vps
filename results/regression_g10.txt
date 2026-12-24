@@ -1,0 +1,4 @@
+Komut: python3 -m pytest tests/ -q
+Tarih: 2026-12-24 (HYP-031 çıkış sözleşmesi: legacy flip guard + 168h tutma çıkışı)
+Not: 2634→2646 (+12): merge koruma testleri +10, H9 çıkış testleri +2
+2646 passed, 118 skipped, 1 xfailed, 12 warnings, 33 subtests passed in 867.77s (0:14:27)
