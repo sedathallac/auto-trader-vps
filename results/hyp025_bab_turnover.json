@@ -1,0 +1,33 @@
+{
+ "schema": "hyp025-bab-turnover/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T10:17:24.995572+00:00",
+ "task": "HYP-025 — Betting-Against-Beta (BAB) + turnover sinyali",
+ "results": {
+  "bab_pooled": {
+   "n": 251,
+   "net": 7.0,
+   "t": 0.11
+  },
+  "turnover_low_long": {
+   "pooled": {
+    "n": 255,
+    "net": -96.6,
+    "t": -2.09
+   },
+   "P1": -42.2,
+   "P2": -163.9
+  },
+  "turnover_reversed": {
+   "pooled": {
+    "n": 255,
+    "net": 56.6,
+    "t": 1.22
+   },
+   "P1": 2.2,
+   "t": 1.61,
+   "P2": 123.9
+  }
+ },
+ "verdict": "ÖLÜ — BAB t=0.11; turnover t=-2.09 ama ters yön zayıf (t=1.22, P1 sıfır). Aday değil."
+}

@@ -1,0 +1,53 @@
+{
+ "schema": "hyp032-indicators/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T11:08:52.850253+00:00",
+ "task": "HYP-032 — teknik indikatörler kesitsel faktör (RSI14, MACD, Bollinger %B, ATR%, ROC)",
+ "results": {
+  "atr_plus_roc_plus_pctb_plus": {
+   "pooled": {
+    "n": 255,
+    "net": 154.7,
+    "t": 2.81
+   },
+   "P1": 121.4,
+   "P2": 195.8
+  },
+  "atr_plus_roc_plus": {
+   "n": 255,
+   "net": 127.3,
+   "t": 2.4
+  },
+  "atr_plus_pctb_plus": {
+   "n": 255,
+   "net": 112.8,
+   "t": 2.05
+  },
+  "atr_plus_": {
+   "n": 255,
+   "net": 111.9,
+   "t": 1.83
+  },
+  "roc_plus": {
+   "n": 255,
+   "net": 114.7,
+   "t": 2.13
+  },
+  "pctb_plus": {
+   "n": 255,
+   "net": 101.8,
+   "t": 2.04
+  },
+  "rsi_minus_meanrev": {
+   "n": 255,
+   "net": -116.7,
+   "t": -2.39
+  },
+  "atr_minus_lowvol": {
+   "n": 255,
+   "net": -151.9,
+   "t": -2.48
+  }
+ },
+ "verdict": "GÜÇLÜ ADAY: atr+ roc+ pctb+ (yüksek volatilite + momentum + Bollinger üst) — havuz +154.7 t=2.81, P1 +121.4 P2 +195.8 İKİSİ DE GÜÇLÜ. HYP-006 ailesiyle ilişkili olabilir; ayrı prereg adayı. ATR+ROC+PCTB kompoziti en umut verici."
+}

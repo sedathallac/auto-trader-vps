@@ -1,0 +1,63 @@
+{
+ "schema": "hyp031-factor-grid/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T11:03:45.147168+00:00",
+ "task": "HYP-031 — geniş faktör ızgarası (mom+max+vol+skew+turn+taker, 13 kombinasyon)",
+ "results": {
+  "mom_max_turn": {
+   "pooled": {
+    "n": 255,
+    "net": 164.4,
+    "t": 3.3
+   },
+   "P1": {
+    "n": 141,
+    "net": 70.6,
+    "t": 1.26
+   },
+   "P2": {
+    "n": 114,
+    "net": 280.3,
+    "t": 3.24
+   },
+   "trimmed5": {
+    "n": 231,
+    "net": 139.6,
+    "t": 4.0
+   },
+   "fee_sensitivity": {
+    "0": 184.4,
+    "10": 174.4,
+    "20": 164.4,
+    "30": 154.4,
+    "40": 144.4,
+    "60": 124.4
+   }
+  },
+  "mom_max": {
+   "net": 134.2,
+   "t": 2.78
+  },
+  "mom_max_vol_neg": {
+   "net": 108.2,
+   "t": 2.05
+  },
+  "mom_max_skew_neg": {
+   "net": 105.9,
+   "t": 2.16
+  },
+  "mom_max_taker_plus": {
+   "net": 98.1,
+   "t": 2.08
+  },
+  "all_plus": {
+   "net": 103.9,
+   "t": 2.15
+  },
+  "all_neg": {
+   "net": -0.9,
+   "t": -0.02
+  }
+ },
+ "verdict": "EN GÜÇLÜ ADAY: mom+max+turn+ (momentum + MAX + turnover z-score kompozit) — havuz +164.4 bps t=3.30, trimmed t=4.00, fee 60 bps'e dayanıklı. P1 zayıf (t=1.26) P2 guclu (t=3.24) — donem varyansi var ama iki donem de pozitif. AYRI PREREG ADAYI."
+}

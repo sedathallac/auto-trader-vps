@@ -1,0 +1,164 @@
+{
+ "schema": "hyp007-trend-calendar-vol/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T06:42:04.584311+00:00",
+ "task": "HYP-007 — trend ailesi (TSMOM, Donchian) + takvim + volatilite rejimi + hacim patlamasi taramasi",
+ "data": {
+  "P1": "2022-01..2024-09, 10 sembol, 24.096 saat",
+  "P2": "2024-09-30..2026-12-21, 100 sembol, 19.500 saat",
+  "fee_bps": 20.0
+ },
+ "findings": {
+  "TSMOM": {
+   "note": "sign(look getiri) yönlü, çakışmasız, fee=20",
+   "P2": {
+    "look24_h24": {
+     "n": 811,
+     "net": -23.4,
+     "t": -2.6
+    },
+    "look72_h24": {
+     "n": 809,
+     "net": -25.8,
+     "t": -2.7
+    },
+    "look168_h24": {
+     "n": 805,
+     "net": -13.4,
+     "t": -1.43
+    },
+    "look168_h168": {
+     "n": 115,
+     "net": -72.3,
+     "t": -1.19
+    },
+    "look336_h168": {
+     "n": 114,
+     "net": 36.8,
+     "t": 0.58
+    }
+   },
+   "P1": {
+    "look24_h24": {
+     "n": 1002,
+     "net": -30.5,
+     "t": -3.34
+    },
+    "look72_h24": {
+     "n": 1000,
+     "net": -7.5,
+     "t": -0.85
+    },
+    "look168_h24": {
+     "n": 996,
+     "net": -11.2,
+     "t": -1.28
+    },
+    "look168_h168": {
+     "n": 142,
+     "net": -30.8,
+     "t": -0.48
+    },
+    "look336_h168": {
+     "n": 141,
+     "net": 13.9,
+     "t": 0.23
+    }
+   },
+   "verdict": "ÖLÜ — tüm kombinasyonlar negatif/0; ilginç: kısa ufukta anlamlı NEGATİF (reversal yönü)"
+  },
+  "Donchian": {
+   "P2": {
+    "look24_h24": {
+     "n": 656,
+     "net": 24.8,
+     "t": 0.78
+    },
+    "look168_h24": {
+     "n": 366,
+     "net": 60.2,
+     "t": 1.09
+    }
+   },
+   "P1": {
+    "look24_h24": {
+     "n": 335,
+     "net": -44.2,
+     "t": -1.95
+    },
+    "look168_h24": {
+     "n": 122,
+     "net": -26.6,
+     "t": -0.68
+    }
+   },
+   "verdict": "TUTARSIZ — P2 pozitif P1 negatif"
+  },
+  "calendar": {
+   "day_of_week_bps": {
+    "0": 0.446,
+    "1": 0.226,
+    "2": 2.131,
+    "3": -2.828,
+    "4": 1.215,
+    "5": 1.093,
+    "6": 0.376
+   },
+   "max_hour_bps": {
+    "14": 3.54,
+    "3": 3.35,
+    "10": -3.11
+   },
+   "verdict": "raw 1h getiri ±3 bps — fee 20 bps'in 1/7'si; ÖLÜ"
+  },
+  "vol_regime": {
+   "high_vol": {
+    "P2_look168": {
+     "n": 115,
+     "net": 198.1,
+     "t": 1.38
+    },
+    "P2_look336": {
+     "n": 114,
+     "net": 178.5,
+     "t": 1.26
+    },
+    "P1_look168": {
+     "n": 134,
+     "net": 21.1,
+     "t": 0.2
+    },
+    "P1_look336": {
+     "n": 132,
+     "net": 55.9,
+     "t": 0.52
+    }
+   },
+   "low_vol": {
+    "P2": -5.9,
+    "P1": 34.6
+   },
+   "verdict": "TUTARSIZ — P2'de yüksek, P1'de zayıf (t=0.20); doğrulanamadı"
+  },
+  "volume_spike": {
+   "P2_q3_h24": {
+    "n": 153,
+    "net": 7.5,
+    "t": 0.18
+   },
+   "P2_q5_h24": {
+    "n": 41,
+    "net": 41.9,
+    "t": 0.57
+   },
+   "P1_q3_h24": {
+    "n": 48,
+    "net": -76.4,
+    "t": -1.32
+   },
+   "note": "çakışmasız (step=h) yapınca t=4.02 → t=0.18; overlap yanıltısı örneği",
+   "verdict": "ÖLÜ"
+  }
+ },
+ "verdict": "HYP-007 FALSIFIED — trend ailesi (TSMOM/Donchian), takvim, vol rejimi, hacim patlamasi: hiçbiri çakışmasız düzeltmede ve iki dönemde tutarlı değil. Yalnız HYP-006 (look336/h168 kesitsel momentum) aday olarak kaldı."
+}

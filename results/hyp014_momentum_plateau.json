@@ -1,0 +1,55 @@
+{
+ "schema": "hyp014-momentum-plateau/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T07:41:29.386467+00:00",
+ "task": "HYP-014 — HYP-006 momentum ailesi parametre platosu (look 168-504 × h 72-336 × q 0.25)",
+ "data_fix_note": "P1 yuklemesinde bazi aylar headerless CSV — csv.reader konumsal oku; ayrica maps[sym] biriktirmeli (setdefault). Onceki bazi P1 sonuclari bu iki nedenden hafif farkli olabilir; havuz (n=255) korunuyor.",
+ "plateau_25pct": {
+  "q025_t_ge_2": [
+   {
+    "look": 168,
+    "h": 336,
+    "n": 128,
+    "net": 231.8,
+    "t": 2.09
+   },
+   {
+    "look": 252,
+    "h": 168,
+    "n": 255,
+    "net": 116.7,
+    "t": 2.23
+   },
+   {
+    "look": 336,
+    "h": 72,
+    "n": 595,
+    "net": 50.1,
+    "t": 2.18
+   },
+   {
+    "look": 336,
+    "h": 168,
+    "n": 255,
+    "net": 114.7,
+    "t": 2.13
+   }
+  ],
+  "note": "look 168-336, h 72-336 araliginda 4+ kombinasyon t>2 — genis plato (tek nokta degil)",
+  "weak": {
+   "look420_h168": {
+    "net": 32.1,
+    "t": 0.64
+   },
+   "look504_h168": {
+    "net": 53.7,
+    "t": 0.97
+   },
+   "look336_h336": {
+    "net": 97.3,
+    "t": 0.92
+   }
+  }
+ },
+ "verdict": "HYP-006 momentum ailesi GENIS PLATO: look 168-336 × h 72-336 boyunca t~2.0-2.2; aday saglamligi destekleniyor. HYP-006/008b kilidi korunuyor."
+}

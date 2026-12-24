@@ -1,0 +1,32 @@
+# CANARY bot günlük rotasyonu (2026-12-24, P3-2).
+# Kurulum: cp deploy/logrotate-futures-canary /etc/logrotate.d/futures-canary
+# Kanıt (2026-12-24 taraması): /var/log/futures-canary 407 MB — yalnızca
+# monitor logrotate'luydu; bot günlükleri (live_orders/live_cycles/
+# strategy_cycles) sınırsız büyüyordu (disk %34, aylar içinde sorun).
+#
+# copytruncate: yazan süreçler dosyayı her kayıtta yeniden açar
+# (canary_live._log: open(path,"a") her satırda) — kopyala+kesme güvenli;
+# rotate/rename modunda süreç eski fd'ye yazmayı sürdürmez diye garanti
+# yokken copytruncate her durumda çalışır. Kopyala→kesme arasındaki
+# milisaniyelik pencerede yazılan satırlar kaybolur — operasyonel günlük
+# için kabul edilebilir (canlı durum kaynağı DB'dir, bu günlükler değil).
+#
+# delaycompress: son rotasyon sıkıştırılmadan bekler — günlük grep'leri
+# (denetim/monitor geriye taraması) en sonki haftayı düz metin okur.
+# RUNNER_START okuması rotasyondan ETKİLENMEZ: monitor önce
+# /var/lib/futures-canary/runner_start.json aynasını okur (2026-12-24
+# P3-1 düzeltmesi — canary_runner._write_runner_start_mirror).
+/var/log/futures-canary/live_orders.jsonl
+/var/log/futures-canary/live_cycles.jsonl
+/var/log/futures-canary/strategy_cycles.jsonl
+/var/log/futures-canary/grant_renewal.log
+{
+    weekly
+    rotate 12
+    compress
+    delaycompress
+    copytruncate
+    missingok
+    notifempty
+    dateext
+}

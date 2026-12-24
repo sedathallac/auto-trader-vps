@@ -1,0 +1,132 @@
+{
+ "schema": "hyp009-reversal-funding/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T07:07:04.591476+00:00",
+ "task": "HYP-009 — kısa-orta kesitsel reversal + funding-extreme momentum + funding-cycle timing",
+ "findings": {
+  "reversal": {
+   "note": "çakışmasız, fee=20; hepsi ölü (negatif)",
+   "P2": {
+    "look1": {
+     "n": 19498,
+     "net": -19.0,
+     "t": -38.14
+    },
+    "look24": {
+     "n": 811,
+     "net": -30.2,
+     "t": -2.67
+    }
+   },
+   "P1": {
+    "look1": {
+     "n": 24094,
+     "net": -18.9,
+     "t": -42.78
+    },
+    "look24": {
+     "n": 1002,
+     "net": -32.2,
+     "t": -3.21
+    }
+   },
+   "extremes": {
+    "q25": 1.02,
+    "q10": 1.82,
+    "q05": 3.23,
+    "note": "brüt en iyi +3.2 bps — fee 20 bps altı"
+   }
+  },
+  "funding_extreme_momentum": {
+   "note": "|funding| > eşik → funding yönünde 24h tut (momentum); dedupe 24h; saat-küme; tek dönem 166 gün (2026-07..12), 38 sembol",
+   "thresholds": {
+    "0.002": {
+     "n": 143,
+     "mean": 88.7,
+     "median": 34.2,
+     "win_pct": 53.1,
+     "hour_cluster_t": 2.16
+    },
+    "0.003": {
+     "n": 81,
+     "mean": 14.5,
+     "median": 76.8,
+     "win_pct": 53.1,
+     "hour_cluster_t": 1.97
+    },
+    "0.004": {
+     "n": 49,
+     "mean": 421.4,
+     "median": 295.2,
+     "win_pct": 67.3,
+     "hour_cluster_t": 2.29
+    },
+    "0.005": {
+     "n": 35,
+     "mean": 458.9,
+     "median": 337.8,
+     "win_pct": 71.4,
+     "hour_cluster_t": 1.92
+    },
+    "0.008": {
+     "n": 12,
+     "mean": 772.4,
+     "median": 697.4,
+     "win_pct": 66.7,
+     "hour_cluster_t": 1.29
+    }
+   },
+   "caveats": [
+    "n küçük (49-143)",
+    "tek dönem 166 gün",
+    "38 sembol (uç funding'li yeni listelenenler)",
+    "kazanan oranı düşük eşikte %53 (medyan zayıf)",
+    "küme-t 1.9-2.3 (sınırda)"
+   ]
+  },
+  "funding_cycle_timing": {
+   "pre_1h_bps": 0.7,
+   "post_1h_bps": -2.34,
+   "n": 49510,
+   "verdict": "ölü (fee altı)"
+  }
+ },
+ "verdict": "HYP-009: reversal OLU; funding-extreme uzun veride COKTU (t=0.41). Yalniz HYP-006/008b kilitli adaylar.",
+ "long_period_test_2p25yr": {
+  "note": "funding uzun gecmis (2024-01..2026-12, 100 sembol) + 1h kline (2024-09..2026-12)",
+  "thresholds": {
+   "0.002": {
+    "n": 722,
+    "gross": 104.3,
+    "net": 84.3,
+    "median": 71.5,
+    "win_pct": 55.8,
+    "hour_cluster_t": 1.89
+   },
+   "0.003": {
+    "n": 461,
+    "net": 5.0,
+    "t": 0.57
+   },
+   "0.004": {
+    "n": 323,
+    "net": 25.8,
+    "median": 85.7,
+    "win_pct": 53.9,
+    "hour_cluster_t": 0.41
+   },
+   "0.005": {
+    "n": 235,
+    "net": 21.0,
+    "t": 0.63
+   }
+  },
+  "period_split_004": {
+   "first_half_net": -130.7,
+   "first_half_win_pct": 49.1,
+   "second_half_net": 181.4,
+   "second_half_win_pct": 58.6
+  },
+  "verdict": "UZUN VERIDE COKTU — |f|>0.4% net +25.8 (t=0.41), ilk yari negatif (-130.7). 166 gunluk sinyal DONEMSEL idi. HYP-009b RED."
+ }
+}

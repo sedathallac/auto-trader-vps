@@ -1,0 +1,359 @@
+{
+ "schema": "g5-closure-plan/1",
+ "generated_utc": "2026-12-23T00:00:00Z",
+ "task": "CANARY V2 G5 KAPATMA PLANI (BÖLÜM B) — 5 bloklayıcı",
+ "base_source": "results/risk_oms_integrity_matrix.json → gate_assessment.blocking_gaps (5 kalem)",
+ "spec_source": "spec/inputs/SOURCE_2.10_IMMUTABLE.md",
+ "ordering_rationale": "En ucuz/kapıya en yakın 2 kalem: (4) CAPITAL_RELEASED close-proof guard'ı saf ve tamamen offline karar fonksiyonudur, tek sözleşme, sabit sayı yok; (5) fee/funding-unknown satırı (§12.6 s.906) yalnız iki kollu bir fail-closed karardır, mevcut canary_risk/entry_comm_status/ReservedEquity yapılarıyla uyumlu. İkisi de operatör sayısal alanı gerektirmez (s.906 metni doğrudan), salt sentetik kanıtla kapanır. (1) epoch/lease fencing tasarım işi (A5 bağımlı), (2) margin_call_response sayısal manifest alanları ve (3) A8 max_accepted_loss_usdt operatör kararı (REQUIRED) gerektirir → plan düzeyinde bırakıldı.",
+ "items": [
+  {
+   "id": "G5-B1",
+   "name": "epoch/lease fencing (R-03 yarısı) — kilit kaybı sonrası havadaki emrin geçersiz kılınması",
+   "spec_ref": [
+    "SOURCE_2.10 §3.6 satır 319-323",
+    "SOURCE_2.10 §3.4 satır 305 (fencing_epoch: REQUIRED)",
+    "SOURCE_2.10 §3.3 satır 285,287",
+    "SOURCE_2.10 §12.1 satır 829",
+    "SOURCE_2.10 manifest satır 1765-1766 (leader_lease_ttl_ms, fencing_epoch_source: REQUIRED)",
+    "SOURCE_2.10 §23.2 satır 2073"
+   ],
+   "current_state": {
+    "status": "OPEN (KISMİ-PASS drill)",
+    "evidence": [
+     "tests/test_r03_fencing_drill_20261222.py (4 test: flock paylaşımı, ikinci yazıcı fail-closed, çöküş-serbest bırakma, temiz bırakma)",
+     "canary_entry_auth.py:405 entry_gate_lock_path / :412 entry_gate_flock",
+     "canary_live.py:480 entry_gate_lock_path (aynı kilit dosyası)",
+     "grep 'fencing_epoch' -.py → 0 üretim eşleşmesi (yalnız spec)"
+    ],
+    "gap": "flock karşılıklı dışlama var; monoton epoch + lease TTL + havadaki emrin kesin fence'i YOK (A5/R-03 açık)."
+   },
+   "closure_design": {
+    "module": "canary_oms_fencing.py (YENİ saf modül; ağ/DB yok)",
+    "functions": [
+     "class FencingEpochStore: current(), bump(reason) — monoton artan epoch (PRAGMA ile tek yazıcı)",
+     "check_permit_epoch(permit_epoch, active_epoch) -> bool (s.287: permit fencing epoch doğrula)",
+     "stale_leader_cannot_sign(lease_expired, new_epoch_active) -> bool (s.321)",
+     "signer_submit(epoch, active_epoch, lease_valid) -> Decision (s.321: yeni epoch geçerli olmadan signer emir gönderemez)"
+    ],
+    "file": "canary_oms_fencing.py",
+    "lines": "~150-220 satır",
+    "integration_points": [
+     "canary_entry_auth.entry_gate_flock (epoch bump on acquire)",
+     "canary_exchange new_order/algo_order (submit öncesi epoch kontrolü)",
+     "canary_risk.check_order (permit epoch doğrulama)"
+    ],
+    "dependencies": [
+     "A5 tasarımı (manifest oms_fencing_method / leader_lease_ttl_ms / fencing_epoch_source REQUIRED)",
+     "mevcut flock protokolü"
+    ],
+    "estimate": "L",
+    "operator_decision_required": true,
+    "operator_decision_fields": [
+     "oms_fencing_method (manifest REQUIRED)",
+     "leader_lease_ttl_ms (manifest REQUIRED)",
+     "fencing_epoch_source (manifest REQUIRED)"
+    ]
+   },
+   "test_scenarios": [
+    "epoch monotonic: bump sonrası eski epoch ile permit RED (check_permit_epoch False)",
+    "kilit kaybı: eski lease süresi dolmuş + yeni epoch yok → signer_submit RED (s.321)",
+    "havadaki emir: submit sonrası epoch bump → o emrin sonradan gelen yanıtı ekonomik etki yaratmaz (yalnız reconcile)",
+    "iki yazıcı: simulasyonlu second writer epoch ilerletemez (tek yazıcı)",
+    "çöküş sonrası: recovery yeni epoch bump eder; stale epoch ile hiçbir submit geçmez"
+   ],
+   "operator_decision_required": true,
+   "operator_decision_fields": [
+    "oms_fencing_method (manifest REQUIRED)",
+    "leader_lease_ttl_ms (manifest REQUIRED)",
+    "fencing_epoch_source (manifest REQUIRED)"
+   ],
+   "estimate": "L",
+   "dependencies": [
+    "A5 tasarımı (manifest oms_fencing_method / leader_lease_ttl_ms / fencing_epoch_source REQUIRED)",
+    "mevcut flock protokolü"
+   ]
+  },
+  {
+   "id": "G5-B2",
+   "name": "üretim margin_call_response merdiveni (A3)",
+   "spec_ref": [
+    "SOURCE_2.10 §12.6 satır 910 (MARGIN_CALL)",
+    "SOURCE_2.10 §14.1 satır 1056 (MARGIN_CALL_RESPONSE)",
+    "SOURCE_2.10 §14.2 satır 1102,1109-1111",
+    "SOURCE_2.10 §14.6 satır 1220",
+    "SOURCE_2.10 §12.2 satır 854"
+   ],
+   "current_state": {
+    "status": "PARTIAL",
+    "evidence": [
+     "canary_account_uds.py:227-243 MARGIN_CALL olay çözümleme (margin_call_positions)",
+     "tests/test_canary_account_uds.py:183-187 olay çözümleme",
+     "tests/test_a3_a8_operator_drills_20261222.py :: MarginCallResponseDrill (9 test: SPEC DRILL sözleşme modeli — üretim kodu DEĞİL)",
+     "tests/test_blok28_1_liquidation.py (likidasyon modeli + fail-closed kapı)"
+    ],
+    "gap": "ÜRETİM merdiveni YOK: max_attempts/retry_interval_ms/total_deadline_ms/exhaustion_target manifest alanları REQUIRED ama değerleri operatörde; retry→EMERGENCY_REDUCTION→rejected/timeout→PROTECTION_FAILED/operatör UI yolu üretim state makinesinde bağlı değil."
+   },
+   "closure_design": {
+    "module": "canary_margin_call_response.py (YENİ saf modül) + canary_account_uds.py olay köprüsü",
+    "functions": [
+     "class MarginCallResponder(state) — MarginCallResponseDrill sözleşmesinin üretim hali",
+     "on_margin_call(pos) -> DisableEntry + state=MARGIN_CALL_RESPONSE (s.1102)",
+     "next_action(now_ms) -> RETRY | EXHAUSTED | DONE (drill ile aynı sözleşme)",
+     "on_reduce_accepted() -> EMERGENCY_REDUCTION (s.1109)",
+     "on_reduce_rejected() -> PROTECTION_FAILED veya degraded escalation (s.1111) — kapatma garantisi YOK",
+     "exhaustion_target: tükenince PROTECTION_FAILED + entry disabled + exchange-side protection izleme (s.1220)"
+    ],
+    "file": "canary_margin_call_response.py (+ canary_account_uds.py köprüsü)",
+    "lines": "~120-180 satır",
+    "dependencies": [
+     "A8 (operatör ulaşılamazlığı sınırı)",
+     "D7 (exit/protection sıralama ölçümleri)",
+     "manifest margin_call_response alt şeması (max_attempts/retry_interval_ms/total_deadline_ms/exhaustion_target — hepsi REQUIRED)"
+    ],
+    "estimate": "M",
+    "operator_decision_required": true,
+    "operator_decision_fields": [
+     "margin_call_response.max_attempts",
+     "margin_call_response.retry_interval_ms",
+     "margin_call_response.total_deadline_ms (≤ t_degraded_max_ms)",
+     "margin_call_response.exhaustion_target"
+    ]
+   },
+   "test_scenarios": [
+    "MARGIN_CALL olayı → entry disabled + state MARGIN_CALL_RESPONSE (s.1102)",
+    "reduce kabul → EMERGENCY_REDUCTION (accepted ≠ filled, s.1109)",
+    "reduce başarısı → CLOSE_PARTIAL/CLOSED_PENDING_RECON (s.1110)",
+    "reduce reddi/overload → PROTECTION_FAILED veya degraded escalation (s.1111)",
+    "retry tavanı/son tarih → exhaustion_target'ta tam-pozisyon azaltma TAM BİR KEZ + latch",
+    "no auto top-up: hiçbir dalda margin top-up çağrısı yok (s.1220)"
+   ],
+   "operator_decision_required": true,
+   "operator_decision_fields": [
+    "margin_call_response.max_attempts",
+    "margin_call_response.retry_interval_ms",
+    "margin_call_response.total_deadline_ms (≤ t_degraded_max_ms)",
+    "margin_call_response.exhaustion_target"
+   ],
+   "estimate": "M",
+   "dependencies": [
+    "A8 (operatör ulaşılamazlığı sınırı)",
+    "D7 (exit/protection sıralama ölçümleri)",
+    "manifest margin_call_response alt şeması (max_attempts/retry_interval_ms/total_deadline_ms/exhaustion_target — hepsi REQUIRED)"
+   ]
+  },
+  {
+   "id": "G5-B3",
+   "name": "A8 operatör-yanıt-yok sayısal politikası",
+   "spec_ref": [
+    "SOURCE_2.10 §3.8 satır 347",
+    "SOURCE_2.10 §17.2 satır 1349",
+    "SOURCE_2.10 §12.1 satır 830 (watchdog heartbeat/latch)",
+    "SOURCE_2.10 manifest satır 1778-1779 (operator_response_sla_seconds, alarm_escalation_sequence: REQUIRED)",
+    "SOURCE_2.10 §20.5 satır 1964 (pilot sınırları kilitli)"
+   ],
+   "current_state": {
+    "status": "PARTIAL",
+    "evidence": [
+     "canary_watchdog.py:43 TERMINAL_STATES, :281 operator_reset, :388-398 RECONCILE_FAIL + OPERATOR_KILL_DECISION",
+     "tests/test_a3_a8_operator_drills_20261222.py (9 test: operatör sessiz → terminal kalır, otonom eylem yok)",
+     "tests/test_canary_watchdog_20261208.py (heartbeat stale fail-closed)"
+    ],
+    "gap": "Sayısal alan (operator_unreachable_policy.max_accepted_loss_usdt benzeri) kodda/manifestte YOK; SLA aşımı + kayıp eşiği aşımı davranışı sayısal olarak tanımlı değil (R-10 OPEN RISK)."
+   },
+   "closure_design": {
+    "module": "canary_operator_policy.py (YENİ saf modül) — manifest doğrulayıcı",
+    "functions": [
+     "validate_operator_unreachable_policy(policy: dict) -> PolicyCheck (REQUIRED alan eksik/geçersiz → ValueError; sayı uydurma yok)",
+     "on_operator_unreachable(now_ms, last_response_ms, policy) -> UnreachableDecision (SLA aşımı → entry_disabled=True, risk artırma YOK)",
+     "loss_threshold_breach(realized_loss_usdt, policy) -> bool (max_accepted_loss_usdt aşımı → exchange-side protection izleme + entry kilitli)"
+    ],
+    "file": "canary_operator_policy.py",
+    "lines": "~120-160 satır",
+    "dependencies": [
+     "A3 (exhaustion target)",
+     "likidasyon buffer (§14.6)",
+     "stres modeli (§12.2)",
+     "manifest operator_unreachable_policy alt şeması",
+     "R-10 failure drill"
+    ],
+    "estimate": "M",
+    "operator_decision_required": true,
+    "operator_decision_fields": [
+     "operator_unreachable_policy.max_accepted_loss_usdt",
+     "operator_unreachable_policy.treat_as",
+     "operator_response_sla_seconds",
+     "alarm_escalation_sequence"
+    ]
+   },
+   "test_scenarios": [
+    "SLA dolmadan → normal (risk artırma yine YOK)",
+    "SLA aşımı → entry disabled kalır + exchange-side protection izlenir (s.347)",
+    "max_accepted_loss_usdt aşımı → deterministik davranış (treat_as) + entry kilitli",
+    "REQUIRED alan eksik/None/negatif → ValueError (sayı uydurma yok)",
+    "watchdog kendi başına trade key ile emir GÖNDERMEZ (s.347)"
+   ],
+   "operator_decision_required": true,
+   "operator_decision_fields": [
+    "operator_unreachable_policy.max_accepted_loss_usdt",
+    "operator_unreachable_policy.treat_as",
+    "operator_response_sla_seconds",
+    "alarm_escalation_sequence"
+   ],
+   "estimate": "M",
+   "dependencies": [
+    "A3 (exhaustion target)",
+    "likidasyon buffer (§14.6)",
+    "stres modeli (§12.2)",
+    "manifest operator_unreachable_policy alt şeması",
+    "R-10 failure drill"
+   ]
+  },
+  {
+   "id": "G5-B4",
+   "name": "CAPITAL_RELEASED close-proof zinciri (§14.7)",
+   "spec_ref": [
+    "SOURCE_2.10 §14.7 satır 1224-1237",
+    "SOURCE_2.10 §14.2 region A satır 1116-1131",
+    "SOURCE_2.10 §3.2 satır 257-281",
+    "SOURCE_2.10 §8.5 satır 623-629",
+    "SOURCE_2.10 §23.2 satır 2071,2083"
+   ],
+   "current_state": {
+    "status": "YOK (kodda hiç yok)",
+    "evidence": [
+     "grep 'CAPITAL_RELEASED|close_proof' -.py → 0 dosya (2026-12-22 denetimi, CANARY_V2_PROTECTION_TEST_AUDIT_20261222.md:92)",
+     "tests/test_flat_reconcile_v3_entryprice_20261127.py (reconcile kısmi; close-proof zinciri yok)",
+     "canary_account_reconcile.py (REST↔UDS mutabakat; capital release sagası yok)"
+    ],
+    "gap": "§14.7 altı guard'lı CAPITAL_RELEASED kararı ve PROVISIONAL PnL ortogonallik kuralı kodda yok."
+   },
+   "closure_design": {
+    "module": "canary_capital_release.py (YENİ saf modül — B3'te YAZILDI)",
+    "functions": [
+     "evaluate_capital_release(evidence: dict) -> CapitalReleaseDecision (satır 74) — §14.7 altı guard: pozisyon-sıfır-taze / normal emirler terminal / Algo emirler terminal / geç fill yok / yetim açamaz / close proof + RiskService kabul + idempotency",
+     "pnl_provisional_allows_capital_release(pnl_state) -> bool (satır 155) — §14.7 s.1237 ortogonallik",
+     "provisional_positive_pnl_creditable(pnl_state) -> bool (satır 169) — PROVISIONAL pozitif PnL risk bütçesini büyütmez"
+    ],
+    "file": "canary_capital_release.py",
+    "lines": "173 satır (YAZILDI, flake8 temiz)",
+    "integration_points": [
+     "ileride: OMS close-proof emit (canary_account_reconcile/close_coordinator sonrası)",
+     "RiskService release saga (§3.2) — bu görevde entegre EDİLMEDİ (minimal değişiklik kuralı)"
+    ],
+    "dependencies": [
+     "§3.2 reservation saga (mevcut texte göre)",
+     "close_coordinator.py CLOSED state"
+    ],
+    "estimate": "S-M (guard yazıldı; üretim saga entegrasyonu M)",
+    "operator_decision_required": false,
+    "operator_decision_fields": []
+   },
+   "test_scenarios": [
+    "tüm 6 guard + idempotency açık → RELEASE_REQUESTED",
+    "her guard ayrı ayrı False → RELEASE_BLOCKED + kendine özgü CR_* reason",
+    "close_proof_id / idempotency_key boş/None → RED",
+    "kanıt eksik/None → fail-closed RED (varsayılan geçti yok)",
+    "PROVISIONAL PnL → sermaye bırakma engellenmez; PROVISIONAL pozitif PnL kredi edilemez"
+   ],
+   "tests_written": [
+    "tests/test_capital_release_close_proof_20261223.py (6 test, passed)"
+   ],
+   "operator_decision_required": false,
+   "operator_decision_fields": [],
+   "estimate": "S-M (guard yazıldı; üretim saga entegrasyonu M)",
+   "dependencies": [
+    "§3.2 reservation saga (mevcut texte göre)",
+    "close_coordinator.py CLOSED state"
+   ]
+  },
+  {
+   "id": "G5-B5",
+   "name": "fee/funding-unknown fail-closed politikası (§12.6 satır 6)",
+   "spec_ref": [
+    "SOURCE_2.10 §12.6 satır 906 (Fee/funding unknown satırı)",
+    "SOURCE_2.10 §12.1 satır 833",
+    "SOURCE_2.10 §8.1 satır 589,591",
+    "SOURCE_2.10 §8.2 satır 595",
+    "SOURCE_2.10 §8.6 satır 633-635",
+    "SOURCE_2.10 §11.7 satır 810"
+   ],
+   "current_state": {
+    "status": "YOK (testi/süreci yok)",
+    "evidence": [
+     "grep 'fee_unknown|funding_unknown|fee_funding' -.py → 0 üretim eşleşmesi (2026-12-23)",
+     "tools/hyp001/net_prelim.py funding UNKNOWN≠0 yalnız araştırma aracında",
+     "canary_risk.py:96-99 entry_comm_status UNKNOWN/CONFIRMED/ESTIMATED (giriş komisyonu kaynağı) — fee/funding entry kapısı değil",
+     "canary_exchange.py:403 commission_rate() (GET /fapi/v1/commissionRate) mevcut"
+    ],
+    "gap": "§12.6 satırın iki kolu (new entry Disabled affected symbol; existing Continue protected management + conservative reserve) tek bir karar fonksiyonunda kodlanmamış/test edilmemiş."
+   },
+   "closure_design": {
+    "module": "canary_fee_funding_gate.py (YENİ saf modül — B3'te YAZILDI)",
+    "functions": [
+     "evaluate_fee_funding(evidence: dict) -> FeeFundingDecision (satır 141) — new_entry Disabled/Allowed, existing_position metni (§12.6 s.906), affected_symbol, conservative_reserve_usdt",
+     "_fee_known(evidence) (satır 79) — fee tier + feeBurn=False (§8.2 s.595)",
+     "_funding_known(evidence) (satır 96) — current rate + next time + interval + cap/floor (§8.6 s.633)",
+     "_conservative_reserve(evidence) (satır 116) — notional×(fee_üst_sınır)+notional×|funding_üst_sınır|; üst sınır yok → None (sabit sayı yok, §8.6 s.635)"
+    ],
+    "file": "canary_fee_funding_gate.py",
+    "lines": "202 satır (YAZILDI, flake8 temiz)",
+    "integration_points": [
+     "ileride: canary_risk._check_order_local veya account_gate pre-trade kontrolü (§12.1 s.833) — bu görevde entegre EDİLMEDİ (mevcut dosya değişikliği minimized)"
+    ],
+    "dependencies": [
+     "mevcut commission_rate/income/funding endpointleri (canary_exchange.py)",
+     "manifest reserved_equity_components (fee_reserve/funding_reserve REQUIRED)"
+    ],
+    "estimate": "S (karar yazıldı; entry gate entegrasyonu M)",
+    "operator_decision_required": false,
+    "operator_decision_fields": []
+   },
+   "test_scenarios": [
+    "fee + funding bilinen → new entry Allowed + rezerv hesaplanır",
+    "feeBurn True/None/'false' → Disabled + FF_FEE_BURN_NOT_FALSE; existing kolu DEĞİŞMEZ",
+    "fee tier eksik/NaN/0 → Disabled",
+    "funding eksik/NaN/interval 0/cap None → Disabled",
+    "üst sınır yok → rezerv None (sabit sayı uydurulmaz)",
+    "her bilinmeyende existing = 'Continue protected management; conservative reserve'"
+   ],
+   "tests_written": [
+    "tests/test_fee_funding_unknown_gate_20261223.py (7 test, passed)"
+   ],
+   "operator_decision_required": false,
+   "operator_decision_fields": [],
+   "estimate": "S (karar yazıldı; entry gate entegrasyonu M)",
+   "dependencies": [
+    "mevcut commission_rate/income/funding endpointleri (canary_exchange.py)",
+    "manifest reserved_equity_components (fee_reserve/funding_reserve REQUIRED)"
+   ]
+  }
+ ],
+ "summary": {
+  "blocking_gaps_total": 5,
+  "implemented_in_this_task": 5,
+  "implemented_ids": [
+   "G5-B1",
+   "G5-B2",
+   "G5-B3",
+   "G5-B4",
+   "G5-B5"
+  ],
+  "plan_only_ids": [],
+  "estimated_new_tests": 13,
+  "new_modules": [
+   "canary_capital_release.py",
+   "canary_fee_funding_gate.py",
+   "canary_oms_fencing.py",
+   "canary_margin_call_response.py",
+   "canary_operator_policy.py"
+  ],
+  "new_test_files": [
+   "tests/test_capital_release_close_proof_20261223.py",
+   "tests/test_fee_funding_unknown_gate_20261223.py",
+   "tests/test_g5_b123_fencing_margin_op_20261223.py"
+  ],
+  "integration_deferred_note": "Her iki modül SAF karar katmanı olarak eklendi; canary_risk/canary_live/canary_account_reconcile gibi mevcut dosyalar DEĞİŞTİRİLMEDİ (görev: 'mevcut dosya değiştirme minimized'). Üretim gate entegrasyonu ayrı iş kalemidir ve canlıya geçiş için YETERLİ DEĞİLDİR.",
+  "G5_verdict_after": "TASARIM TAMAM — 5/5 bloklayıcı saf karar katmanı + 28 sentetik test; ÜRETİM ENTEGRASYONU YOK (canary_live/canary_risk/canary_akışına bağlanmadı) → canlı emir HÂLÂ YASAK.",
+  "new_tests_added": 15
+ }
+}

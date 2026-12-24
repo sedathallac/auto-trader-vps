@@ -72,8 +72,16 @@ ALERT_ENV = os.environ.get(
     "/opt/futures-canary-monitor/alert.env")   # operatör doldurur
 BOT_LOG = os.environ.get(
     "CANARY_MONITOR_BOT_LOG", "/var/log/futures-canary/live_orders.jsonl")
-# P0 ULTRA (BÖLÜM F/§7.7): V2_SOURCE_UNAVAILABLE olayı beynin KENDİ
-# döngü kaydına (brain_cycles.jsonl) yazılır — canlı logunda görünmez.
+# 2026-12-24 (P3-1): runner'ın RUNNER_START aynası — canary_runner her
+# başlangıçta canlı DB ile AYNI dizine atomik yazar; monitor buradan
+# okur (log pencere taraması yalnız yedek yol — ayna yoksa/bozuksa).
+RUNNER_STATE = os.environ.get(
+    "CANARY_MONITOR_RUNNER_STATE",
+    "/var/lib/futures-canary/runner_start.json")
+# P0 ULTRA (BÖLÜM F/§7.7): beyin döngü kaydı (brain_cycles.jsonl).
+# OPERATÖR KARARI 2026-12-23: v2 kaynağı arşive kaldırıldı —
+# V2_SOURCE_UNAVAILABLE denetimi emekli; sabit gelecekteki beyin
+# döngü denetimleri için kalır.
 BRAIN_CYCLE_LOG = os.environ.get(
     "CANARY_MONITOR_BRAIN_CYCLE_LOG",
     "/var/log/futures-canary-brain/brain_cycles.jsonl")
@@ -89,9 +97,16 @@ BRAIN_STALE_MS = 5 * 3600 * 1000       # canary_brain_adapter.DEFAULT_MAX_AGE_MS
 STALE_HEARTBEAT_MS = 45 * 60 * 1000    # 3 periyot — monitorün kendisi bayatsa
 UNCLEAR_ORDER_AGE_MS = 10 * 60 * 1000  # INTENT/SUBMITTED/UNKNOWN bu kadar beklerse belirsiz
 UNKNOWN = "UNKNOWN"
-# runner:release kontrolü için geriye dönük log okuma penceresi (RUNNER_START
-# kaydı restart'ta yeniden yazılır; son 512 KB yeterli).
-_BOT_LOG_TAIL_BYTES = 512 * 1024
+# Son RUNNER_START kaydını bulma stratejisi (2026-12-24 P3-1 düzeltmesi):
+#   1. runner'ın başlangıçta atomik yazdığı durum aynası (rotasyon-dayanıklı;
+#      canary_runner._write_runner_start_mirror — log rotasyonu kaydı silse
+#      bile ayna kalır),
+#   2. yoksa BOT_LOG'ta GERİYE DOĞRU parça tarama (aşağıda).
+# Eski sabit 512KB ileri-pencere KANITLANMIŞ yetersizdi: RUNNER_START'ın
+# liq_verified sözlüğü TEK SATIRI ~500KB ve günlük trafik kaydı saatlerde
+# pencere dışına taşıyordu → kronik runner:release UNKNOWN (2026-12-24
+# kanıtı; 2026-12-14'ten beri biliniyordu).
+_BOT_LOG_BACKWARD_CHUNK = 4 * 1024 * 1024
 
 
 def _ro(path):
@@ -118,31 +133,74 @@ def _pid_alive(pid):
         return False
 
 
-def _bot_log_tail_records():
-    """Bot logunun son _BOT_LOG_TAIL_BYTES baytındaki JSON kayıtları
-    (eski→yeni sıra; okunamazsa boş liste — tahmin YOK)."""
-    return _jsonl_tail_records(BOT_LOG)
-
-
-def _jsonl_tail_records(path):
-    """Genel jsonl kuyruğu okuyucu (BOT_LOG + BRAIN_CYCLE_LOG aynı
-    pencere sözleşmesiyle; okunamazsa boş liste)."""
+def _read_runner_state():
+    """Runner'ın başlangıçta atomik yazdığı RUNNER_START aynası
+    (canary_runner._write_runner_start_mirror). Okunamazsa/bozuksa
+    None — tahmin ÜRETİLMEZ, geriye dönük log taramasına düşülür."""
     try:
-        size = os.path.getsize(path)
-        with open(path, errors="replace") as f:
-            if size > _BOT_LOG_TAIL_BYTES:
-                f.seek(size - _BOT_LOG_TAIL_BYTES)
-                f.readline()          # kesilmiş satırı at
-            lines = f.read().splitlines()
+        with open(RUNNER_STATE) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _parse_runner_start_line(line):
+    """Tek jsonl satırı → RUNNER_START kaydı | None (eşleşme yoksa
+    ya da satır bozuksa None; arama daha eski satırlarla sürer)."""
+    if b'"RUNNER_START"' not in line:
+        return None
+    try:
+        rec = json.loads(line)
+    except ValueError:
+        return None
+    return rec if rec.get("kind") == "RUNNER_START" else None
+
+
+def _scan_bot_log_last_runner_start():
+    """BOT_LOG'u BAŞTAN SONA geriye doğru parça parça tarayıp son
+    RUNNER_START kaydını döndürür (bulunamazsa None).
+
+    Sabit boyutlu ileri pencere yerine tam geriye tarama: dosya ne
+    kadar büyüse de SON kayıt bulunur (çöküş modu yok). Kayıt satırı
+    4MB'lık parça sınırını AŞABİLDİĞİNDEN (liq_verified ~500KB; güvenlik
+    payı) eksik satır kuyruğu (`carry`) bir sonraki — dosyanın başına
+    doğru — parçayla birleştirilir. Yalnız okunur; hata → None."""
+    carry = b""
+    try:
+        with open(BOT_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            while pos > 0:
+                n = min(_BOT_LOG_BACKWARD_CHUNK, pos)
+                pos -= n
+                f.seek(pos)
+                data = f.read(n) + carry
+                i = data.find(b"\n")
+                if i < 0:
+                    # parça tek satırın ortasında — tamamı kuyruğa
+                    carry = data
+                    continue
+                # data[:i] hâlâ eksik satırın KUYRUĞU (başı daha geride);
+                # data[i+1:] ise TAM satırlar (eski→yeni sıra)
+                carry = data[:i]
+                for line in reversed(data[i + 1:].splitlines()):
+                    rec = _parse_runner_start_line(line)
+                    if rec is not None:
+                        return rec
+            # dosyanın en başındaki (başı kesilmemiş) ilk satır
+            return _parse_runner_start_line(carry)
     except OSError:
-        return []
-    out = []
-    for line in lines:
-        try:
-            out.append(json.loads(line))
-        except ValueError:
-            continue
-    return out
+        return None
+
+
+def _last_runner_start_record():
+    """Son RUNNER_START kaydı — önce durum aynası (rotasyon-dayanıklı),
+    yoksa BOT_LOG geriye taraması. İkisi de boşsa None (tahmin YOK)."""
+    rec = _read_runner_state()
+    if rec is not None:
+        return rec
+    return _scan_bot_log_last_runner_start()
 
 
 def _last_runner_release():
@@ -150,35 +208,20 @@ def _last_runner_release():
 
     Monitor ve CANARY'nin AYNI release kimliğini doğrulaması (P0-A):
     çalışmakta olan sürecin bildirdiği HEAD, manifestteki onaylı commit
-    ile karşılaştırılır. Log okunamazsa/kayıt yoksa None (tahmin YOK)."""
-    for rec in reversed(_bot_log_tail_records()):
-        if rec.get("kind") == "RUNNER_START":
-            return rec.get("git_head")
-    return None
+    ile karşılaştırılır. Kayıt okunamazsa None (tahmin YOK)."""
+    rec = _last_runner_start_record()
+    return rec.get("git_head") if rec else None
 
 
 def _last_runner_entry_source():
     """Son RUNNER_START kaydındaki giriş karar kaynağı etiketi.
 
-    P0 ULTRA (BÖLÜM F/§8.2): entry_source="v2" arm'i botun KENDİ
-    bildiriminden okunur (env tahmini YOK). Kayıt/alan yoksa None →
-    entry:v2_source kontrolü NA kalır (arm yok sayılmaz)."""
-    for rec in reversed(_bot_log_tail_records()):
-        if rec.get("kind") == "RUNNER_START":
-            return rec.get("entry_source")
-    return None
-
-
-def _last_runner_v2_mode():
-    """Son RUNNER_START kaydındaki V2 çalışma modu (talimat 2026-12-15).
-
-    "weighted" (varsayılan; alan yoksa eski release → None döner ve
-    çağıran taraf weighted kabul eder) | "unweighted_experimental"
-    (weights BEKLENMEZ — eşit-oy deneysel karar)."""
-    for rec in reversed(_bot_log_tail_records()):
-        if rec.get("kind") == "RUNNER_START":
-            return rec.get("v2_mode")
-    return None
+    P0 ULTRA (BÖLÜM F/§8.2): entry_source etiketi botun KENDİ
+    bildiriminden okunur (env tahmini YOK). OPERATÖR KARARI 2026-12-23:
+    "v2" arşive kaldırıldı — bu okuma yalnızca eski-env tespiti için
+    kaldı (entry:v2_source WARN uyarısı)."""
+    rec = _last_runner_start_record()
+    return rec.get("entry_source") if rec else None
 
 
 # ---- operatör e-posta alarm kanalı (onaylı 2026-12-05; kimlik
@@ -271,64 +314,29 @@ class Check:
 
 
 def _check_entry_v2_source(ck):
-    """P0 ULTRA (BÖLÜM F/§8.2 + §7.7): V2 giriş kaynağı guard denetimi.
+    """V2 giriş kaynağı guard denetimi — OPERATÖR KARARI 2026-12-23 ile
+    KALDIRILDI: "v2" (Academic V2) arşive alındı (archive/v2/); canlı
+    kod artık v2 arm'i içermez ve kurulumda "v2" etiketi reddedilir
+    (canary_entry_source.validate_entry_source — fail-closed).
 
-    entry_source=v2 ARM iken (son RUNNER_START bildirimi) yalnız v2
-    kaynaklı adaylar emir zincirine girebilir; arm sonrası
-    LIVE_ENTRY_ATTEMPT kayıtları v2 DEĞİLSE → CRIT (legacy'ye geri düşüş
-    = sözleşme ihlali; kod seviyesi guard _brain_tick'te REDder, burada
-    ikinci bağımsız gözlemdir). Arm yoksa (legacy) kontrol NA — yanlış
-    alarm YOK. §7.7: arm iken V2_SOURCE_UNAVAILABLE tekrarı (beynin
-    brain_cycles.jsonl kaydında) CRIT."""
+    Kod seviyesi guard (_brain_tick V2_SOURCE_MISMATCH) ve bu ikinci
+    gözlemci katmanı birlikte emekli edildi. Yalnızca savunma amaçlı
+    bırakılan uyarı: günlük kuyrukta hâlâ v2 DÖNEMİNDEN kalma eski
+    RUNNER_START(entry_source="v2") kaydı görünüyorsa (yeni release
+    deploy edilmiş ama env güncellenmemiş) operatöre görünür kılınır —
+    yanlış alarm YOK, sessiz geri düşüş de YOK."""
     _esrc = _last_runner_entry_source()
-    if _esrc is None:
-        ck.add("entry:v2_source", "NA",
-               "RUNNER_START kaydında entry_source alanı yok "
-               "(eski release ya da log okunamadı)")
-        return
-    if _esrc != "v2":
-        ck.add("entry:v2_source", "NA",
-               f"arm yok (entry_source={_esrc!r}) — V2 guard pasif")
-        return
-    _tail = _bot_log_tail_records()
-    _i_start = max(
-        (i for i, r in enumerate(_tail)
-         if r.get("kind") == "RUNNER_START"), default=-1)
-    _bad = [r for r in _tail[_i_start + 1:]
-            if r.get("kind") == "LIVE_ENTRY_ATTEMPT"
-            and r.get("entry_source") != "v2"]
-    if _bad:
-        ck.add("entry:v2_source", "CRIT",
-               f"{len(_bad)} LIVE_ENTRY_ATTEMPT v2 kaynaklı DEĞİL "
-               f"(arm sonrası; ilki: {_bad[0].get('symbol', '?')}) "
-               "— legacy'ye geri dusus")
+    if _esrc == "v2":
+        ck.add("entry:v2_source", "WARN",
+               "son RUNNER_START hala entry_source='v2' bildiriyor — "
+               "v2 arsive kaldirildi (2026-12-23); CANARY_ENTRY_SOURCE "
+               "guncellenmeli ya da yeni release deploy edilmeli")
     else:
-        _att = sum(1 for r in _tail[_i_start + 1:]
-                   if r.get("kind") == "LIVE_ENTRY_ATTEMPT")
-        ck.add("entry:v2_source", "OK",
-               f"v2 arm aktif; arm sonrası {_att} giriş denemesinin "
-               "tamamı v2 kaynaklı (deneme yoksa da ihlal yok)")
-    _unavail = [r for r in _jsonl_tail_records(BRAIN_CYCLE_LOG)
-                if r.get("kind") == "V2_SOURCE_UNAVAILABLE"]
-    # OPERATÖR TALİMATI 2026-12-15 §1: unweighted_experimental modda
-    # weights artefaktı KULLANILMAZ (karar eşit-oy çoğunluğundan) —
-    # bu modda V2_SOURCE_UNAVAILABLE beklenmez; kuyruktaki eski
-    # weighted-dönem olayları artefakttır ve CRIT üretMEZ. Deneysel
-    # modda beyin bu olayı yazamaz (load_weights çağrılmaz).
-    _mode = _last_runner_v2_mode()
-    if _mode == "unweighted_experimental":
-        ck.add("entry:v2_unavailable", "NA",
-               "unweighted_experimental mod — weights artefakti "
-               "kullanilmaz (esit-oy deneysel karar); kuyruktaki "
-               f"{len(_unavail)} eski weighted-donem olayi artefakt")
-    elif _unavail:
-        ck.add("entry:v2_unavailable", "CRIT",
-               f"v2 arm iken {len(_unavail)} V2_SOURCE_UNAVAILABLE "
-               "olayı — V2 karar kaynağı kullanilamaz durumda "
-               "(weights artefakti yok/bozuk/stale)")
-    else:
-        ck.add("entry:v2_unavailable", "OK",
-               "v2 arm iken kaynak kullanilamaz olayi yok")
+        ck.add("entry:v2_source", "NA",
+               (f"v2 kaynagi arsive kaldirildi (entry_source="
+                f"{_esrc!r}) — V2 guard emekli" if _esrc is not None
+                else "v2 kaynagi arsive kaldirildi — V2 guard emekli "
+                     "(RUNNER_START kaydinda entry_source alani yok)"))
 
 
 def run_checks(ck, now_ms):
@@ -587,7 +595,8 @@ def run_checks(ck, now_ms):
                    f"son cycle {age/3600000:.1f}h önce")
     except sqlite3.Error:
         ck.add("brain:freshness", "UNKNOWN", "brain DB okunamadı")
-    # 13 — P0 ULTRA (BÖLÜM F/§8.2): V2 giriş kaynağı guard denetimi.
+    # 13 — V2 giriş kaynağı guard denetimi (v2 arşive kaldırıldı
+    # 2026-12-23; yalnızca eski-env WARN tespiti kaldı).
     _check_entry_v2_source(ck)
     # 20 — önceki çözülmemiş kritik
     try:

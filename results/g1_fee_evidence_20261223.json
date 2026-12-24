@@ -1,0 +1,20 @@
+{
+ "schema": "g1-fee-evidence/1",
+ "generated_utc": "2026-12-23T04:12:01.735275+00:00",
+ "task": "G1 cost-wall CW-01 fee kanıtı (hesap-specific)",
+ "source": "Binance USDⓈ-M /fapi/v1/commissionRate (USER_DATA, API key, read-only)",
+ "queried_symbol": "BTCUSDT",
+ "response": {
+  "symbol": "BTCUSDT",
+  "makerCommissionRate": "0.000200",
+  "takerCommissionRate": "0.000500",
+  "rpiCommissionRate": "0"
+ },
+ "interpretation": {
+  "maker_bps": 2.0,
+  "taker_bps": 5.0,
+  "note": "Sample usdt-m hesap; commissionRate genel (symbol parametreli, aynı hesabın tüm sembolleri için VIP kademesi ortaktır)"
+ },
+ "status": "VERIFIED — account-specific fee kanıtı (PROVISIONAL değil)",
+ "evidence_note": "VPS uzerinden /etc/futures-canary/canary.env API key ile salt-okunur cagri; anahtar degerleri loglanmadi"
+}

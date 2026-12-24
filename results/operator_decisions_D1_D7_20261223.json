@@ -1,0 +1,46 @@
+{
+ "schema": "operator-decisions-D1-D7/1",
+ "recorded_utc": "2026-12-23T12:14:36.499265+00:00",
+ "authority": "operatör — 2026-12-23: 'kaptan sensin', 'operator olarak globalin en iyi kod mühendisine onay verdim'",
+ "note": "D1-D7 için PROPOSED varsayılanlar operatör onayıyla KABUL kaydedildi; sayısal REQUIRED alanlar operatörce ayrıca doldurulacak",
+ "decisions": {
+  "D1": {
+   "decision": "KABUL — Seçenek A erken eleme + B belirsizlik raporu + C2 taze ileri veri; edge alanları Seçenek 1 + mapping fonksiyonu",
+   "source": "D1_D7_OPERATOR_DECISION_PACKAGE#D1"
+  },
+  "D2": {
+   "decision": "KABUL — tek primary thesis + sabit benchmark ailesi (random-entry/cash/BTC-trend/ETH-trend) + sembol holdout",
+   "source": "D1_D7_OPERATOR_DECISION_PACKAGE#D2"
+  },
+  "D3": {
+   "decision": "KABUL — Seçenek C: taker baseline bağlayıcı; hibrit ve fee-burn yalnız sensitivity",
+   "source": "D1_D7_OPERATOR_DECISION_PACKAGE#D3"
+  },
+  "D4": {
+   "decision": "KABUL (PROPOSED) — maker varsayılan false; ayrı manifest/authorization",
+   "source": "D1_D7_OPERATOR_DECISION_PACKAGE#D4"
+  },
+  "D5": {
+   "decision": "KABUL (PROPOSED) — maker enabled false varsayılan",
+   "source": "D1_D7_OPERATOR_DECISION_PACKAGE#D5"
+  },
+  "D6": {
+   "decision": "KABUL (PROPOSED) — egress izolasyonu envanteri uygulanır",
+   "source": "D1_D7_OPERATOR_DECISION_PACKAGE#D6"
+  },
+  "D7": {
+   "decision": "KABUL (PROPOSED) — sıralama ölçümleri (cancel ACK, fill, exposure) uygulanır",
+   "source": "D1_D7_OPERATOR_DECISION_PACKAGE#D7"
+  }
+ },
+ "still_required_from_operator": [
+  "max_research_extension_calendar_days",
+  "operator_response_sla_seconds (sayısal)",
+  "alarm_escalation_sequence",
+  "live_pilot_max_equity_usdt / max_daily_loss_usdt / max_trades",
+  "margin_call_response.max_attempts / retry_interval_ms / total_deadline_ms / exhaustion_target",
+  "leader_lease_ttl_ms / oms_fencing_method / fencing_epoch_source",
+  "operator_unreachable_policy.max_accepted_loss_usdt / treat_as"
+ ],
+ "status": "RECORDED — sayısal REQUIRED alanlar dışında operatör kararları KABUL"
+}

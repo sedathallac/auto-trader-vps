@@ -33,6 +33,16 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# ARŞİV (2026-12-23, operatör kararı): V2 arşive kaldırıldı — bu suit
+# tarihsel referanstır. Canlı koddan v2 arm'i kaldırıldığı için yeni
+# kodla ÇALIŞMAZ; canlı suite'te toplanmaz (bkz. archive/v2/README.md).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))))          # repo kökü (archive/v2 altından)
+raise unittest.SkipTest(
+    "V2 arsive kaldirildi (2026-12-23) — tarihsel referans; canli koddan "
+    "v2 arm'i kaldirildi, bu suit yeni kodla calismaz "
+    "(archive/v2/README.md)")
+
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary,  # noqa: E402
                                  prime, T0)
 import canary_quality as cq  # noqa: E402

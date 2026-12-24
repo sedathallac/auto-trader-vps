@@ -1,0 +1,51 @@
+{
+ "label": "EXPLORATORY",
+ "hypothesis": "HYP-001 net uç noktası: kesitsel reversal (L=24s sıralama, k=10/taraf, H=8s) net getirisi ücret+kayma+funding sonrası > 0 mı?",
+ "grid": {
+  "L_bars": 24,
+  "H_bars": 8,
+  "k_per_side": 10,
+  "order_usd": 60.0,
+  "signal_grid": "günlük 00:00 UTC"
+ },
+ "cost_model_PROVISIONAL": {
+  "taker_fee_bps_per_side": 5.0,
+  "slippage": "slip_bps/taraf = 10.0 * sqrt(60.0/qv_usd)",
+  "funding": "pencere içi her settlement: −yön×oran; UNKNOWN asla 0 sayılmaz"
+ },
+ "split": {
+  "explore_share": 0.5,
+  "holdout_share": 0.3,
+  "holdout_policy": "son %30 HESAPLANMADI (tek-kullanım)"
+ },
+ "universe": {
+  "n_symbols_total": 100,
+  "n_symbols_eligible": 98,
+  "excluded_min_notional": [
+   "BTCUSDC",
+   "BTCUSDT"
+  ]
+ },
+ "n_valid_days_total": 811,
+ "exploration_slice": {
+  "n_days": 405,
+  "first_day": 1727827200000,
+  "last_day": 1762732800000,
+  "gross_bps_mean": 0.3184,
+  "net_bps_mean": -9.7831,
+  "net_bps_std": 80.6389,
+  "net_bps_ci95": [
+   -17.6367,
+   -1.9294
+  ],
+  "t_stat": -2.4415,
+  "share_days_net_positive": 0.4741,
+  "mde_bps_power80": 11.2195,
+  "delta_min_bps": 3.0,
+  "funding_unknown_day_share": 1.0,
+  "sensitivity_fee_x1_5_net_mean": -14.7831,
+  "sensitivity_slip_x1_5_net_mean": -9.8338
+ },
+ "verdict": "FALSIFIED_IN_SAMPLE",
+ "verdict_reason": "CI95 üst ucu -1.93 bps < 0"
+}

@@ -1,0 +1,31 @@
+{
+ "schema": "hyp019-market-state/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T09:04:19.044270+00:00",
+ "task": "HYP-019 — HYP-006 momentum BTC trend durumuna göre koşullu",
+ "results": {
+  "pooled": {
+   "btc_up": {
+    "n": 132,
+    "net": 172.2,
+    "t": 2.13
+   },
+   "btc_down": {
+    "n": 123,
+    "net": 52.9,
+    "t": 0.75
+   }
+  },
+  "P2_only": {
+   "btc_up": {
+    "n": 61,
+    "net": 166.6
+   },
+   "btc_down": {
+    "n": 53,
+    "net": 143.4
+   }
+  }
+ },
+ "verdict": "ZAYIF — havuzda BTC yükselişte daha güçlü (t=2.13 vs 0.75) ama P2'de fark yok (166 vs 143). Rejim koşulu güvenilir sinyal değil; HYP-006 koşulsuz kullanılmalı."
+}

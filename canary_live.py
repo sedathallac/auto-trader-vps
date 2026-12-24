@@ -101,10 +101,10 @@ from canary_tf_gate import (evaluate_unanimous_direction,
                             make_tf_gate_token_value, tf_gate_token_verdict,
                             TF_GATE_CURRENT_CYCLE_KEY,
                             FIVE_TF_UNANIMOUS_BLOCK)
-from canary_v2_adapter import (ENTRY_SOURCE_LEGACY, ENTRY_SOURCE_V2,
-                               ENTRY_SOURCES, V2_MODEL_VERSION,
-                               V2_MODE_WEIGHTED, V2_MODES,
-                               V2_EXPERIMENTAL_TAG)
+from canary_entry_source import (ENTRY_SOURCE_LEGACY, ENTRY_SOURCE_HYP031,
+                                 validate_entry_source)
+from canary_hyp031 import (HOLD_H as _HYP031_HOLD_H,  # 168h tutma sözleşmesi
+                           HYP031_STATUS_OK, resolve_week)
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -653,8 +653,7 @@ class LiveCanary:
                  sizing_params: Optional[DynamicSizingParams] = None,
                  tf_gate_mode=TF_GATE_REQUIRED,
                  tf_evidence_provider=None,
-                 entry_source=ENTRY_SOURCE_LEGACY,
-                 v2_mode=V2_MODE_WEIGHTED):
+                 entry_source=ENTRY_SOURCE_LEGACY):
         self.db_path = str(db_path)
         self.dir = Path(log_dir or os.path.dirname(self.db_path))
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -711,28 +710,12 @@ class LiveCanary:
             raise ValueError("BRAIN_PRIMARY modu brain_source ister "
                              "(BrainDecisionSource)")
         # P0 ULTRA (BÖLÜM F/§8, 2026-12-14): GİRİŞ karar kaynağı etiketi.
-        # "legacy" (varsayılan; mevcut quality hattı) | "v2" (ACADEMIC V2
-        # weights artefaktı yolu — canary_brain_runner CANARY_ENTRY_SOURCE
-        # env'iyle AYNI etiketi okur; iki taraf farklı arm edilemez).
-        # v2 arm iken _brain_tick kaynak guard'ı source/v2_model_version
-        # uyuşmayan adayı REDdeder (V2_SOURCE_MISMATCH) — legacy'ye geri
-        # düşüş YOK (fail-closed; hazırlık belgesi §8).
-        self.entry_source = entry_source
-        if self.entry_source not in ENTRY_SOURCES:
-            raise ValueError(f"bilinmeyen entry_source: {entry_source!r}")
-        # OPERATÖR TALİMATI 2026-12-15 §1: V2 çalışma modu — brain runner
-        # CANARY_V2_MODE env'iyle AYNI değeri okur. Deneysel mod yalnız v2
-        # arm'inde anlamlı; _brain_tick kaynak guard'ı mod etiketi
-        # uyuşmayan adayı da REDder (V2_SOURCE_MISMATCH — iki süreç farklı
-        # modda çalışamaz, fail-closed).
-        self.v2_mode = v2_mode
-        if self.v2_mode not in V2_MODES:
-            raise ValueError(f"bilinmeyen v2_mode: {v2_mode!r}")
-        if self.v2_mode != V2_MODE_WEIGHTED and \
-                self.entry_source != ENTRY_SOURCE_V2:
-            raise ValueError(
-                f"v2_mode={v2_mode!r} yalnız entry_source="
-                f"{ENTRY_SOURCE_V2!r} ile anlamlı")
+        # OPERATÖR KARARI 2026-12-23: "v2" (Academic V2) arşive kaldırıldı
+        # (archive/v2/) — validate_entry_source "v2" için bilinçli RED
+        # verir (legacy'ye sessiz geri düşüş YOK, fail-closed).
+        # canary_brain_runner CANARY_ENTRY_SOURCE env'iyle AYNI etiketi
+        # okur; iki taraf farklı arm edilemez.
+        self.entry_source = validate_entry_source(entry_source)
         self.brain_source = brain_source
         # GÖREV 2026-12-10 (P1, Aşama 5): 15m+1h+4h ÜÇLÜ ORTAK YÖN KURALI.
         # REQUIRED (varsayılan — üretim kurulumu): üç TF de aynı karar
@@ -1230,6 +1213,15 @@ class LiveCanary:
         self._set_state("unowned_order_seen", 1 if unowned_order else 0)
         self._set_state("last_unowned_order_check", now)
         self._set_state("reconciled_ts", now)
+        # HYP-031 hafta slotu geri dolgusu (2026-12-24): fix ÖNCESİ
+        # açılmış açık pozisyonların slotlarını yazar — aksi halde
+        # deploy sonrası ilk SL çıkışında eski churn geri dönerdi.
+        # Mutabakat kararı (ok/FLAGS) etkilemez; hata kayda girer.
+        try:
+            rec["hyp031_slot_backfill"] = \
+                self._hyp031_week_slot_backfill(now)
+        except Exception as e:
+            rec["hyp031_slot_backfill"] = {"n": 0, "error": str(e)}
         rec.update({"result": "OK" if ok else "FLAGS",
                     "unowned_positions": unowned_pos,
                     "unowned_orders": unowned_ord,
@@ -2291,6 +2283,29 @@ class LiveCanary:
                         "politika: aynı sembolde ikinci pozisyon yok, reversal "
                         "önce çıkışın flat doğrulamasını ister")
                     break
+        # G5 kapı entegrasyonu (opt-in, 2026-12-23): CANARY_G5_GATE=1 ise
+        # beş G5 bloklayıcısının (fencing/margin-call/operator/fee-funding)
+        # karar katmanı _entry_blockers'a bağlanır. Varsayılan KAPALI →
+        # mevcut davranış birebir korunur. Manifest yoksa fail-closed DENY.
+        if str(os.environ.get("CANARY_G5_GATE") or "0") == "1":
+            try:
+                import canary_g5_gate as _g5
+                _mraw = os.environ.get("CANARY_G5_MANIFEST")
+                _manifest = json.loads(_mraw) if _mraw else {}
+                _ev = {
+                    "fencing": {},
+                    "margin": {"open_state": bool(opens),
+                               "margin_call": False},
+                    "operator": {"now_ms": now_ms, "last_response_ms": None,
+                                 "realized_loss_usdt": 0.0},
+                    "release": {},
+                    "fee_fund": {},
+                }
+                _d = _g5.evaluate_g5_entry_gate(_manifest, _ev)
+                if not _d.allow:
+                    reasons.append("G5_GATE_DENY: " + "; ".join(_d.reasons))
+            except Exception as _e:  # fail-closed
+                reasons.append(f"G5_GATE_ERROR: {type(_e).__name__}")
         return reasons
 
     def _sizing(self, symbol, ref_px, notional=CANARY_NOTIONAL):
@@ -3918,11 +3933,23 @@ class LiveCanary:
             # mevcut emir YAŞIYOR — yenisini ÜRETME. Kaydı borsa
             # gerçekliğinden tazele (atomik tek yazım) ve doğrulamayı
             # devral (trigger uyuşmazlığı/sözleşme kontrolü orada).
+            # P0 2026-12-18 (bağımsız inceleme P1-1): cid'yi live_positions'a
+            # DA yaz — bu yol cid'siz çağrıldığında (PENDING+cid=NULL retry
+            # dalı, DB cid kaybı) cid YAZILMADAN kalırsa sonraki tur
+            # P_VERIFIED+cid=None → open_algo_orders'ta None eşleşmez →
+            # _recover_lost_protection(None) → skip-existing → VERIFIED
+            # ... PENDING↔VERIFIED sonsuz salınımı, latch hiç açılmaz
+            # (pos13 ölü kilidi sınıfının komşu durumda yeniden doğuşu).
             self._upsert_order(cid, "PROTECTION", symbol, "NEW",
                                pos_id=pos_id,
                                exchange_id=str(existing.get("algoId")
                                                or ""),
-                               result=existing)
+                               result=existing,
+                               params=self._skip_existing_params(
+                                   pos, side, existing, qty, budget,
+                                   pos["entry_comm"], est_exit_comm,
+                                   funding, tick))
+            self._update_live_pos(pos_id, protection_client_id=cid)
             self.rm._event(
                 "PROTECTION_PLACE_SKIPPED_EXISTING",
                 json.dumps({"pos_id": pos_id, "symbol": symbol, "cid": cid,
@@ -4006,6 +4033,37 @@ class LiveCanary:
         return {"status": P_VERIFIED if verified else P_PENDING,
                 "trigger_price": stop, "client_id": cid,
                 "stop_budget": budget, "verified": verified}
+
+    def _skip_existing_params(self, pos, side, existing, qty, budget,
+                              entry_comm, est_exit_comm, funding, tick):
+        """P0 2026-12-18 (inceleme P1-1 sert varyantı): skip-existing
+        yolunda live_orders satırı yoksa/params'sızsa doğrulama
+        no_recorded_trigger ile KALICI PENDING üretiyordu. Params'ı
+        YERLEŞİM BAĞLAMINDAN (pozisyon + borsa kaydı) yeniden inşa et:
+        trigger borsa kaydından (K1: borsa SL otoritesi), sözleşme
+        bağlamı (stopBudget/entryComm/estExitComm/tickSize) pozisyon
+        gerçekliğinden. Alan-birebir + stop-sözleşme kontrolleri
+        değişmez; yalnızca 'bizim gönderdiğimiz fiyat' kanıtı bu
+        senaryoda zaten YOK (kayıt silinmiş) — sözleşme kontrolü
+        asıl korumadır ve borsa trigger'ıyla yeniden sınanır."""
+        try:
+            trig = float(existing.get("triggerPrice")
+                         or existing.get("stopPrice") or 0)
+        except (TypeError, ValueError):
+            trig = 0
+        return {
+            "type": "STOP_MARKET", "side": side,
+            "triggerPrice": trig,
+            "workingType": "MARK_PRICE",
+            "closePosition": True,
+            "contractQty": qty,
+            "stopBudget": budget,
+            "entryComm": entry_comm,
+            "estExitComm": est_exit_comm,
+            "fundingAtPlace": funding,
+            "tickSize": tick,
+            "triggerPriceSource": "skip_existing_exchange_record",
+        }
 
     def _verify_protection_order(self, pos_id, cid):
         """Koruma emrinin borsada GERÇEKTEN açık ve doğru olduğunu doğrula
@@ -6171,6 +6229,14 @@ class LiveCanary:
                     "EXIT_PROGRESS_ERROR", "risk_tick.progress_exit", e,
                     symbol=pos["symbol"], pos_id=pos["pos_id"],
                     note="bu pozisyonun çıkışı sonraki tick yeniden denenir")
+        # 6.3) HYP-031 arm'i: holding_H (168h) tutma çıkışı (prereg
+        # holding_H=168h; haftalık kesitsel momentum sözleşmesinin ÇIKIŞ
+        # kuralı — bakım: giriş kaynağı arm'ine özgü).
+        if self.entry_source == ENTRY_SOURCE_HYP031:
+            try:
+                self._hyp031_holding_exits(now)
+            except Exception as e:
+                cyc["hyp031_hold_exit_error"] = f"{type(e).__name__}: {e}"
         # 6.4) GÖREV 2026-11-28 recovery: commit sonrası koruma temizliği
         # KALAN İŞLERİ (CLOSED + P_CLEANUP) — her tick idempotent taranır;
         # Binance erişilemezse pending KALIR, sonraki tick yeniden dener.
@@ -6360,6 +6426,64 @@ class LiveCanary:
             if lp is None:
                 return False       # satır yok → doğrulanamaz (eksik)
         cid = lp.get("protection_client_id")
+        if lp["protection_status"] == P_PENDING and not cid:
+            # P0 2026-12-18 — SOON pos13 vakası: yerleşim guard'ı
+            # query_algo_order -2013 (NO_SUCH_ORDER) hatasıyla karşılaşmış,
+            # eski is_unknown_order eşlemesi bunu tanımadığından
+            # "mevcut algo sorgulanamadı (fail-closed)" P_PENDING'sine
+            # düşmüş ama cid YAZILMAMIŞTIR (cid yalnız POST başarısında
+            # yazılır). cid'siz PENDING için kurtarma yolu YOKTU:
+            # _recover_lost_protection cid ister, aşağıdaki PENDING dalı
+            # da cid'siz atlanır → pozisyon ömür boyu doğrulanamaz,
+            # protection_unverifiable global latch TÜM girişleri bloklar
+            # (VPS kanıtı: 12-17 18:50Z'den beri). Onarım: cid'siz PENDING
+            # = yerleşimin borsaya hiç başarılı kancası yok → yeniden
+            # yerleştir (_place_protection imzalı GET korumasıyla girer —
+            # borsada yaşayan bir algo bulunursa mükerrer stop ÜRETİLMEZ).
+            # Bu tur yine doğrulanmış SAYILMAZ (fail-closed dönüş
+            # sözleşmesi korunur); doğrulama sonraki turda cid üzerinden
+            # normal akışla yapılır.
+            res = self._place_protection(pos["pos_id"], now)
+            # P0 2026-12-18 (inceleme P1-1): POST ve skip-existing yolları
+            # client_id döndürür — cid'yi BURADA da yaz (savunma ikinci
+            # katman: skip-existing kök yazımı + bu yazım).
+            if not hasattr(self, "_prot_no_cid_fails"):
+                self._prot_no_cid_fails = {}
+            rcid = res.get("client_id")
+            n_fail = None
+            if rcid:
+                self._update_live_pos(pos["pos_id"],
+                                      protection_client_id=rcid)
+                self._prot_no_cid_fails.pop(pos["pos_id"], None)
+            else:
+                # P2-2 (inceleme): kalıcı hatada sınırsız sessiz retry
+                # YOK — ardışık başarısızlık sayacı; her 20. denemede
+                # görünür PROTECTION_RETRY_EXHAUSTED alarmı (retry DEVAM
+                # EDER — koruma eksikken denemeyi bırakmak güvenli değil;
+                # −5 SAFE_EXIT bağımsız korumayı sürdürür).
+                n_fail = 1 + self._prot_no_cid_fails.get(pos["pos_id"], 0)
+                self._prot_no_cid_fails[pos["pos_id"]] = n_fail
+                if n_fail % 20 == 0:
+                    self.rm._event(
+                        "PROTECTION_RETRY_EXHAUSTED",
+                        json.dumps({"pos_id": pos["pos_id"],
+                                    "symbol": pos["symbol"],
+                                    "attempts": n_fail,
+                                    "note": "cid'siz koruma retry'i 20'nin "
+                                            "katında hâlâ başarısız — "
+                                            "operatör müdahalesi"})[:400])
+            self.rm._event(
+                "PROTECTION_RETRY_NO_CID",
+                json.dumps({"pos_id": pos["pos_id"],
+                            "symbol": pos["symbol"],
+                            "cid": rcid,
+                            "status": res.get("status"),
+                            "attempt": n_fail,
+                            "note": res.get("note", "")})[:400])
+            if res.get("status") == P_FAILED:
+                self.initiate_risk_exit(pos["pos_id"],
+                                        "PROTECTION_LOST")
+            return False
         if lp["protection_status"] == P_PENDING and cid:
             o = self._order_row(cid)
             if o and o["status"] == O_REJECTED:
@@ -6715,22 +6839,84 @@ class LiveCanary:
                 -(score if isinstance(score, (int, float)) else 0.0),
                 dec.decision_id)
 
-    # P0 ULTRA (BÖLÜM F/§11 T5, 2026-12-14): V2 modu sıralama anahtarı —
-    # birincil ölçüt v2_composite_z (brain runner _global_ranking_key V2
-    # varyantıyla HİZALI: araştırma kompozit skoru önceliklidir; kalite
-    # ölçütü expected_net ikincil). Eksik metrik → demote (mevcut desen:
-    # eksik ölçütlü aday sessizce öne ÇIKARILMAZ, son sıraya alınır ve
-    # kayda geçer). Legacy anahtarın donmuş sözleşmesi DEĞİŞMEDİ.
     @staticmethod
-    def _brain_candidate_order_key_v2(dec):
-        exp = dec.expected_net_return_pct
-        z = ((dec.record or {}).get("v2_composite_z")
-             if isinstance(dec.record, dict) else None)
-        missing = (exp is None) or (z is None)
-        return (1 if missing else 0,
-                -(z if isinstance(z, (int, float)) else 0.0),
-                -(exp if isinstance(exp, (int, float)) else 0.0),
+    def _brain_candidate_order_key_hyp031(dec):
+        """HYP-031 aday sıralaması — composite_z (signal_score) azalan;
+        eksik skor → sona + BRAIN_ORDER_DEMOTE. Legacy anahtarın donmuş
+        sözleşmesinden AYRI varyinganttır (V2 order_key_v2 deseni):
+        hyp031 kayıtlarında expected_net YOKTUR (uydurulmaz — kenar
+        iddiası kesitsel kompozittedir). Karar kimliği/idempotency
+        anahtarı (decision_id, brainsig:) DEĞİŞMEDİ."""
+        score = ((dec.record or {}).get("signal_score")
+                 if isinstance(dec.record, dict) else None)
+        return (1 if score is None else 0,
+                -(score if isinstance(score, (int, float)) else 0.0),
                 dec.decision_id)
+
+    # HYP-031 HAFTA SLOTU (2026-12-24 mimari düzeltme — churn kapanışı):
+    # kesitsel faktörler T_R çapa barında DONAR; aynı haftanın her 4h
+    # döngüsü AYNI kartil adaylarını YENİ decision_id ile üretir (kimlik
+    # karar barına bağlıdır — brainsig dedup'u KARAR-başınadır, hafta-
+    # boyu DEĞİL). Donmuş sinyal + risk katmanı çıkışlarının (SL /
+    # holding 168h) birleşimi churn döngüsü açardı: hafta içinde SL ile
+    # çıkan sembol donmuş kartilde kaldığı sürece her döngüde YENİDEN
+    # girerdi (ücret spirali; prereg'in haftalık tutma sözleşmesine
+    # aykırı). Düzeltme: sembol-başına HAFTALIK giriş slotu — emir
+    # GÖNDERİLEN (FILLED/SUBMITTED/UNKNOWN) sembolün hafta slotu tükenir;
+    # hafta değişince yeni slot (doğal rotasyon). Engellenen/bütçe-
+    # harcanan aday slot TÜKETMEZ (sonraki döngüler kartili sırayla
+    # doldurur). Bilinçli eşleme (belgeli): prereg holding_H=168h üretimde
+    # holding çıkışı + risk katmanıdır; slot yalnız YENİDEN GİRİŞİ o
+    # hafta boyunca kilitler — çıkış katmanına DOKUNMAZ.
+    @staticmethod
+    def _hyp031_week_slot_key(week, symbol):
+        """Hafta slotu anahtarı — (hafta, sembol). Yön KASITLI dahil
+        DEĞİL: kartil bacağı sembol-başına haftada TEKdir; tükenen slot
+        o hafta HER İKİ yönü de kilitler (donmuş kesitte yön değişimi
+        spec dışıdır — long→SL→short churn'i de kapanır)."""
+        return f"hyp031slot:{week}:{symbol}"
+
+    def _hyp031_week_slot_consumed(self, week, symbol):
+        """Slot tükeniş kontrolü (live_state — restart'a dayanıklı;
+        brainsig yaşam döngüsüyle AYNI depo)."""
+        return self._get_state(
+            self._hyp031_week_slot_key(week, symbol)) is not None
+
+    def _hyp031_week_slot_consume(self, week, symbol, now_ms,
+                                  decision_id):
+        """Slot tüketimi — yalnız İLERLEME noktasında çağrılır (emir
+        gönderildi: FILLED/SUBMITTED/UNKNOWN; döngü bütçe koşuluyla
+        birebir). Değer provenance taşır (decision_id@ts)."""
+        with self._lock:
+            self._set_state(self._hyp031_week_slot_key(week, symbol),
+                            f"{decision_id}@{int(now_ms)}")
+
+    def _hyp031_week_slot_backfill(self, now_ms):
+        """Geri dolgu — slot düzeltmesinden ÖNCE açılmış pozisyonlar.
+        Açık pozisyon = o sembol o hafta ZATEN girmiş demektir (fikir
+        birliği: slot yalnız yeniden girişi kilitler); ama fix öncesi
+        girişlerin slot kaydı yoktur → deploy/restart sonrası ilk SL
+        çıkışında eski churn dönerdi. Mutabakat ucu her açık pozisyonun
+        entry_ts haftasına (henüz yoksa) slot yazar — idempotent,
+        legacy (hyp031 olmayan) modda no-op, değer provenance olarak
+        startup:{pos_id} taşır. İstisna YUTULMAZ (mutabakat bozulmasın);
+        hata kayda girer."""
+        if self.entry_source != ENTRY_SOURCE_HYP031:
+            return {"n": 0, "error": None}
+        written, err = [], None
+        try:
+            for pos in self.rm.open_positions():
+                st, wk, _ = resolve_week(int(pos["entry_ts"]))
+                if (st == HYP031_STATUS_OK
+                        and not self._hyp031_week_slot_consumed(
+                            wk, pos["symbol"])):
+                    self._hyp031_week_slot_consume(
+                        wk, pos["symbol"], now_ms,
+                        f"startup:{pos['pos_id']}")
+                    written.append({"symbol": pos["symbol"], "week": wk})
+        except Exception as e:  # bilinçli: mutabakat akışı korunur
+            err = str(e)
+        return {"n": len(written), "written": written, "error": err}
 
     def _brain_tick(self, now_ms, decision_cycle_id=None,
                     decision_cutoff=None):
@@ -6757,80 +6943,109 @@ class LiveCanary:
             # beyin kararındadır; burada sinyal İCAT EDİLMEZ)
             self._log("live_orders.jsonl", tick)
             return out
-        # P0 ULTRA (BÖLÜM F/§8, 2026-12-14): V2 kaynak guard'ı —
-        # entry_source=v2 arm iken kaydı "v2" kaynaklı OLMAYAN (legacy
-        # quality hattı) VEYA v2_model_version beklentiyle uyuşmayan aday
-        # emir zincirine ALINMAZ (fail-closed). RETRYABLE_BLOCK: bekleme
-        # penceresi içinde doğru kaynaklı yeni döngü yeniden değerlendirilir
-        # (yeni sinyal yeni bardadır). Bu katman, legacy ENTRY motorunun
-        # yanlışlıkla yeniden karar kaynağı olmasını önleyen TEK kod
-        # seviyesi savunmadır (monitor §8.2 entry:v2_source denetler).
-        v2_mismatched = []
-        if self.entry_source == ENTRY_SOURCE_V2:
-            # OPERATÖR TALİMATI 2026-12-15 §1: mod etiketi de doğrulanır —
-            # deneysel arm'de yalnız V2_UNWEIGHTED_EXPERIMENTAL etiketli,
-            # weighted arm'de yalnız etiketsiz (mod=None) v2 kaydı kabul.
-            # İki mod karışamaz; farklı modda üretilmiş aday REDdeder.
-            _exp_mode_tag = (V2_EXPERIMENTAL_TAG
-                             if self.v2_mode != V2_MODE_WEIGHTED else None)
+        # GENELLEŞTİRİLMİŞ kaynak guard'ı (V2 T4 deseni, HYP-031
+        # 2026-12-24): legacy DIŞI giriş kaynağı arm'indeyken kaydı AYNI
+        # etiketi taşımayan aday emir zincirine ALINMAZ (fail-closed). İki
+        # süreç (brain runner + canary_live) AYNI CANARY_ENTRY_SOURCE'u
+        # okur; uyuşmazlık = yanlış yapılandırma → RETRYABLE_BLOCK
+        # (bekleme penceresi içinde doğru kaynaklı yeni döngü yeniden
+        # değerlendirilir — yeni sinyal yeni bardadır). Bu katman, legacy
+        # ENTRY motorunun yanlışlıkla karar kaynağı olmasını önleyen TEK
+        # kod seviyesi savunmadır. "v2" kurulumda reddedilir
+        # (validate_entry_source) — burada ayrıca ele alınmaz.
+        if self.entry_source != ENTRY_SOURCE_LEGACY:
             _src_ok = []
+            _mismatched = []
             for d in fresh["candidates"]:
                 r = d.record if isinstance(d.record, dict) else {}
-                if r.get("source") == ENTRY_SOURCE_V2 and \
-                        r.get("v2_model_version") == V2_MODEL_VERSION and \
-                        r.get("v2_mode") == _exp_mode_tag:
+                if r.get("source") == self.entry_source:
                     _src_ok.append(d)
                     continue
                 # yarış-güvenli RETRYABLE_BLOCK (tüketilmiş kararı EZMEZ —
                 # _brain_retryable_block sözleşmesi; bkz. 2026-12-11 P0)
                 _wrote = self._brain_retryable_block(d.decision_id, now_ms)
-                v2_mismatched.append({
+                _mismatched.append({
                     "decision_id": d.decision_id, "symbol": d.symbol,
                     "direction": d.direction,
                     "record_source": r.get("source"),
-                    "record_v2_model_version": r.get("v2_model_version"),
-                    "record_v2_mode": r.get("v2_mode"),
                     "already_consumed": not _wrote})
                 self._log("live_orders.jsonl", {
-                    "t": now_ms, "kind": "V2_SOURCE_MISMATCH",
+                    "t": now_ms, "kind": "ENTRY_SOURCE_MISMATCH",
                     "decision_id": d.decision_id, "symbol": d.symbol,
                     "direction": d.direction,
                     "record_source": r.get("source"),
-                    "record_v2_model_version": r.get("v2_model_version"),
-                    "expected_v2_model_version": V2_MODEL_VERSION,
-                    "record_v2_mode": r.get("v2_mode"),
-                    "expected_v2_mode": _exp_mode_tag,
+                    "expected_entry_source": self.entry_source,
                     "action": ("RETRYABLE_BLOCK" if _wrote
                                else "ALREADY_CONSUMED_NO_REWRITE"),
-                    "note": "entry_source=v2 arm iken kaynak/v2 surumu "
-                            "uyusmayan aday emir zincirine alinmaz "
+                    "note": "entry_source arm'i ile aday kaynağı "
+                            "uyusmuyor — emir zincirine alinmaz "
                             "(legacy'ye geri dusus YOK)"})
                 self.rm._event(
-                    "V2_SOURCE_MISMATCH",
+                    "ENTRY_SOURCE_MISMATCH",
                     f"{d.symbol} aday kaynak uyusmazligi "
                     f"({d.decision_id}) — RETRYABLE_BLOCK")
             fresh["candidates"] = _src_ok
-        tick["v2_source_mismatched"] = v2_mismatched
+            tick["entry_source_mismatched"] = _mismatched
         # deterministik sıra: kalite ölçütleri (eksik metrik → sonda) —
         # sabit Top-N YOK, bütün adaylar değerlendirilir; sınırı risk
         # kapısı koyar (bkz. _brain_candidate_order_key). Eksik metrikli
         # aday sessizce öne ÇIKARILMAZ: demote kaydı + son sıra.
-        # BÖLÜM F: v2 arm iken sıralama ölçütü v2_composite_z'dir (V2
-        # varyantı; legacy anahtar sözleşmesi donmuş — değişmedi).
-        _order_key = (self._brain_candidate_order_key_v2
-                      if self.entry_source == ENTRY_SOURCE_V2
-                      else self._brain_candidate_order_key)
+        # HYP-031 arm'inde sıralama composite_z (signal_score) üzerindedir
+        # (kayıtta expected_net YOKTUR — uydurulmaz; V2 varyant deseni).
+        _hyp031_arm = self.entry_source == ENTRY_SOURCE_HYP031
+        _order_key = (self._brain_candidate_order_key_hyp031
+                      if _hyp031_arm else self._brain_candidate_order_key)
         ordered = sorted(fresh["candidates"], key=_order_key)
         demoted = [d.decision_id for d in ordered if _order_key(d)[0] == 1]
         if demoted:
             self._log("live_orders.jsonl", {
                 "t": now_ms, "kind": "BRAIN_ORDER_DEMOTE",
-                "reason": ("missing_expected_net_or_v2_composite_z"
-                           if self.entry_source == ENTRY_SOURCE_V2
+                "reason": ("missing_composite_z_signal_score" if _hyp031_arm
                            else "missing_expected_net_or_signal_score"),
                 "demoted_decision_ids": demoted,
                 "note": "eksik metrikli adaylar sıranın SONUNA alındı "
                         "(değerlendirildi, öncelik verilmedi)"})
+        # HYP-031 hafta slotu ön filtresi (churn kapanışı — bkz.
+        # _hyp031_week_slot_key): bu haftasında ZATEN emir gönderilmiş
+        # sembol emir zincirine ALINMAZ. Slot haftası KAYIT ts'sinden
+        # çözülür (değerlendirme anı DEĞİL — sinyalin haftası esastır;
+        # hafta değişince eski kaydın tazelik penceresi zaten dolar).
+        # Hafta çözülemezse (arşik/gelecekte-ts'li kayıt) filtre
+        # UYGULANMAZ — var olan kapılar kararlıdır, yeni engel icat
+        # edilmez. Atlanan aday RETRYABLE_BLOCK ile işaretlenir (kaynak-
+        # guard deseni: eşzamanlı değerlendirme yarışını kapatır; kalıcı
+        # ret semantiği YOK — hafta değişince yeni kayıt yeni karardır).
+        hyp031_slot_skipped = []
+        if _hyp031_arm:
+            _slot_ok = []
+            for d in ordered:
+                _sst, _swk, _ = resolve_week(d.ts)
+                if (_sst == HYP031_STATUS_OK
+                        and self._hyp031_week_slot_consumed(
+                            _swk, d.symbol)):
+                    _wrote = self._brain_retryable_block(d.decision_id,
+                                                         now_ms)
+                    hyp031_slot_skipped.append({
+                        "decision_id": d.decision_id, "symbol": d.symbol,
+                        "direction": d.direction, "week": _swk,
+                        "already_consumed": not _wrote})
+                    self._log("live_orders.jsonl", {
+                        "t": now_ms, "kind": "HYP031_WEEK_SLOT_SKIP",
+                        "decision_id": d.decision_id, "symbol": d.symbol,
+                        "direction": d.direction, "week": _swk,
+                        "action": ("RETRYABLE_BLOCK" if _wrote
+                                   else "ALREADY_CONSUMED_NO_REWRITE"),
+                        "note": "bu sembol bu HYP-031 haftasında zaten "
+                                "giris yapti — hafta sonuna dek yeniden "
+                                "girmez (haftalik tutma sozlesmesi)"})
+                    self.rm._event(
+                        "HYP031_WEEK_SLOT_SKIP",
+                        f"{d.symbol} hafta slotu tukenmis (week={_swk}, "
+                        f"{d.decision_id}) — yeniden giris yok")
+                    continue
+                _slot_ok.append(d)
+            ordered = _slot_ok
+            tick["hyp031_week_slot_skipped"] = hyp031_slot_skipped
         # AŞAMA 6 (§5) — beşli konsensüs ÖN FİLTRESİ: REQUIRED modda bu
         # döngünün kesitinde TF kapısını GEÇMEYEN aday emir zincirine
         # ALINMAZ (kalite sıralaması yalnız YÜRÜTÜLEBİLİR adaylar arasında
@@ -6887,6 +7102,15 @@ class LiveCanary:
                     or _res.startswith("ENTRY_UNKNOWN"):
                 _budget -= 1
                 _spent_by = dec.decision_id
+                # HYP-031 hafta slotu tüketimi — bütçe koşuluyla BİREBİR
+                # aynı ilerleme noktası (emir GÖNDERİLDİ). Hafta kayıt
+                # ts'sinden; çözülemezse slot YAZILMAZ (yeniden giriş
+                # kapısı açık kalır — asla yanlışlıkla kilitlenmez).
+                if _hyp031_arm:
+                    _cst, _cwk, _ = resolve_week(dec.ts)
+                    if _cst == HYP031_STATUS_OK:
+                        self._hyp031_week_slot_consume(
+                            _cwk, dec.symbol, now_ms, dec.decision_id)
         tick["entry_spent_by"] = _spent_by
         self._log("live_orders.jsonl", tick)
         return out
@@ -7686,6 +7910,36 @@ class LiveCanary:
             st["price_age_ms"] = now_ms - pmeta.get("ts", now_ms)
         decisions.append((symbol, d, px, bar_ot, None, close_px))
 
+    def _hyp031_holding_exits(self, now_ms):
+        """HYP-031 arm'i: holding_H (168h) tutma çıkışı (prereg holding_H).
+
+        Giriş kaynağı arm'ine özgü ÇIKIŞ kuralı — her açık pozisyon
+        entry_ts + HOLD_H*3600000'e ulaşınca reduce-only çıkışa alınır
+        (idempotent; initiate_risk_exit zaten sürüyorsa dokunmaz).
+        Çıkış zamanı birebir prereg holding_H'ye dayanır — uydurma eşik
+        YOK; haftalık rotasyonun doğal karşılığı: holding sonunda
+        pozisyon kapanır, sonraki haftanın kesiti yeniden değerlendirilir.
+        Risk katmanı (SL/SAFE_EXIT/HALT) bundan bağımsız sürer."""
+        hold_ms = _HYP031_HOLD_H * 3600000
+        for pos in self.rm.open_positions():
+            lp = self._live_pos_row(pos["pos_id"])
+            if lp and lp["exit_status"] not in (X_NONE, X_CONFIRMED):
+                continue          # çıkış akışı zaten sürüyor — dokunma
+            entry_ts = pos.get("entry_ts")
+            if entry_ts is None:
+                continue
+            elapsed = now_ms - int(entry_ts)
+            if elapsed < hold_ms:
+                continue
+            res = self.initiate_risk_exit(pos["pos_id"],
+                                          "HYP031_HOLDING_EXIT")
+            self._log("live_orders.jsonl", {
+                "t": now_ms, "kind": "HYP031_HOLDING_EXIT",
+                "pos_id": pos["pos_id"], "symbol": pos["symbol"],
+                "direction": pos["direction"], "elapsed_ms": elapsed,
+                "hold_ms": hold_ms, "result": res,
+                "reason": "prereg holding_H=168h doldu — reduce-only çıkış"})
+
     def _quality_target_exits(self, now_ms, states=None):
         """BLOK32 (yalnız QUALITY politika): hedef yön değiştiğinde (flip
         TÜKETİLDİ — kalite geçsin geçmesin; kalibrasyon semantiği: çıkış
@@ -7694,7 +7948,15 @@ class LiveCanary:
         borsada flat doğrulaması + koruma/defter mutabakatından SONRAki
         barlarda değerlendirilir (same-symbol kapısı bunu zorlar —
         rm pozisyonu yalnız flat-doğrulanmış kapanışta defterden düşer).
-        FLIP_ONLY'da çıkışlar olay tabanlı kalır (değişiklik YOK)."""
+        FLIP_ONLY'da çıkışlar olay tabanlı kalır (değişiklik YOK).
+
+        HYP-031 arm'i (2026-12-24): legacy H1 hedef-flip çıkışı GEÇERSİZ —
+        HYP-031 pozisyonlarının çıkışı kendi tutma sözleşmesidir
+        (holding_H=168h, _hyp031_holding_exits) + risk katmanı (SL/HALT).
+        Legacy motor yönü HYP-031 yönüyle çelişince yanlış erken çıkış
+        üretilmesin diye bu yol arm'de kapatılır."""
+        if self.entry_source == ENTRY_SOURCE_HYP031:
+            return
         for pos in self.rm.open_positions():
             sym = pos["symbol"]
             d = self.engine.direction(sym)

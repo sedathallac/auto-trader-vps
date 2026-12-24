@@ -1,0 +1,92 @@
+{
+ "schema": "candidate-basket/1",
+ "created_utc": "2026-12-23T11:21:03.174535+00:00",
+ "operator_decision": "2026-12-23: Adayları sepette topla, testlere devam et; tüm testler bittikten sonra en iyi adayla gerçek para botu şahlandırılacak",
+ "status": "ACTIVE — testlere açık sepet",
+ "candidates": [
+  {
+   "id": "HYP-031-mom-max-turn",
+   "name": "momentum + MAX + turnover kompoziti (z-score)",
+   "status": "LOCKED (TOP, forward waiver)",
+   "t": 3.3,
+   "trimmed_t": 4.0,
+   "net_bps_week": 164.4,
+   "P1": 70.6,
+   "P2": 280.3,
+   "fee_60bps": 124.4,
+   "prereg": "research/prereg_hyp031_mommax_turn_20261223.json (sha e884cae4)",
+   "forward": "AKTİF (forward_hyp006 verisi; forward_eval_hyp031.py)",
+   "note": "EN GÜÇLÜ — kilitli (sha e884cae4); forward bekleme operatörce kaldırıldı (in-sample kabulü)",
+   "sharpe": 1.49,
+   "dd_pct": -45.3,
+   "final_equity_255w": 29729.4,
+   "win_pct": 55.3,
+   "longest_loss_streak": 6,
+   "entry_timing_ok": true,
+   "liquidity_ok": true
+  },
+  {
+   "id": "HYP-032-atr-roc-pctb",
+   "name": "ATR+ROC+Bollinger %B kompoziti (yüksek vol + momentum + üst bant)",
+   "status": "LOCKED (forward waiver)",
+   "t": 2.81,
+   "net_bps_week": 154.7,
+   "P1": 121.4,
+   "P2": 195.8,
+   "prereg": "research/prereg_hyp032_atr_roc_pctb_20261223.json (sha 0bd8a4a4)",
+   "forward": "YOK",
+   "note": "İkinci aday — kilitlendi; forward bekleme operatörce kaldırıldı (in-sample kabulü)"
+  },
+  {
+   "id": "HYP-006-look336h168",
+   "name": "kesitsel momentum look336h h168",
+   "status": "LOCKED-FORWARD",
+   "t": 2.13,
+   "net_bps_week": 114.7,
+   "prereg": "research/prereg_hyp006_momentum_20261223.json (sha f8650a7c)",
+   "forward": "AKTİF (forward_hyp006, timer 6h)"
+  },
+  {
+   "id": "HYP-008b-volscaled",
+   "name": "vol-scaled momentum look168h h168",
+   "status": "LOCKED-FORWARD",
+   "t": 2.06,
+   "net_bps_week": 105.9,
+   "prereg": "research/prereg_hyp008b_volscaled_20261223.json (sha 17133225)",
+   "forward": "AKTİF"
+  },
+  {
+   "id": "HYP-029-blend",
+   "name": "HYP-006 + HYP-008b 50/50 blend",
+   "status": "CANDIDATE",
+   "sharpe": 1.09,
+   "dd_pct": -51.3,
+   "final": 8293.9,
+   "prereg": "YOK",
+   "forward": "YOK",
+   "note": "korelasyon 0.44; risk-ayarlı iyileşme"
+  }
+ ],
+ "next_tests": [
+  "HYP-031 beta-nötr/likidite/konsantrasyon/entry-timing/risk",
+  "HYP-032 aynı sağlamlık",
+  "HYP-031+032 korelasyon + blend",
+  "forward doğrulama (26 hafta)"
+ ],
+ "live_activation_gate": "En iyi aday seçilince: prereg kilidi + forward doğrulama (26h hafta) + G1-G8 kapıları + OPERATÖR YAZILI ONAYI. Şimdilik canlı emir YOK.",
+ "updated_utc": "2026-12-23T12:17:37.897165+00:00",
+ "ranking": [
+  "HYP-031-mom-max-turn (TOP, Sharpe 1.49)",
+  "HYP-032-atr-roc-pctb (SECOND, t=2.81)",
+  "HYP-006-look336h168 (kilitli+forward)",
+  "HYP-008b-volscaled (kilitli+forward)",
+  "HYP-029-blend (in-sample iyileşme)"
+ ],
+ "operator_decision_forward_waiver": {
+  "utc": "2026-12-23T12:03:36.329846+00:00",
+  "decision": "operatör: '26 hafta asla yok bunu atla diğerlerini tamamla' — FORWARD BEKLEME YOK",
+  "risk_record": "Bu, kanıtın IN-SAMPLE (2022-2026) kaldığı kabulüdür: forward doğrulama yapılmadan canlıya geçiş operatör kararıdır. Önceki prereg'lerin forward_only kuralı bu kararla operatörce askıya alındı.",
+  "binding": "canlı emir yine G1-G8 + operatör yazılı onayına bağlı (bu karar GO değil, bekleme kaldırma)"
+ },
+ "basket_state": "ALL LOCKED — 4 kilitli aday (HYP-031, HYP-032, HYP-006, HYP-008b) + 1 blend; forward bekleme kaldırıldı; canlı için G1-G8 + operatör yazılı GO"
+}

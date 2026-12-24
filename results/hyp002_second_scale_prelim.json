@@ -1,0 +1,297 @@
+{
+ "label": "EXPLORATORY",
+ "hypothesis": "HYP-002: saniye-ölçeği taker scalping — brüt hareket, (2×spread + 2×taker ücreti) maliyet duvarını geçebilir mi?",
+ "user_goal_declaration": "saniye saniye al-sat; komisyon sonrası kalan cent; 7/24 döngü (2026-12-23)",
+ "data": {
+  "recordings_root": "/home/reisfurkan/futures-research/canary-v2",
+  "sessions": [
+   "mdr-alpha",
+   "mdr-smoke",
+   "mdr-smoke2",
+   "mdr-smoke3",
+   "mdr-xasset"
+  ],
+  "schema": "canary-mdr-raw/2",
+  "note": "kayıt süresi ~10 dk/sembol; bu bir ÖN ölçümdür, prereg kilitlenmeden yapıldı (keşif beyanı)"
+ },
+ "cost_model": {
+  "taker_fee_bps_per_side_PROVISIONAL": 5.0,
+  "fee_source": "VIP0 USDT-M taker 0,05% — resmî sayfa JS-render olduğu için doğrulanamadı; hesap-specific kanıt GEREKLİ (B5)",
+  "fee_sensitivity_multiplier": 1.5,
+  "spread_source": "GERÇEK kayıtlı bookTicker üst-seviyesi"
+ },
+ "symbols": {
+  "BTCUSDT": {
+   "mdr-alpha": {
+    "spread": {
+     "n": 424448,
+     "spread_bps_median": 0.0218,
+     "spread_bps_mean": 0.0267,
+     "spread_bps_p90": 0.0218,
+     "spread_bps_p99": 0.1307,
+     "spread_bps_max": 4.0777,
+     "share_60usd_exceeds_top_of_book": 0.003793,
+     "median_top_ask_notional_usd": 114641.28
+    },
+    "round_trip_cost_bps": 10.0436,
+    "round_trip_cost_bps_fee_x1_5": 15.0436,
+    "round_trip_cost_usd_on_60": 0.0603,
+    "moves": {
+     "1s": {
+      "n": 580,
+      "move_bps_median": 0.0435,
+      "move_bps_mean": 0.4412,
+      "move_bps_p90": 1.2885,
+      "move_bps_p99": 2.7286,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -10.0001
+     },
+     "5s": {
+      "n": 577,
+      "move_bps_median": 1.2633,
+      "move_bps_mean": 1.5941,
+      "move_bps_p90": 3.619,
+      "move_bps_p99": 5.555,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -8.7803
+     },
+     "60s": {
+      "n": 523,
+      "move_bps_median": 4.555,
+      "move_bps_mean": 4.986,
+      "move_bps_p90": 9.4553,
+      "move_bps_p99": 15.4989,
+      "share_move_gt_cost": 0.072658,
+      "perfect_foresight_net_median_bps": -5.4886
+     }
+    }
+   },
+   "mdr-smoke3": {
+    "spread": {
+     "n": 36584,
+     "spread_bps_median": 0.0216,
+     "spread_bps_mean": 0.0251,
+     "spread_bps_p90": 0.0216,
+     "spread_bps_p99": 0.1081,
+     "spread_bps_max": 1.5774,
+     "share_60usd_exceeds_top_of_book": 0.000355,
+     "median_top_ask_notional_usd": 208541.8195
+    },
+    "round_trip_cost_bps": 10.0432,
+    "round_trip_cost_bps_fee_x1_5": 15.0432,
+    "round_trip_cost_usd_on_60": 0.0603,
+    "moves": {
+     "1s": {
+      "n": 82,
+      "move_bps_median": 0.0216,
+      "move_bps_mean": 0.307,
+      "move_bps_p90": 1.1107,
+      "move_bps_p99": 2.2865,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -10.0216
+     },
+     "5s": {
+      "n": 78,
+      "move_bps_median": 0.8644,
+      "move_bps_mean": 1.1058,
+      "move_bps_p90": 2.7457,
+      "move_bps_p99": 3.7382,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -9.1788
+     },
+     "60s": {
+      "n": 26,
+      "move_bps_median": 5.4028,
+      "move_bps_mean": 5.5527,
+      "move_bps_p90": 6.8738,
+      "move_bps_p99": 7.2407,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -4.6404
+     }
+    }
+   },
+   "mdr-xasset": {
+    "spread": {
+     "n": 365810,
+     "spread_bps_median": 0.0218,
+     "spread_bps_mean": 0.0253,
+     "spread_bps_p90": 0.0218,
+     "spread_bps_p99": 0.0872,
+     "spread_bps_max": 3.3354,
+     "share_60usd_exceeds_top_of_book": 0.002403,
+     "median_top_ask_notional_usd": 206656.7668
+    },
+    "round_trip_cost_bps": 10.0436,
+    "round_trip_cost_bps_fee_x1_5": 15.0436,
+    "round_trip_cost_usd_on_60": 0.0603,
+    "moves": {
+     "1s": {
+      "n": 583,
+      "move_bps_median": 0.0218,
+      "move_bps_mean": 0.2813,
+      "move_bps_p90": 1.0206,
+      "move_bps_p99": 2.2223,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -10.0218
+     },
+     "5s": {
+      "n": 579,
+      "move_bps_median": 0.8071,
+      "move_bps_mean": 1.0203,
+      "move_bps_p90": 2.3822,
+      "move_bps_p99": 4.6657,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -9.2365
+     },
+     "60s": {
+      "n": 524,
+      "move_bps_median": 2.4324,
+      "move_bps_mean": 3.787,
+      "move_bps_p90": 8.9167,
+      "move_bps_p99": 13.2022,
+      "share_move_gt_cost": 0.076336,
+      "perfect_foresight_net_median_bps": -7.6112
+     }
+    }
+   }
+  },
+  "BNBUSDT": {
+   "mdr-xasset": {
+    "spread": {
+     "n": 32761,
+     "spread_bps_median": 0.2236,
+     "spread_bps_mean": 0.2271,
+     "spread_bps_p90": 0.2237,
+     "spread_bps_p99": 0.447,
+     "spread_bps_max": 3.1297,
+     "share_60usd_exceeds_top_of_book": 0.042551,
+     "median_top_ask_notional_usd": 7150.7304
+    },
+    "round_trip_cost_bps": 10.4472,
+    "round_trip_cost_bps_fee_x1_5": 15.4472,
+    "round_trip_cost_usd_on_60": 0.0627,
+    "moves": {
+     "1s": {
+      "n": 228,
+      "move_bps_median": 0.2235,
+      "move_bps_mean": 0.3187,
+      "move_bps_p90": 0.8943,
+      "move_bps_p99": 1.7285,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -10.2237
+     },
+     "5s": {
+      "n": 218,
+      "move_bps_median": 0.6711,
+      "move_bps_mean": 0.8943,
+      "move_bps_p90": 2.0125,
+      "move_bps_p99": 2.9072,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -9.7761
+     },
+     "60s": {
+      "n": 207,
+      "move_bps_median": 2.4598,
+      "move_bps_mean": 3.1688,
+      "move_bps_p90": 6.4827,
+      "move_bps_p99": 9.148,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -7.9874
+     }
+    }
+   }
+  },
+  "ETHUSDT": {
+   "mdr-xasset": {
+    "spread": {
+     "n": 222601,
+     "spread_bps_median": 0.0659,
+     "spread_bps_mean": 0.0681,
+     "spread_bps_p90": 0.0659,
+     "spread_bps_p99": 0.1317,
+     "spread_bps_max": 1.7778,
+     "share_60usd_exceeds_top_of_book": 0.013589,
+     "median_top_ask_notional_usd": 146901.6595
+    },
+    "round_trip_cost_bps": 10.1318,
+    "round_trip_cost_bps_fee_x1_5": 15.1318,
+    "round_trip_cost_usd_on_60": 0.0608,
+    "moves": {
+     "1s": {
+      "n": 573,
+      "move_bps_median": 0.0659,
+      "move_bps_mean": 0.3632,
+      "move_bps_p90": 1.1852,
+      "move_bps_p99": 2.4559,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -10.0659
+     },
+     "5s": {
+      "n": 570,
+      "move_bps_median": 0.9871,
+      "move_bps_mean": 1.1468,
+      "move_bps_p90": 2.5035,
+      "move_bps_p99": 3.9702,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -9.1447
+     },
+     "60s": {
+      "n": 515,
+      "move_bps_median": 2.568,
+      "move_bps_mean": 3.3494,
+      "move_bps_p90": 7.6428,
+      "move_bps_p99": 10.6598,
+      "share_move_gt_cost": 0.034951,
+      "perfect_foresight_net_median_bps": -7.5638
+     }
+    }
+   }
+  },
+  "SOLUSDT": {
+   "mdr-xasset": {
+    "spread": {
+     "n": 60636,
+     "spread_bps_median": 1.6893,
+     "spread_bps_mean": 1.69,
+     "spread_bps_p90": 1.6902,
+     "spread_bps_p99": 1.6908,
+     "spread_bps_max": 3.3812,
+     "share_60usd_exceeds_top_of_book": 1.6e-05,
+     "median_top_ask_notional_usd": 104476.9638
+    },
+    "round_trip_cost_bps": 13.3786,
+    "round_trip_cost_bps_fee_x1_5": 18.3786,
+    "round_trip_cost_usd_on_60": 0.0803,
+    "moves": {
+     "1s": {
+      "n": 503,
+      "move_bps_median": 0.0,
+      "move_bps_mean": 0.7322,
+      "move_bps_p90": 1.6898,
+      "move_bps_p99": 3.3795,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -13.3786
+     },
+     "5s": {
+      "n": 499,
+      "move_bps_median": 1.6889,
+      "move_bps_mean": 1.29,
+      "move_bps_p90": 3.3789,
+      "move_bps_p99": 5.0701,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -11.6897
+     },
+     "60s": {
+      "n": 458,
+      "move_bps_median": 1.6898,
+      "move_bps_mean": 2.8034,
+      "move_bps_p90": 6.7594,
+      "move_bps_p99": 10.1454,
+      "share_move_gt_cost": 0.0,
+      "perfect_foresight_net_median_bps": -11.6888
+     }
+    }
+   }
+  }
+ }
+}

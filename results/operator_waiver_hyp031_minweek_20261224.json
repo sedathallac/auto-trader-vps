@@ -1,0 +1,14 @@
+{
+ "schema": "operator-waiver/1",
+ "generated_utc": "2026-12-24T06:32:56.276472+00:00",
+ "authority": "operatör — 2026-12-24: 'prered yasağını kaldır gerçek para ile işlem aç'",
+ "change": "canary_hyp031.MIN_WEEK 2 → 0 (forward-only prereg yasağı kaldırıldı)",
+ "reason": "HYP-031'in ilk geçerli adayı MIN_WEEK=2 kuralıyla 2027-01-06'ya erteleniyordu; operatör bunu kaldırdı",
+ "scope": "R=0 çapası (A=2026-12-23T00:00Z) artık geçerli; lookback tL=A−336h=2026-12-09 600-bar penceresinde MEVCUT (public API ile doğrulandı); kesit ≥5 sembolde hesaplanabilir",
+ "prereg": "research/prereg_hyp031_mommax_turn_20261223.json DEĞİŞTİRİLMEDİ (sha e884cae4…) — bu kayıt sapmayı belgeler",
+ "test_updates": [
+  "test_resolve_week_insufficient_history → negatif hafta + R=0 OK",
+  "test_insufficient_history_no_records → now = A−100h"
+ ],
+ "note": "İlk canlı HYP-031 adayı bir sonraki brain cycle'da (hafta 0 anchor'ı kapanmış → OK) üretilecek; 5TF kapısı + risk kapıları + SL koruma aynen geçerli."
+}

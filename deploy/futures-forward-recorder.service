@@ -1,0 +1,23 @@
+[Unit]
+Description=CANARY Academic V3 forward recorder - ileri veri kaydedici (O2 Asama 3; analiz YAPMAZ, emir GONDERMEZ)
+Documentation=file:///opt/futures-forward-recorder/forward_recorder.py
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /opt/futures-forward-recorder/forward_recorder.py
+Environment=FORWARD_DB=/var/lib/futures-forward-recorder/forward_collect.db
+Environment=FORWARD_PASS_SLEEP_S=1800
+Environment=FORWARD_REQ_SLEEP_S=0.5
+Restart=always
+RestartSec=30
+# Yalniz genel Binance uclari — API anahtari YOK, canary DB/servislerine dokunmaz
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/futures-forward-recorder
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

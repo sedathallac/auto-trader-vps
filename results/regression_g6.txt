@@ -1,0 +1,15 @@
+BÖLÜM 6.3 — Tam regresyon (kabul kriteri)
+Komut: python3 -m pytest tests/ -q
+Koşum (UTC): 2026-12-23; süre 861,88 sn (0:14:21)
+Kapsam: tests/ dizininin tamamı — izlenen (git-tracked) 188 dosyanın
+yanı sıra diskte bulunan takipsiz test_market_data_recorder_*.py
+dosyaları dahil (kapsam gerekçesi: aynı dizinde, aynı pytest
+toplamasıyla toplanırlar; ayrık bırakmak yanlış "passed" sayısı
+verirdi).
+Sonuç: 2636 passed, 118 skipped, 1 xfailed, 12 warnings,
+33 subtests passed
+Çıkış kodu: 0
+Kayıt: /tmp/regression_g6_tail.txt (koşum çıktısı; oturum sonrası
+silinir — kalıcı kanıt bu dosyadaki özet satırı ve commit hash'idir)
+Silinen/gevşetilen/atlanan mevcut test: 0 (değişiklik yapılmadı;
+yalnızca koşuldu)

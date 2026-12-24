@@ -1,0 +1,10 @@
+{
+ "schema": "prereg-lock/1",
+ "task_id": "CANARY-V2-HYP006-MOMENTUM-20261223",
+ "prereg_path": "research/prereg_hyp006_momentum_20261223.json",
+ "prereg_sha256": "f8650a7cbb426d5412b23506fa0808da835f720498cd3612b900e2ad7a3aa2b4",
+ "locked_utc": "2026-12-23T06:17:37Z",
+ "approved_by": "operatör — 2026-12-23 mesajı: 'onay'",
+ "approval_scope": "HYP-006 prereg kilidi + forward veri toplama başlatma (canlı emir YOK)",
+ "rule": "Kilit sonrası ızgara/eşik/bölme/endpoint DEĞİŞTİRİLEMEZ. Forward pencere 2026-12-23T00:00Z'den itibaren. Holdout yalnız bir kez, yalnız kilitli konfigürasyonla."
+}

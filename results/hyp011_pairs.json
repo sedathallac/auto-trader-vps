@@ -1,0 +1,17 @@
+{
+ "schema": "hyp011-pairs/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T07:28:50.819113+00:00",
+ "task": "HYP-011 — pairs trading (log-spread mean-reversion, z>1.5, fee=20)",
+ "pairs_tested": 9,
+ "combos": 18,
+ "best": {
+  "pair": "ETHUSDT-BNBUSDT",
+  "look": 168,
+  "h": 168,
+  "n": 26,
+  "net": 228.6,
+  "t": 1.87
+ },
+ "verdict": "ZAYIF — en iyi t=1.87 (n=26), 18 kombinasyon çoklu test → anlamsız. Pairs ÖLÜ."
+}

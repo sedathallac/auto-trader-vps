@@ -1,0 +1,23 @@
+{
+ "schema": "g1-api-permissions/1",
+ "generated_utc": "2026-12-23T04:34:07.895771+00:00",
+ "source": "Binance /sapi/v1/account/apiRestrictions (VPS canary.env anahtarı, read-only)",
+ "response": {
+  "enableReading": true,
+  "enableFutures": true,
+  "enableSpotAndMarginTrading": false,
+  "enableMargin": false,
+  "enablePortfolioMarginTrading": false,
+  "enableWithdrawals": false,
+  "ipRestrict": true,
+  "permitsUniversalTransfer": false
+ },
+ "margin_account_probe": {
+  "tradeEnabled": true,
+  "borrowEnabled": true,
+  "marginLevel": "999",
+  "totalNetAssetOfBtc": "0",
+  "note": "margin hesabi acik gorunur ama API anahtari enableMargin=false -> bu key ile spot/margin emir YOK"
+ },
+ "implication": "HYP-003 delta-notr funding carry (spot bacagi) BU API ANAHTARIYLA UYGULANAMAZ. Yalniz USD-M vadeli erisilebilir (perp + ceyreklik)."
+}

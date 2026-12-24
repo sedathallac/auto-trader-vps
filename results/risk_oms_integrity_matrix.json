@@ -1,0 +1,36 @@
+{
+ "schema": "risk-oms-integrity-matrix/1",
+ "generated_utc": "2026-12-23T00:00:00Z",
+ "task": "CANARY V2 gerçek para hazırlık planı — BÖLÜM 4 (4.1-4.6)",
+ "spec_source": "spec/inputs/SOURCE_2.10_IMMUTABLE.md §12.6 (satır 897-912), §3.7 (satır 325+), §12.7, §13.2-13.5",
+ "section_12_6_matrix": [
+  {"row": "Recorder gap/queue overflow", "new_entry": "Disabled", "existing": "Exchange-side protection; degraded policy", "test_status": "KISMİ", "evidence": ["tests/test_blok28_1_outage.py:46-203 (outage→giriş durur, 424s fail-closed, recovery reconcile-öncesi)", "tests/test_live_chain_gap_20261207.py", "tests/test_blok25_resilience.py TestDataQuality"], "gap": "kayıt-tarafı QUEUE_BACKPRESSURE testleri tests/test_market_data_recorder_*.py'de (takipsiz dosyalar, bu worktree'nin izlenen test setinde değil)"},
+  {"row": "Book unsynchronized", "new_entry": "Disabled symbol", "existing": "Protective/exit only after fresh quote", "test_status": "VAR", "evidence": ["tests/test_blok25_fg_stale.py (bayat anlık görüntü savunması)", "tests/test_intrabar_stop_20261205.py:239-268 (mark yoksa fallback / bayrak kapalı legacy)", "tests/test_blok28_1_risk_exit.py:183 (mark stale → çıkış da giriş de YOK)"], "gap": null},
+  {"row": "Clock drift / recvWindow risk", "new_entry": "Disabled", "existing": "reduce-only ayrı saat kontrolü", "test_status": "VAR", "evidence": ["tests/test_stop_integrity_5_4_20261204.py (saat/recvWindow sözleşmesi)", "tests/test_blok27_5_timestamp_integrity.py"], "gap": null},
+  {"row": "Private stream disconnected", "new_entry": "Disabled account", "existing": "REST/WS reconciliation; no blind actions", "test_status": "VAR", "evidence": ["tests/test_canary_account_uds.py:392 (listenKeyExpired)", "tests/test_feed_recovery_full_reconcile_20261210.py (tam kurtarma mutabakatı)", "tests/test_canary_account_reconcile.py:90-95 (UDS yok → PENDING, körlük yok)", "tests/test_blok28_1_outage.py:64 (blind exit/cancel YOK)"], "gap": null},
+  {"row": "Unknown order/cancel/amend", "new_entry": "Disabled symbol/account", "existing": "Reconcile; identity-proof'lu close", "test_status": "VAR", "evidence": ["tests/test_c1_order_ids.py:49 (-2013)", "tests/test_inc12_integration.py:103", "tests/test_algo_filled_verification_20261128.py:97", "tests/test_actual_orderid_cas_20261128.py", "tests/test_blok28_1_risk_exit.py:110 (unknown → sorguyla çöz, kör repost YOK)"], "gap": null},
+  {"row": "Fee/funding unknown", "new_entry": "Disabled affected symbol", "existing": "conservative reserve", "test_status": "YOK", "evidence": [], "gap": "üretimde 'fee/funding bilinmiyor → sembol devre dışı + muhafazakâr rezerv' politikasının DEDİKE testi BULUNAMADI; funding UNKNOWN≠0 yalnız araştırma araçlarında (tools/hyp001/net_prelim.py) uygulanıyor"},
+  {"row": "Calibration/model drift disabled", "new_entry": "Disabled", "existing": "exit under approved risk policy", "test_status": "KISMİ", "evidence": ["tests/test_dynamic_sizing_5_3_20261204.py:226 (kalibrasyon CI genişler → boyut küçülür)"], "gap": "'kalibrasyon kapalı → mevcut pozisyon onaylı risk politikasıyla çıkılır (taze alpha değil)' davranışının uçtan uca testi yok"},
+  {"row": "Watchdog heartbeat stale/latch unreadable", "new_entry": "Disabled", "existing": "exchange-side protection + acil prosedür", "test_status": "VAR", "evidence": ["tests/test_canary_watchdog_20261208.py (heartbeat stale/log okunamıyor fail-closed)", "tests/test_fc_global_protection_latch_20261210.py:130-224", "tests/test_a3_a8_operator_drills_20261222.py (YENİ: operatör sessiz → terminal kalır)"], "gap": null},
+  {"row": "OMS/WAL/disk unavailable", "new_entry": "Disabled", "existing": "no second signer; watchdog alarm", "test_status": "VAR", "evidence": ["tests/test_real_constructors_ci_20261208.py:68 (WAL)", "tests/test_stage6_brain_db_integrity_20261128.py", "tests/test_p0_exception_hardening_20261209.py", "tests/test_faz6_resolve_error_20261127.py"], "gap": "disk-dolu (ENOSPC) özel senaryosu ayrıca yok"},
+  {"row": "MARGIN_CALL", "new_entry": "Disabled", "existing": "emergency risk reduction; no auto top-up", "test_status": "KISMİ", "evidence": ["tests/test_canary_account_uds.py:183-187 (olay çözümleme)", "tests/test_a3_a8_operator_drills_20261222.py (YENİ: exhaustion sözleşme tatbikatı)", "tests/test_blok28_1_liquidation.py (likidasyon modeli + fail-closed kapı)"], "gap": "üretim margin_call_response merdiveni KODDA YOK (A3); 'no auto top-up' politikası kodlanmadı"},
+  {"row": "Exchange symbol halt", "new_entry": "Disabled", "existing": "geçersiz emir YOK; reopen izlenir", "test_status": "KISMİ", "evidence": ["tests/test_p0_p1_repair_20261208.py:48-54 (halt_state bozuk değer fail-closed)", "tests/test_blok31_1_warmup_signal_state.py:540-548 (halt_state taşıma)"], "gap": "halt/delist filtresi (D6, tasarımı FIXED) runtime testi sınırlı; envanter TO VALIDATE"},
+  {"row": "API 429/418", "new_entry": "Disabled new risk per governor", "existing": "reserved cancel/reduce capacity", "test_status": "VAR", "evidence": ["tests/test_stage_c_account_gate_request_budget_20261129.py (istek bütçesi)", "tests/test_stage7_network_resilience_20261128.py", "tests/test_stop_integrity_5_4_20261204.py"], "gap": null}
+ ],
+ "drills": {
+  "4.2_fencing_r03": {"status": "KISMİ-PASS", "evidence": "tests/test_r03_fencing_drill_20261222.py (4 test: protokol kimliği, ikinci yazıcı fail-closed, çöküş-sonrası kernel bırakması, temiz bırakma)", "gap": "epoch/lease fencing YOK — kilit kaybı sonrası havadaki emrin geçersiz kılınması tasarlanmadı (A5/R-03 açık kalır)"},
+  "4.3_recovery_reconcile": {"status": "PASS", "evidence": ["tests/test_blok28_1_outage.py:107-203 (recovery reconcile-öncesi, POSITIONRISK düşükken giriş blok, restartta durum korunur, sunucu-tarafı koruma outageda çalışır)", "tests/test_protection_cleanup_recovery_20261128.py:115+", "tests/test_algo_filled_verification_20261128.py (orphan algo)", "tests/test_flat_reconcile_v3_entryprice_20261127.py (geç fill, VWAP, çift kayıt yok)"]},
+  "4.4_kill_switch_latch": {"status": "PASS", "evidence": ["tests/test_blok28_1_total_halt.py (halt→tüm çıkış, restart korunur, operatör release'siz giriş yok)", "tests/test_fc_global_protection_latch_20261210.py (latch temizliği yalnız tam doğrulamayla)", "tests/test_canary_watchdog_20261208.py (terminal durum yalnız operatör)", "tests/test_a3_a8_operator_drills_20261222.py (YENİ)"], "gap": "§3.7'nin latch KAPSAM ayrımı (GLOBAL/ACCOUNT/SYMBOL/SIDE) ve 'sebep bazlı temizlik' granülerliği kodda tam karşılıksız olabilir — latch tek-dosya global"}
+ },
+ "gate_assessment": {
+  "G5_verdict": "FAIL — pilot'a geçiş YASAK (§G5: fencing kanıtı tam değil; §28.13: P0 çözülmemiş riskle canlı pilot yok)",
+  "blocking_gaps": [
+   "epoch/lease fencing (R-03 yarısı) uygulanmadı",
+   "üretim margin_call_response merdiveni (A3) kodda yok",
+   "A8 operatör-yanıt-yok sayısal politikası kodda yok",
+   "CAPITAL_RELEASED close-proof zinciri (§14.7) kodda hiç yok",
+   "fee/funding-unknown fail-closed politikası (§12.6 satır 6) testi/süreci yok"
+  ]
+ },
+ "summary": {"rows_VAR": 7, "rows_KISMI": 4, "rows_YOK": 1, "drills_pass": 3, "drills_kismi": 1}
+}

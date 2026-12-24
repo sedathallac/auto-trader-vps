@@ -1,0 +1,27 @@
+{
+ "schema": "hyp027-skew/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T10:22:08.964531+00:00",
+ "task": "HYP-027 — kesitsel çarpıklık (skewness) sinyali",
+ "results": {
+  "skew_ls": {
+   "pooled": {
+    "n": 255,
+    "net": -80.0,
+    "t": -1.73
+   },
+   "P1": -35.8,
+   "P2": -134.8
+  },
+  "skew_reversed": {
+   "pooled": {
+    "n": 255,
+    "net": 40.0,
+    "t": 0.86
+   },
+   "P1": -4.2,
+   "P2": 94.8
+  }
+ },
+ "verdict": "ÖLÜ/TUTARSIZ — skew t=-1.73 (P1 -35.8, P2 -134.8), ters yön t=0.86 P1 sıfır. Aday değil."
+}

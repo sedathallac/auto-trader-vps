@@ -1,0 +1,10 @@
+{
+ "schema": "prereg-lock/1",
+ "task_id": "CANARY-V2-HYP031-MOMMAX-TURN-20261223",
+ "prereg_path": "research/prereg_hyp031_mommax_turn_20261223.json",
+ "prereg_sha256": "e884cae49852fc143f291de44223d8f228ea38d34d5ea8a93d96ed79805918db",
+ "locked_utc": "2026-12-23T11:30:00Z",
+ "approved_by": "operatör — 2026-12-23: 'globalin en iyi kod mühendisine onay verdim'",
+ "approval_scope": "HYP-031 prereg kilidi + forward izleme (canlı emir YOK)",
+ "rule": "Kilit sonrası ızgara değişmez. Forward pencere 2026-12-23T00:00Z'den. Holm k=3 (HYP-006, HYP-008b, HYP-031)."
+}

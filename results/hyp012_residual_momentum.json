@@ -1,0 +1,37 @@
+{
+ "schema": "hyp012-residual-momentum/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T07:33:57.393408+00:00",
+ "task": "HYP-012 — residual momentum (BTC-beta arindirilmis) + market timing",
+ "results": {
+  "residual_mom_look336_h168": {
+   "pooled": {
+    "n": 255,
+    "net": 119.1,
+    "t": 2.16
+   },
+   "P1": 89.9,
+   "P2": 155.2
+  },
+  "residual_mom_look168_h168": {
+   "pooled": {
+    "n": 257,
+    "net": 82.3,
+    "t": 1.53
+   },
+   "P1": 97.7,
+   "P2": 63.2
+  },
+  "market_timing": {
+   "P1": {
+    "look168": -15.8,
+    "t": -0.21
+   },
+   "P2": {
+    "look168": -139.4,
+    "t": -1.5
+   }
+  }
+ },
+ "verdict": "residual-mom look336/h168 POOLED t=2.16 — HYP-006 base (t=2.34) ile ayni aileden; bilgi kazanci yok. market-timing ÖLÜ."
+}

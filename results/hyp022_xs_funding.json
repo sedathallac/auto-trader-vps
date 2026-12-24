@@ -1,0 +1,15 @@
+{
+ "schema": "hyp022-xs-funding/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T10:07:20.009937+00:00",
+ "task": "HYP-022 — kesitsel funding sinyali (yüksek funding→short / düşük→long), 3 yıl funding, 2.25 yıl kline",
+ "results": {
+  "n": 115,
+  "net": -104.4,
+  "t": -1.38,
+  "first_half": -17.1,
+  "second_half": -190.2,
+  "reversed_direction": "+104.4 (t=1.38) — zayıf"
+ },
+ "verdict": "ZAYIF/ÖLÜ — kesitsel funding L/S negatif (t=-1.38); ters yön zayıf. Sinyal yok."
+}

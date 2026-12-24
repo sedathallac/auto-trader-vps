@@ -1,0 +1,148 @@
+{
+ "schema": "protection-test-matrix/1",
+ "generated_utc": "2026-12-23T00:00:00Z",
+ "task": "CANARY V2 gerçek para hazırlık planı — BÖLÜM 2.1/2.2/2.4",
+ "inventory_scope": "tests/ dizini (188 girdi; repo kökündeki takipsiz test_market_data_recorder*.py hariç — bunlar ayrı kalır, silinmedi)",
+ "new_tests_this_task": [
+  "tests/test_r03_fencing_drill_20261222.py (4 test)",
+  "tests/test_a3_a8_operator_drills_20261222.py (9 test)"
+ ],
+ "categories": [
+  {
+   "id": "SL-1",
+   "name": "SL yerleşim/doğrulama (exchange stop emri, -2013 retry, TOCTOU, ölüm kilidi)",
+   "status": "VAR",
+   "evidence": [
+    "tests/test_f1_sl_verify.py (FakeBinance ile SL doğrulama)",
+    "tests/test_k3_sl_placement.py:37 TestCrossProcessPlacement, :55 TestDedupe, :TestEnsureSlCoverageDedupe",
+    "tests/test_inc111_sl_coverage.py:TestSlCoverageUnknownFailClosed (bilinmeyen kapsam fail-closed)",
+    "tests/test_inc10_sl_status.py:51 TestSlStatusTriState (timeout/exception/api-error → UNKNOWN)",
+    "tests/test_sl_intent_race.py:48-83 (çifte SL önleme + idempotent ikinci geçiş)",
+    "tests/test_sl_intent_multiprocess.py:35 (BEGIN IMMEDIATE + WAL, süreçler arası tek SL)",
+    "tests/test_c1_order_ids.py:49 (-2013 'Order does not exist' sahte borsa)",
+    "tests/test_inc12_integration.py:103 (-2013 entegrasyon)",
+    "tests/test_protection_verify_deadlock_p1_20261217.py (ölüm kilidi P1: trigger uyuşmazlığı, latch korunumu)",
+    "tests/test_protection_race_p1b2_20261217.py (TOCTOU: belirsiz POST zaman aşımı, tek POST, fail-closed yeniden kontrol)",
+    "tests/test_stop_integrity_5_4_20261204.py:TestProtectionOrderContract (koruma emri sözleşmesi)"
+   ]
+  },
+  {
+   "id": "TP-1",
+   "name": "TP / kısmi çıkış / trailing / time-stop",
+   "status": "VAR",
+   "evidence": [
+    "tests/test_e1_exit_policy.py:22-34 (TP/time-limit arayüzleri koordinatörden geçer; canlı tetikleyici YOK)",
+    "tests/test_inc3_inc9.py:22-26 (stop_loss/TP/trailing/time_limit eşleşme doğrulaması)",
+    "tests/test_blok28_1_risk_exit.py:157 test_exit_partial_fill_remainder_tracked (kısmi dolum izleme)",
+    "tests/test_blok28_1_total_halt.py:153 test_halt_partial_exit_remainder_before_locked",
+    "tests/test_close_coordinator.py (ONEWAY/HEDGE, ters-koruma, kısmı dolum fail-closed)",
+    "tests/test_exit_research_20261210.py:150 (atr_trail simülasyonu — ARAŞTIRMA, üretim değil)"
+   ],
+   "note": "canlı TP tetikleyicisi tasarım gereği YOK (E1: HB bariyerleri kapalı; tetikleyici koordinatör arayüzü) — bu bilinçli tasarım kararı, kapsam boşluğu değil"
+  },
+  {
+   "id": "FC-1",
+   "name": "Protection fail-closed (bayrak kapalı + koruma hatası → giriş DURUYOR; R3/S6b)",
+   "status": "VAR",
+   "evidence": [
+    "tests/test_r3_protection_fail_closed_20261209.py:115 test_m2_first_protection_failure_blocks_entry, :132 test_m3_three_consecutive_failures, :94-667 tam matris (DB/restart, bypass/race, açık pozisyon güvenliği, kabul A/B/C, görünürlük, operatör kurtarma)",
+    "tests/test_blok25_fc_protection_flag.py (TestPureGate, TestCoverageFlagLifecycle, TestProtectThenGate)",
+    "tests/test_inc10_sl_status.py (UNKNOWN → yeni girişler bloklanır)",
+    "tests/test_blok28_1_risk_exit.py:183 test_mark_stale_fail_closed_no_exit_no_entry"
+   ]
+  },
+  {
+   "id": "IB-1",
+   "name": "Intrabar stop / mark−contract ayrımı",
+   "status": "VAR",
+   "evidence": [
+    "tests/test_intrabar_stop_20261205.py:139 test_future_guard_all_accessors (lookahead koruması)",
+    "tests/test_intrabar_stop_20261205.py:181 test_04_mark_touch_close_recovers_intrabar_exit",
+    "tests/test_intrabar_stop_20261205.py:207 test_05_gap_through_fills_at_contract_open (gap → sözleşme open'iyle dolum)",
+    "tests/test_intrabar_stop_20261205.py:224/239/257/268 (kısa mark-yüksek tetik, mark yoksa fallback, bayrak kapalı legacy)",
+    "tests/test_blok28_1_risk_exit.py:290 test_exit_uses_exchange_qty_not_ledger"
+   ]
+  },
+  {
+   "id": "OR-1",
+   "name": "Orphan emir / algo / recovery & WAL replay",
+   "status": "VAR",
+   "evidence": [
+    "tests/test_inc8_orphan.py:63 TestOrphanKillerProtection",
+    "tests/test_blok25_fd_orphan_killer.py:95 TestFailClosed, :151 TestOrphanSelection",
+    "tests/test_algo_filled_verification_20261128.py:97 TestAlgoFilledLinkedVerification (orphan algo dolum doğrulaması)",
+    "tests/test_protection_cleanup_recovery_20261128.py:115 TestCrashRecovery, :270 TestRecoveryGuards",
+    "tests/test_real_constructors_ci_20261208.py:68 (RiskManager gerçek __init__: SQLite WAL + şema geçişleri)",
+    "tests/test_sl_intent_multiprocess.py:8 (BEGIN IMMEDIATE + WAL süreçler arası)",
+    "tests/test_blok28_1_total_halt.py:176 test_restart_preserves_halt_and_blocks_entries, :259 test_halt_resolves_unknown_entry_late_fill"
+   ]
+  },
+  {
+   "id": "KS-1",
+   "name": "Kill-switch / latch temizliği (§3.7)",
+   "status": "VAR",
+   "evidence": [
+    "tests/test_fc_global_protection_latch_20261210.py:130 test_partial_query_failure_keeps_latch_both_orderings, :160 test_query_ok_missing_order_keeps_latch, :202 test_all_verified_clears_and_recovery_roundtrip (latch TEMİZLİK koşulları)",
+    "tests/test_blok28_1_total_halt.py:92 test_total_minus_10_00_halts_and_exits_all_positions, :208 test_no_entry_after_halt_without_operator_release",
+    "tests/test_canary_watchdog_20261208.py (TestWatchdogState.test_terminal_requires_operator, config ARMED/UNARMED fail-closed)",
+    "tests/test_r3_protection_fail_closed_20261209.py:667 TestOperatorRecovery (operatör kurtarma prosedürü)"
+   ]
+  },
+  {
+   "id": "FE-1",
+   "name": "Fencing / split-brain (R-03)",
+   "status": "KISMİ",
+   "evidence": [
+    "tests/test_r03_fencing_drill_20261222.py:69 test_entry_auth_and_live_share_lock_file (protokol kimliği)",
+    "tests/test_r03_fencing_drill_20261222.py:78 test_second_writer_fail_closed_while_holder_alive",
+    "tests/test_r03_fencing_drill_20261222.py:101 test_holder_crash_kernel_releases_and_recovery_proceeds",
+    "tests/test_b1_bypass.py (koordinatörsüz kapatma bypass savunması)",
+    "tests/test_multiprocess_two_slot_atomicity_20261202.py (iki slot atomikliği)"
+   ],
+   "gap": "flock tabanlı karşılıklı dışlama + çöküş-serbest bırakma VAR; epoch/lease tabanlı fencing (kilit kaybı sonrası eski sahibin HAVADAki emrinin geçersiz kılınması) YOK — 2.10 R-03'ün bu yarısı A5'e bağlı, uygulama kanıtı YOK. G5'i bloklamaya devam eder."
+  },
+  {
+   "id": "MC-1",
+   "name": "Margin-call exhaustion drill (A3)",
+   "status": "KISMİ",
+   "evidence": [
+    "tests/test_canary_account_uds.py:183-187 (MARGIN_CALL UDS olayı çözümleme)",
+    "tests/test_blok28_1_liquidation.py (LiquidationModelTests + LiquidationGateLiveTests; LIQUIDATION_RISK_UNVERIFIED → giriş engellenir)",
+    "tests/test_a3_a8_operator_drills_20261222.py:TestA3MarginCallExhaustionContract (SÖZLEŞME TATBİKATI: max_attempts/retry_interval/total_deadline/exhaustion_target semantiği, 5 test)"
+   ],
+   "gap": "ÜRETİM margin_call_response merdiveni (retry tavanı + son tarih + acil azaltma) KODDA YOK; yalnızca sözleşme tatbikatı var. Sayısal alanlar operatör kararı (D-paketi) — uydurma sayı yazılmadı. G5'i bloklar."
+  },
+  {
+   "id": "OP-1",
+   "name": "Operatör-yanıt-yok drill (A8)",
+   "status": "KISMİ",
+   "evidence": [
+    "tests/test_a3_a8_operator_drills_20261222.py:TestA8OperatorAbsentDrill (drift → RECONCILE_FAIL terminal + P0 OPERATOR_KILL_DECISION; operatör sessizken terminalde kalır; otonom eylem YOK; yalnız operator_reset çıkabilir)",
+    "tests/test_canary_watchdog_20261208.py (config/state/cycle tam kapsam)"
+   ],
+   "gap": "A8'in sayısal politikası (operator_unreachable_policy.max_accepted_loss_usdt + sabit uyarı cümlesi) KODDA YOK — uygulanmış kısmın tatbikatı VAR. G5/G6'yı bloklar."
+  },
+  {
+   "id": "RE-1",
+   "name": "Reconcile (fill-level, CAPITAL_RELEASED close-proof)",
+   "status": "KISMİ",
+   "evidence": [
+    "tests/test_flat_reconcile_v3_entryprice_20261127.py:157-323 (düz-kapanış mutabakatı: VWAP/giriş fiyatı, tekrarlı mutabakat çift kayıt YOK, kısmı/çok-kapatma/yan-taraf ÇÖZÜMSÜZ fail-closed)",
+    "tests/test_canary_account_reconcile.py (durum makinesi + alan statüleri)",
+    "tests/test_stage2_protection_reconciliation_20261128.py (koruma doğrulama sıkılığı)",
+    "tests/test_blok27_3_canary_risk.py:TestReconcile",
+    "tests/test_canary_watchdog_20261208.py:TestReconcilePositions (stepSize kuantalı tolerans, yön toleranssız)"
+   ],
+   "gap": "CAPITAL_RELEASED altı-guard close-proof zinciri (2.10 §14.7; Net-Profit Rotation kanıt zinciri) KODDA HİÇ YOK — tests/ ve kök modüllerde 'CAPITAL_RELEASED/close_proof' eşleşmesi 0. G5/G7'yi bloklar; W24 rotasyonu bu kanıt zincirine bağlıdır."
+  }
+ ],
+ "summary": {
+  "VAR": 6, "KISMİ": 4, "YOK": 0,
+  "new_tests": 13,
+  "new_tests_result": "13 passed (pytest, 2026-12-23)",
+  "deleted_or_weakened": 0,
+  "gates_blocked": {
+   "G5": ["FE-1 epoch fencing yok", "MC-1 üretim merdiveni yok", "OP-1 sayısal politika yok", "RE-1 close-proof zinciri yok"]
+  }
+ }
+}

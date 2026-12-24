@@ -1,0 +1,27 @@
+{
+ "schema": "hyp028-path-gap/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T10:24:45.424436+00:00",
+ "task": "HYP-028 — path-based momentum (mean/sd) + gap momentum",
+ "results": {
+  "path_momentum": {
+   "pooled": {
+    "n": 255,
+    "net": 55.6,
+    "t": 1.11
+   },
+   "P1": -21.4,
+   "P2": 150.7
+  },
+  "gap_momentum": {
+   "pooled": {
+    "n": 255,
+    "net": -21.0,
+    "t": -0.47
+   },
+   "P1": 9.8,
+   "P2": -59.1
+  }
+ },
+ "verdict": "ZAYIF — path t=1.11 (P1 negatif), gap t=-0.47. Aday değil."
+}

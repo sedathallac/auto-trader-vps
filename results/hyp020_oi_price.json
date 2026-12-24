@@ -1,0 +1,52 @@
+{
+ "schema": "hyp020-oi-price/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T09:58:31.532038+00:00",
+ "task": "HYP-020 — OI değişimi × fiyat yönü (189 gün, BTC, 5dk metrics + 1h kline)",
+ "results": {
+  "oi_up_price_up": {
+   "n": 211,
+   "fwd_gross": -3.1,
+   "t": -0.14
+  },
+  "oi_up_price_down": {
+   "n": 347,
+   "fwd_gross": -120.2,
+   "t": -5.06,
+   "reversed_long": {
+    "n": 347,
+    "net_fee20": 100.2,
+    "t": 5.06,
+    "first_half": -32.6,
+    "second_half": 272.1,
+    "monthly": [
+     226.3,
+     -63.0,
+     -146.2,
+     -24.3,
+     -43.0,
+     18.9,
+     179.8,
+     341.7
+    ]
+   }
+  },
+  "oi_down_price_up": {
+   "n": 207,
+   "fwd_gross": -66.0,
+   "t": -3.86
+  },
+  "oi_down_price_down": {
+   "n": 262,
+   "fwd_gross": -48.4,
+   "t": -2.75
+  }
+ },
+ "caveats": [
+  "tek sembol (BTC)",
+  "189 gün (2026-06..12)",
+  "ilk yarı NEGATİF (-32.6) son yarı +272 → dönemsel",
+  "4 ay pozitif, 4 ay negatif"
+ ],
+ "verdict": "ZAYIF — OIup+Pxdown ters sinyal t=5.06 ama ilk yarı negatif, aylar tutarsız (4+/4-), tek sembol/189gün. Sağlam aday DEĞİL; HYP-006 gibi çok-sembol/donen doğrulaması gerekir."
+}

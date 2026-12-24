@@ -1,0 +1,44 @@
+{
+ "schema": "hyp031-032-robust-risk/1",
+ "label": "EXPLORATORY",
+ "generated_utc": "2026-12-23T11:24:28.592638+00:00",
+ "task": "HYP-031 + HYP-032 sağlamlık, korelasyon, risk analizi",
+ "results": {
+  "HYP-031": {
+   "n": 255,
+   "net": 164.4,
+   "t": 3.3,
+   "trimmed": 139.6,
+   "risk": {
+    "final": 29729.4,
+    "dd_pct": -45.3,
+    "mu_pct": 1.64,
+    "sd_pct": 7.96,
+    "sharpe": 1.49,
+    "worst_week": -31.8,
+    "best_week": 39.2,
+    "win_pct": 55.3,
+    "longest_loss_streak": 6,
+    "half_size": {
+     "final": 6631.6,
+     "dd_pct": -25.3,
+     "sharpe": 1.49
+    }
+   }
+  },
+  "HYP-032": {
+   "n": 255,
+   "net": 154.7,
+   "t": 2.81,
+   "trimmed": 112.0
+  },
+  "corr_031_032": 0.666,
+  "blend_50_50": {
+   "n": 255,
+   "net": 159.5,
+   "t": 3.33,
+   "trimmed": 125.5
+  }
+ },
+ "verdict": "HYP-031 EN GÜÇLÜ: Sharpe 1.49, DD -45.3%, 6 hafta max kayip serisi, kazanan 55.3%. HYP-006'dan (Sharpe 0.96, DD -57.7) belirgin iyi. HYP-032 ikinci (Sharpe benzer ama t daha düşük). Korelasyon 0.666 (yüksek); blend ek fayda sınırlı (t=3.33)."
+}
