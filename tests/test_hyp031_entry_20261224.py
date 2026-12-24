@@ -47,7 +47,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.blok28_1_fake import (FakeExchange, FakeClock, make_canary,  # noqa: E402
-                                 prime, T0)
+                                 prime, T0, grant_entry_auth)
 import canary_quality as cq  # noqa: E402
 from canary_live import set_direction_enabled  # noqa: E402
 from canary_brain import (MODEL_VERSION, BR_ILLIQUID_24H,  # noqa: E402
@@ -903,10 +903,6 @@ class TestH8SourceGuardAndOrdering(H8LiveBase):
                         entry_source="v2")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestH9ExitContract(H8LiveBase):
     """H9 — HYP-031 arm'inde çıkış sözleşmesi (2026-12-24 mimari düzeltme):
 
@@ -960,3 +956,191 @@ class TestH9ExitContract(H8LiveBase):
         self.assertEqual(logs[0]["symbol"], SYM)
         self.assertEqual(logs[0]["hold_ms"], 168 * 3600 * 1000)
         self.assertGreaterEqual(logs[0]["elapsed_ms"], logs[0]["hold_ms"])
+
+
+# --------------------------------------------------------------- H10
+# HAFTA SLOTU (2026-12-24 mimari düzeltme): haftalık kesitsel strateji +
+# 4h döngü decision_id'leri → SL sonrası AYNI hafta churn. Testler GERÇEK
+# hafta zaman damgaları ister (T0 = Aralık 2024, ANCHOR'dan önce →
+# resolve_week INSUFFICIENT_HISTORY dönerdi; H8'in TICK_NOW'u bunun için
+# etkisizdi). Grant TTL (400 gün) saat atlamasında aşılır → her atlamadan
+# sonra yenilenir.
+WK2_NOW = anchor_open_ms(2) + 100 * HOUR_MS      # hafta 2 içi güvenli an
+WK2_NEXT = WK2_NOW + BAR + 60 * 1000             # hâlâ hafta 2 (~104. saat)
+WK3_NOW = anchor_open_ms(3) + 5 * HOUR_MS        # hafta 3 başı
+
+
+class H10LiveBase(H8LiveBase):
+    """Hafta slotu tabanı — döngüler saat atlamasıyla ilerler."""
+
+    def _cycle(self, records, cycle_ts):
+        brain_fixture_db(self.brain_path, [{
+            "cycle_id": 7, "ts": cycle_ts, "decision": "CANDIDATE",
+            "model_version": MODEL_VERSION, "universe_eligible": 519,
+            "market_data_covered": 519, "liquid": 152, "history_warm": 152,
+            "scored": 152, "records": records}])
+
+    def _make(self, records, *, entry_source=ENTRY_SOURCE_HYP031):
+        self._cycle(records, WK2_NOW)
+        brain = BrainDecisionSource(
+            db_path=self.brain_path, expected_model_version=MODEL_VERSION,
+            now_ms=lambda: self.clock())
+        self.lc = make_canary(
+            self.tmp.name, self.ex, entry_policy=cq.ENTRY_POLICY_QUALITY,
+            symbols=self.syms, signal_source=SIGNAL_SOURCE_BRAIN,
+            brain_source=brain, entry_source=entry_source)
+        prime(self.lc)
+        self.lc._set_state("brain_exit_policy", "RISK_ONLY")
+        set_direction_enabled(self.lc.db_path, 1, True, "t", "test")
+        set_direction_enabled(self.lc.db_path, -1, True, "t", "test")
+        return self.lc
+
+    def _tick_at(self, ts):
+        if self.clock() < ts:
+            self.clock.advance(ts - self.clock())
+        grant_entry_auth(self.lc)      # saat atlaması TTL'i aşar → yenile
+        for s in list(self.ex.mark_ts):
+            self.ex.mark_ts[s] = self.clock()
+        self.ex.book_ticker_time = {}
+        for r in self.ex.premium_index():
+            self.lc.rm.update_mark(r["symbol"], float(r["markPrice"]),
+                                   int(r["time"]))
+        return self.lc.strategy_tick(now_ms=self.clock())
+
+    def _close(self, sym, exit_px=100.0):
+        """SL çıkışı simülasyonu: defter kapanışı + borsa flat + koruma
+        emirleri gitti (dolmuş stop açık listede görünmez)."""
+        rows = [p for p in self.lc.rm.open_positions() if p["symbol"] == sym]
+        self.assertTrue(rows)
+        self.ex.positions[sym]["positionAmt"] = 0.0
+        self.lc.rm.close_position(rows[0]["pos_id"], exit_px, self.clock(),
+                                  exit_comm=0.05)
+        self.ex.algos = {k: v for k, v in self.ex.algos.items()
+                         if v["symbol"] != sym}
+        try:
+            self.lc.recover_pending_protection_cleanups(self.clock())
+        except Exception:
+            pass                        # temizlik en iyi çaba — iddia değil
+
+
+class TestH10WeekSlot(H10LiveBase):
+    """H10 — (a) aynı hafta yeniden giriş RED, (b) hafta devri slotu
+    yeniler, (c) BLOCKED aday slot TÜKETMEZ, (d) slot yön ayrımı yapmaz,
+    (e) startup geri dolgusu fix-öncesi pozisyonu kapsar."""
+
+    def test_same_week_reentry_after_exit_is_skipped(self):
+        # hafta 2: giriş → SL çıkışı → yeni döngü AYNI haftada: churn
+        # senaryosunun ta kendisi (fix öncesi yeniden girerdi)
+        self._make([hyp031_brain_record(SYM, 1, ts=WK2_NOW,
+                                        composite_z=1.5)])
+        self._tick_at(WK2_NOW)
+        self.assertNotEqual(self.ex.positions[SYM]["positionAmt"], 0.0)
+        self._close(SYM)
+        # yeni döngü: yeni decision_id (aynı sembol, aynı hafta)
+        self._cycle([hyp031_brain_record(SYM, 1, ts=WK2_NEXT,
+                                         composite_z=1.5)], WK2_NEXT)
+        self._tick_at(WK2_NEXT)
+        # yeniden giriş YOK
+        self.assertEqual(self.ex.positions[SYM]["positionAmt"], 0.0)
+        logs = self._orders_log()
+        skips = [r for r in logs if r.get("kind") == "HYP031_WEEK_SLOT_SKIP"]
+        self.assertEqual(len(skips), 1)
+        self.assertEqual(skips[0]["symbol"], SYM)
+        self.assertEqual(skips[0]["week"], 2)
+        self.assertEqual(skips[0]["action"], "RETRYABLE_BLOCK")
+        # yalnız İLK döngüde emir gönderildi
+        atts = [r for r in logs if r.get("kind") == "LIVE_ENTRY_ATTEMPT"]
+        self.assertEqual([a["symbol"] for a in atts], [SYM])
+        # tick görünürlüğü
+        skipped = self.lc._last_brain_tick.get("hyp031_week_slot_skipped")
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["symbol"], SYM)
+        self.assertEqual(skipped[0]["week"], 2)
+
+    def test_week_rollover_renews_slot(self):
+        # hafta 2 girişi → çıkış → hafta 3 döngüsü: YENİ slot → giriş
+        self._make([hyp031_brain_record(SYM, 1, ts=WK2_NOW,
+                                        composite_z=1.5)])
+        self._tick_at(WK2_NOW)
+        self._close(SYM)
+        self._cycle([hyp031_brain_record(SYM, 1, ts=WK3_NOW,
+                                         composite_z=1.5)], WK3_NOW)
+        self._tick_at(WK3_NOW)
+        self.assertNotEqual(self.ex.positions[SYM]["positionAmt"], 0.0)
+        logs = self._orders_log()
+        atts = [r for r in logs if r.get("kind") == "LIVE_ENTRY_ATTEMPT"]
+        self.assertEqual([a["symbol"] for a in atts], [SYM, SYM])
+        self.assertFalse([r for r in logs
+                          if r.get("kind") == "HYP031_WEEK_SLOT_SKIP"])
+
+    def test_blocked_candidate_does_not_consume_slot(self):
+        # geçersiz boyutlandırma → BLOCKED (emir YOK) → slot tükenMEZ;
+        # sonraki döngüde geçerli aday KARTİL SIRASINA göre girer
+        self._make([hyp031_brain_record(SYM, 1, ts=WK2_NOW, ok=False,
+                                        notional=0)])
+        self._tick_at(WK2_NOW)
+        self.assertEqual(self.ex.positions[SYM]["positionAmt"], 0.0)
+        self.assertFalse(self.lc._hyp031_week_slot_consumed(2, SYM))
+        self._cycle([hyp031_brain_record(SYM, 1, ts=WK2_NEXT,
+                                         composite_z=1.5)], WK2_NEXT)
+        self._tick_at(WK2_NEXT)
+        self.assertNotEqual(self.ex.positions[SYM]["positionAmt"], 0.0)
+        self.assertTrue(self.lc._hyp031_week_slot_consumed(2, SYM))
+
+    def test_slot_locks_both_directions(self):
+        # long gir → çık → aynı hafta SHORT adayı da RED: kartil bacağı
+        # sembol-başına haftada TEK (yön anahtara KASITLI dahil değil)
+        self._make([hyp031_brain_record(SYM, 1, ts=WK2_NOW,
+                                        composite_z=1.5)])
+        self._tick_at(WK2_NOW)
+        self._close(SYM)
+        self._cycle([hyp031_brain_record(SYM, -1, ts=WK2_NEXT,
+                                         composite_z=-1.5)], WK2_NEXT)
+        self._tick_at(WK2_NEXT)
+        self.assertEqual(self.ex.positions[SYM]["positionAmt"], 0.0)
+        skips = [r for r in self._orders_log()
+                 if r.get("kind") == "HYP031_WEEK_SLOT_SKIP"]
+        self.assertEqual(len(skips), 1)
+        self.assertEqual(skips[0]["direction"], -1)
+        self.assertEqual(skips[0]["week"], 2)
+
+    def test_startup_backfill_covers_prefix_position(self):
+        # DEPLOY senaryosu: fix ÖNCESİ açılmış pozisyonun slot kaydı yok.
+        # Slot satırını sil (pre-fix durumu) → yeni süreç (restart) prime'ında
+        # startup_reconcile geri dolgusu yazmalı; sonra churn kapalı kalmalı.
+        self._make([hyp031_brain_record(SYM, 1, ts=WK2_NOW,
+                                        composite_z=1.5)])
+        self._tick_at(WK2_NOW)
+        self.assertTrue(self.lc._hyp031_week_slot_consumed(2, SYM))
+        key = self.lc._hyp031_week_slot_key(2, SYM)
+        self.lc._db_execute("DELETE FROM live_state WHERE key=?", (key,))
+        self.lc._db_commit()
+        self.assertFalse(self.lc._hyp031_week_slot_consumed(2, SYM))
+        # restart: aynı dizin/DB üzerinde YENİ süreç (saat hafta 2'de)
+        self.lc.stop()
+        self.lc = None
+        self._cycle([hyp031_brain_record(SYM, 1, ts=WK2_NOW,
+                                         composite_z=1.5)], WK2_NOW)
+        brain = BrainDecisionSource(
+            db_path=self.brain_path, expected_model_version=MODEL_VERSION,
+            now_ms=lambda: self.clock())
+        self.lc = make_canary(
+            self.tmp.name, self.ex, entry_policy=cq.ENTRY_POLICY_QUALITY,
+            symbols=self.syms, signal_source=SIGNAL_SOURCE_BRAIN,
+            brain_source=brain, entry_source=ENTRY_SOURCE_HYP031)
+        prime(self.lc)
+        # geri dolgu: açık pozisyonun haftası için slot YAZILDI
+        self.assertTrue(self.lc._hyp031_week_slot_consumed(2, SYM))
+        # davranışsal kanıt: çık → aynı hafta yeni döngü → yeniden giriş YOK
+        self._close(SYM)
+        self._cycle([hyp031_brain_record(SYM, 1, ts=WK2_NEXT,
+                                         composite_z=1.5)], WK2_NEXT)
+        self._tick_at(WK2_NEXT)
+        self.assertEqual(self.ex.positions[SYM]["positionAmt"], 0.0)
+        skips = [r for r in self._orders_log()
+                 if r.get("kind") == "HYP031_WEEK_SLOT_SKIP"]
+        self.assertEqual(len(skips), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

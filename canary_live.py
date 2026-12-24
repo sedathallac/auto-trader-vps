@@ -103,7 +103,8 @@ from canary_tf_gate import (evaluate_unanimous_direction,
                             FIVE_TF_UNANIMOUS_BLOCK)
 from canary_entry_source import (ENTRY_SOURCE_LEGACY, ENTRY_SOURCE_HYP031,
                                  validate_entry_source)
-from canary_hyp031 import HOLD_H as _HYP031_HOLD_H  # 168h tutma sözleşmesi
+from canary_hyp031 import (HOLD_H as _HYP031_HOLD_H,  # 168h tutma sözleşmesi
+                           HYP031_STATUS_OK, resolve_week)
 import canary_quality as cq
 
 # LEGACY 8 sembollük sabit evren — yalnız FLIP_ONLY/legacy testler ve
@@ -1212,6 +1213,15 @@ class LiveCanary:
         self._set_state("unowned_order_seen", 1 if unowned_order else 0)
         self._set_state("last_unowned_order_check", now)
         self._set_state("reconciled_ts", now)
+        # HYP-031 hafta slotu geri dolgusu (2026-12-24): fix ÖNCESİ
+        # açılmış açık pozisyonların slotlarını yazar — aksi halde
+        # deploy sonrası ilk SL çıkışında eski churn geri dönerdi.
+        # Mutabakat kararı (ok/FLAGS) etkilemez; hata kayda girer.
+        try:
+            rec["hyp031_slot_backfill"] = \
+                self._hyp031_week_slot_backfill(now)
+        except Exception as e:
+            rec["hyp031_slot_backfill"] = {"n": 0, "error": str(e)}
         rec.update({"result": "OK" if ok else "FLAGS",
                     "unowned_positions": unowned_pos,
                     "unowned_orders": unowned_ord,
@@ -6843,6 +6853,71 @@ class LiveCanary:
                 -(score if isinstance(score, (int, float)) else 0.0),
                 dec.decision_id)
 
+    # HYP-031 HAFTA SLOTU (2026-12-24 mimari düzeltme — churn kapanışı):
+    # kesitsel faktörler T_R çapa barında DONAR; aynı haftanın her 4h
+    # döngüsü AYNI kartil adaylarını YENİ decision_id ile üretir (kimlik
+    # karar barına bağlıdır — brainsig dedup'u KARAR-başınadır, hafta-
+    # boyu DEĞİL). Donmuş sinyal + risk katmanı çıkışlarının (SL /
+    # holding 168h) birleşimi churn döngüsü açardı: hafta içinde SL ile
+    # çıkan sembol donmuş kartilde kaldığı sürece her döngüde YENİDEN
+    # girerdi (ücret spirali; prereg'in haftalık tutma sözleşmesine
+    # aykırı). Düzeltme: sembol-başına HAFTALIK giriş slotu — emir
+    # GÖNDERİLEN (FILLED/SUBMITTED/UNKNOWN) sembolün hafta slotu tükenir;
+    # hafta değişince yeni slot (doğal rotasyon). Engellenen/bütçe-
+    # harcanan aday slot TÜKETMEZ (sonraki döngüler kartili sırayla
+    # doldurur). Bilinçli eşleme (belgeli): prereg holding_H=168h üretimde
+    # holding çıkışı + risk katmanıdır; slot yalnız YENİDEN GİRİŞİ o
+    # hafta boyunca kilitler — çıkış katmanına DOKUNMAZ.
+    @staticmethod
+    def _hyp031_week_slot_key(week, symbol):
+        """Hafta slotu anahtarı — (hafta, sembol). Yön KASITLI dahil
+        DEĞİL: kartil bacağı sembol-başına haftada TEKdir; tükenen slot
+        o hafta HER İKİ yönü de kilitler (donmuş kesitte yön değişimi
+        spec dışıdır — long→SL→short churn'i de kapanır)."""
+        return f"hyp031slot:{week}:{symbol}"
+
+    def _hyp031_week_slot_consumed(self, week, symbol):
+        """Slot tükeniş kontrolü (live_state — restart'a dayanıklı;
+        brainsig yaşam döngüsüyle AYNI depo)."""
+        return self._get_state(
+            self._hyp031_week_slot_key(week, symbol)) is not None
+
+    def _hyp031_week_slot_consume(self, week, symbol, now_ms,
+                                  decision_id):
+        """Slot tüketimi — yalnız İLERLEME noktasında çağrılır (emir
+        gönderildi: FILLED/SUBMITTED/UNKNOWN; döngü bütçe koşuluyla
+        birebir). Değer provenance taşır (decision_id@ts)."""
+        with self._lock:
+            self._set_state(self._hyp031_week_slot_key(week, symbol),
+                            f"{decision_id}@{int(now_ms)}")
+
+    def _hyp031_week_slot_backfill(self, now_ms):
+        """Geri dolgu — slot düzeltmesinden ÖNCE açılmış pozisyonlar.
+        Açık pozisyon = o sembol o hafta ZATEN girmiş demektir (fikir
+        birliği: slot yalnız yeniden girişi kilitler); ama fix öncesi
+        girişlerin slot kaydı yoktur → deploy/restart sonrası ilk SL
+        çıkışında eski churn dönerdi. Mutabakat ucu her açık pozisyonun
+        entry_ts haftasına (henüz yoksa) slot yazar — idempotent,
+        legacy (hyp031 olmayan) modda no-op, değer provenance olarak
+        startup:{pos_id} taşır. İstisna YUTULMAZ (mutabakat bozulmasın);
+        hata kayda girer."""
+        if self.entry_source != ENTRY_SOURCE_HYP031:
+            return {"n": 0, "error": None}
+        written, err = [], None
+        try:
+            for pos in self.rm.open_positions():
+                st, wk, _ = resolve_week(int(pos["entry_ts"]))
+                if (st == HYP031_STATUS_OK
+                        and not self._hyp031_week_slot_consumed(
+                            wk, pos["symbol"])):
+                    self._hyp031_week_slot_consume(
+                        wk, pos["symbol"], now_ms,
+                        f"startup:{pos['pos_id']}")
+                    written.append({"symbol": pos["symbol"], "week": wk})
+        except Exception as e:  # bilinçli: mutabakat akışı korunur
+            err = str(e)
+        return {"n": len(written), "written": written, "error": err}
+
     def _brain_tick(self, now_ms, decision_cycle_id=None,
                     decision_cutoff=None):
         """Bir strateji döngüsünde beyin adaylarını değerlendirir.
@@ -6930,6 +7005,47 @@ class LiveCanary:
                 "demoted_decision_ids": demoted,
                 "note": "eksik metrikli adaylar sıranın SONUNA alındı "
                         "(değerlendirildi, öncelik verilmedi)"})
+        # HYP-031 hafta slotu ön filtresi (churn kapanışı — bkz.
+        # _hyp031_week_slot_key): bu haftasında ZATEN emir gönderilmiş
+        # sembol emir zincirine ALINMAZ. Slot haftası KAYIT ts'sinden
+        # çözülür (değerlendirme anı DEĞİL — sinyalin haftası esastır;
+        # hafta değişince eski kaydın tazelik penceresi zaten dolar).
+        # Hafta çözülemezse (arşik/gelecekte-ts'li kayıt) filtre
+        # UYGULANMAZ — var olan kapılar kararlıdır, yeni engel icat
+        # edilmez. Atlanan aday RETRYABLE_BLOCK ile işaretlenir (kaynak-
+        # guard deseni: eşzamanlı değerlendirme yarışını kapatır; kalıcı
+        # ret semantiği YOK — hafta değişince yeni kayıt yeni karardır).
+        hyp031_slot_skipped = []
+        if _hyp031_arm:
+            _slot_ok = []
+            for d in ordered:
+                _sst, _swk, _ = resolve_week(d.ts)
+                if (_sst == HYP031_STATUS_OK
+                        and self._hyp031_week_slot_consumed(
+                            _swk, d.symbol)):
+                    _wrote = self._brain_retryable_block(d.decision_id,
+                                                         now_ms)
+                    hyp031_slot_skipped.append({
+                        "decision_id": d.decision_id, "symbol": d.symbol,
+                        "direction": d.direction, "week": _swk,
+                        "already_consumed": not _wrote})
+                    self._log("live_orders.jsonl", {
+                        "t": now_ms, "kind": "HYP031_WEEK_SLOT_SKIP",
+                        "decision_id": d.decision_id, "symbol": d.symbol,
+                        "direction": d.direction, "week": _swk,
+                        "action": ("RETRYABLE_BLOCK" if _wrote
+                                   else "ALREADY_CONSUMED_NO_REWRITE"),
+                        "note": "bu sembol bu HYP-031 haftasında zaten "
+                                "giris yapti — hafta sonuna dek yeniden "
+                                "girmez (haftalik tutma sozlesmesi)"})
+                    self.rm._event(
+                        "HYP031_WEEK_SLOT_SKIP",
+                        f"{d.symbol} hafta slotu tukenmis (week={_swk}, "
+                        f"{d.decision_id}) — yeniden giris yok")
+                    continue
+                _slot_ok.append(d)
+            ordered = _slot_ok
+            tick["hyp031_week_slot_skipped"] = hyp031_slot_skipped
         # AŞAMA 6 (§5) — beşli konsensüs ÖN FİLTRESİ: REQUIRED modda bu
         # döngünün kesitinde TF kapısını GEÇMEYEN aday emir zincirine
         # ALINMAZ (kalite sıralaması yalnız YÜRÜTÜLEBİLİR adaylar arasında
@@ -6986,6 +7102,15 @@ class LiveCanary:
                     or _res.startswith("ENTRY_UNKNOWN"):
                 _budget -= 1
                 _spent_by = dec.decision_id
+                # HYP-031 hafta slotu tüketimi — bütçe koşuluyla BİREBİR
+                # aynı ilerleme noktası (emir GÖNDERİLDİ). Hafta kayıt
+                # ts'sinden; çözülemezse slot YAZILMAZ (yeniden giriş
+                # kapısı açık kalır — asla yanlışlıkla kilitlenmez).
+                if _hyp031_arm:
+                    _cst, _cwk, _ = resolve_week(dec.ts)
+                    if _cst == HYP031_STATUS_OK:
+                        self._hyp031_week_slot_consume(
+                            _cwk, dec.symbol, now_ms, dec.decision_id)
         tick["entry_spent_by"] = _spent_by
         self._log("live_orders.jsonl", tick)
         return out
