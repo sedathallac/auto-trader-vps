@@ -21,12 +21,11 @@ Tamamen sentetik: geçici DB, ağ/borsa erişimi YOK.
 import os
 import sys
 import tempfile
-import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from canary_risk import RiskManager
+from canary_risk import RiskManager  # noqa: E402  (sys.path öncesi gerekli)
 
 
 def _rows(rm, kind):
