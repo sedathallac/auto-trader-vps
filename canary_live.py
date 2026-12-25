@@ -7322,16 +7322,40 @@ class LiveCanary:
         if dec.price and \
                 abs(px - dec.price) / dec.price > SIGNAL_PRICE_DEVIATION_MAX:
             dev = abs(px - dec.price) / dec.price
-            # AŞAMA 3: kalıcı ret (eski sinyal oynatılmaz)
-            self._brain_sig_write(dec.decision_id, BD_PERMANENT_REJECT)
-            rec["result"] = "BRAIN_SIGNAL_STALE"
-            rec["executable_px"] = px
-            rec["blockers"] = [f"fiyat sapması: taze {px:.6f} vs beyin "
-                               f"{dec.price:.6f} (%{dev * 100:.2f} > "
-                               f"{SIGNAL_PRICE_DEVIATION_MAX * 100:.0f}) — "
-                               "karar kalıcı olarak tüketildi"]
-            self._log("live_orders.jsonl", rec)
-            return out
+            if self.entry_source == ENTRY_SOURCE_HYP031:
+                # F4 (2026-12-25 kaptan denetimi): HYP-031 haftalık kesitsel
+                # momentumda karar FİYAT-SEVİYESİ tabanlı DEĞİLDİR (prereg:
+                # entry timing open(t+1) → duyarsız; 164.4 bps aynı). Kayıt
+                # fiyatı döngü-başı anlık görüntüsüdür (döngü ~10 dk sürer,
+                # anında bayatlar) — legacy 2% bandı bu arm'e uygulanmaz;
+                # aksi halde gün içi normal hareket en iyi adayı KALICI
+                # tüketiyordu (cycle 166: HOME %3.20 → BRAIN_SIGNAL_STALE).
+                # Karar tüketilmez; sapma kayda bilgilendirici düşer.
+                # Tazelik: döngü yaşı (BrainDecisionSource max_age) + T0/
+                # karar-kesiti kapıları (değişmedi). Yeni eşik İCAD EDİLMEDİ.
+                rec["price_deviation_pct"] = round(dev * 100.0, 4)
+                self._log("live_orders.jsonl", {
+                    "t": now_ms, "kind": "BRAIN_PRICE_DEVIATION",
+                    "decision_id": dec.decision_id, "symbol": dec.symbol,
+                    "direction": dec.direction,
+                    "brain_price": dec.price, "executable_px": px,
+                    "deviation_pct": round(dev * 100.0, 4),
+                    "threshold_pct": SIGNAL_PRICE_DEVIATION_MAX * 100.0,
+                    "action": "INFO_ONLY_HYP031",
+                    "note": "HYP-031: haftalık kesitsel stratejide karar "
+                            "fiyat-seviyesi tabanlı değil (prereg open(t+1)"
+                            ") — sapma kalıcı ret DEĞİL (bilgilendirici)"})
+            else:
+                # AŞAMA 3: kalıcı ret (eski sinyal oynatılmaz)
+                self._brain_sig_write(dec.decision_id, BD_PERMANENT_REJECT)
+                rec["result"] = "BRAIN_SIGNAL_STALE"
+                rec["executable_px"] = px
+                rec["blockers"] = [f"fiyat sapması: taze {px:.6f} vs beyin "
+                                   f"{dec.price:.6f} (%{dev * 100:.2f} > "
+                                   f"{SIGNAL_PRICE_DEVIATION_MAX * 100:.0f}) — "
+                                   "karar kalıcı olarak tüketildi"]
+                self._log("live_orders.jsonl", rec)
+                return out
         rec["executable_px"] = px
         # AŞAMA 3 (T0 düzeltmesi): try_entry'e karar barının AÇILIŞI
         # geçirilir (dec.ts değerlendirme anıdır — eski davranış T0
