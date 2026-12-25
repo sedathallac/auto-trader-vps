@@ -365,7 +365,11 @@ def _make_runner(tmp, *, now_ms, entry_source=ENTRY_SOURCE_HYP031):
 def _fake_sizing(calls):
     def _size(s, d, gates, closes, sigma_bar, bar_ts_s, held_risk,
               held_series, account, budget_per, budget_total_consumed,
-              hold_bars=None):
+              hold_bars=None, sizing=None, confidence=None):
+        # 2026-12-25 K3: _size_direction opsiyonel sizing/confidence
+        # parametreleri aldı — fikstür yeni imzayla uyumlu. Çağrı kaydı
+        # (s, d, hold_bars) biçimini KORUR; sizing/confidence imza uyumu
+        # içindir (yeni K3 parametreleri — davranış iddiası burada YOK).
         calls.append((s, d, hold_bars))
         return {"ok": True, "reasons": [], "warnings": [], "capped_by": [],
                 "stop_distance_pct": 2.0, "notional": 50.0,

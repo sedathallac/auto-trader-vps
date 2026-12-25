@@ -74,10 +74,27 @@ class SizingBrain:
                             MAX_POSITION_NOTIONAL — 100 USDT)
     """
 
-    def __init__(self, stop_sigma_mult: float = DEFAULT_STOP_SIGMA_MULT):
+    def __init__(self, stop_sigma_mult: float = DEFAULT_STOP_SIGMA_MULT,
+                 max_stop_pct: Optional[float] = None,
+                 min_notional: float = 0.0):
         if not (stop_sigma_mult > 0):
             raise ValueError("stop_sigma_mult > 0 olmalı")
         self.stop_sigma_mult = stop_sigma_mult
+        # 2026-12-25 (HYP-031 arm'i — opsiyonel; varsayılan legacy DEĞİŞMEZ):
+        #   max_stop_pct  : stop mesafesi üst sınırı (%-nokta). Haftalık
+        #                   ufka ölçekli stop bazı yüksek-vol sembollerde
+        #                   %100'ü aşabiliyordu → koruma stop fiyatı ≤0.
+        #   min_notional  : notional tabanı. Koruma stop'u sabit 5 USDT
+        #                   bütçeden türetilir (mesafe = 5/notional);
+        #                   notional çok küçükse stop fiyatı geçersiz olur.
+        #                   Taban, etkin riski MAX_POSITION_NET_LOSS'u
+        #                   AŞMAYACAK biçimde kısılır (aşağıda).
+        if max_stop_pct is not None and not (max_stop_pct > 0):
+            raise ValueError("max_stop_pct > 0 olmalı")
+        if min_notional < 0:
+            raise ValueError("min_notional >= 0 olmalı")
+        self.max_stop_pct = max_stop_pct
+        self.min_notional = min_notional
 
     def size(self, *, price: float, sigma_bar: Optional[float],
              roundtrip_cost_pct: Optional[float],
@@ -103,6 +120,12 @@ class SizingBrain:
         # 1) stop mesafesi (volatilite tabanlı) — maliyet kontrolü ile
         sigma_bar_pct = sigma_bar * 100.0
         stop_pct = self.stop_sigma_mult * sigma_bar_pct
+        if self.max_stop_pct is not None and stop_pct > self.max_stop_pct:
+            # 2026-12-25: stop üst sınırı (yalnız bu sınır ayarlıysa;
+            # legacy fabrikada max_stop_pct None → davranış BİREBİR)
+            warnings.append(f"STOP_CAPPED:{stop_pct:.2f}>"
+                            f"{self.max_stop_pct:.2f}")
+            stop_pct = self.max_stop_pct
         if stop_pct <= roundtrip_cost_pct:
             reasons.append(f"{SR_STOP_BELOW_COSTS}:stop={stop_pct:.3f}%"
                            f"<=costs={roundtrip_cost_pct:.3f}%")
@@ -167,6 +190,24 @@ class SizingBrain:
                         f"{available_balance:.2f}")
         elif available_balance is None:
             warnings.append("hesap verisi yok — marjin tavanı UNVERIFIED")
+
+        # 2026-12-25: notional tabanı (yalnız min_notional ayarlıysa —
+        # legacy fabrikada 0 → davranış BİREBİR). Koruma stop'u sabit
+        # 5 USDT bütçeden türetilir (mesafe = 5/notional); notional çok
+        # küçükse stop fiyatı ≤0 → koruma yerleşemez (P_FAILED → anında
+        # çıkış). Taban etkin riski MAX_POSITION_NET_LOSS'u AŞMAYACAK
+        # biçimde kısılır (risk sözleşmesi korunur).
+        if self.min_notional > 0 and notional > 0 \
+                and notional < self.min_notional:
+            floor = min(self.min_notional,
+                        MAX_POSITION_NET_LOSS / stop_frac)
+            if notional_hard_cap is not None:
+                floor = min(floor, notional_hard_cap)
+            if floor > notional:
+                warnings.append(
+                    f"MIN_NOTIONAL_FLOOR:{notional:.2f}->{floor:.2f}")
+                notional = floor
+                qty = notional / price
 
         if notional <= 0 or qty <= 0:
             reasons.append(SR_ZERO_NOTIONAL)
