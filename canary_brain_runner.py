@@ -114,6 +114,11 @@ DEFAULT_HYP031_HOLD_BARS = HOLD_H / 4.0        # 42 × 4h bar
 #     fiyatı > 0 güvenli. Sizing etkin riski 5 USDT'yi AŞMAZ.
 HYP031_MAX_STOP_PCT = 50.0
 HYP031_MIN_NOTIONAL = 6.25
+# 2026-12-25 (kaptan denetimi F2d): yön simetrisi brain kaydında görünür —
+# açık pozisyonu olan yöndeki aday kayda HYP031_DIRECTION_OCCUPIED nedeniyle
+# REJECTED yazılır (canary_live'daki simetri kapısı yürütme anında yine SON
+# SÖZ sahibi — bu yalnız kayıt/funnel dürüstlüğü + erken eleme).
+HYP031_DIRECTION_OCCUPIED = "HYP031_DIRECTION_OCCUPIED"
 
 # EK AŞAMA B (K2) 2026-11-29: korelasyon hizalama politikası sabitleri.
 # Ortak timestamp'te ardışık-bar getiri çifti alt sınırı — altında korelasyon
@@ -554,6 +559,25 @@ class BrainRunner:
         except sqlite3.Error as e:
             return [], f"canary_db okunamadı: {e}"
 
+    def _held_sides(self):
+        """Açık/SAFE_EXIT pozisyonların yönleri — canlı DB'den SALT-OKUNUR
+        (mode=ro). {symbol: direction}. Okunamazsa {} (yön simetrisi kaydı
+        bilgilendirici erken elemedir; yürütme kapısı canary_live'da)."""
+        if not self.canary_db_path or not os.path.exists(self.canary_db_path):
+            return {}
+        try:
+            con = sqlite3.connect(
+                f"file:{self.canary_db_path}?mode=ro", uri=True)
+            try:
+                rows = con.execute(
+                    "SELECT symbol, direction FROM positions WHERE status IN "
+                    "('OPEN','SAFE_EXIT')").fetchall()
+                return {r[0]: int(r[1]) for r in rows}
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return {}
+
     def _ledger_budgets(self):
         """AŞAMA 5 (S5-B) 2026-11-28: kalan risk bütçeleri canary
         defterinden (SALT-OKUNUR mode=ro). Eski kod sizing'e SABİT
@@ -684,7 +708,7 @@ class BrainRunner:
     def _hyp031_records(self, cycle_id, now_ms, analysis, gates,
                         exec_reasons, engine, warm, bar_ts, held_risk,
                         held_series, account, budget_per,
-                        budget_total_consumed):
+                        budget_total_consumed, held_sides=None):
         """HYP-031 kayıt üretimi — donmuş prereg sözleşmesi.
 
         - Hafta çözümü resolve_week ile (R≥2 + çapa barı KAPANMIŞ; değilse
@@ -728,13 +752,29 @@ class BrainRunner:
         longs, shorts = select_quartiles(comp)
         info["long_quartile"] = longs
         info["short_quartile"] = shorts
+        # F2d (2026-12-25): yön simetrisi gözlemlenebilirliği — açık
+        # pozisyon yönleri canary DB'den (salt-okunur) okunur; o yöndeki
+        # adaylar kayda HYP031_DIRECTION_OCCUPIED nedeniyle REJECTED
+        # yazılır. Yürütme anındaki SON SÖZ canary_live simetri kapısında
+        # kalır (bu okuma döngü-başı anlık görüntüdür — pozisyon döngü
+        # içinde kapanabilir/açılabilir; kayıt dürüstlüğü + erken eleme).
+        held_sides = held_sides or {}
+        held_dirs = sorted({int(v) for v in held_sides.values()})
+        info["held_directions"] = held_dirs
+        direction_blocked = []
         for sym, d in ([(s, 1) for s in longs]
                        + [(s, -1) for s in shorts]):
+            _ex = tuple(exec_reasons.get(sym, ()))
+            if d in held_dirs:
+                _ex = _ex + (
+                    f"{HYP031_DIRECTION_OCCUPIED}:direction={d} "
+                    "(aynı yönde açık pozisyon — 1L+1S simetri)",)
+                direction_blocked.append(sym)
             rec = self._hyp031_record(
                 sym, d, cycle_id=cycle_id, now_ms=now_ms, week=week,
                 t_anchor=t_anchor, composite_z=comp[sym],
                 factors=factors[sym], gates=gates,
-                exec_reasons=exec_reasons.get(sym, ()),
+                exec_reasons=_ex,
                 engine=engine, warm=warm.get(sym, False),
                 bar_ts=bar_ts, held_risk=held_risk,
                 held_series=held_series, account=account,
@@ -743,6 +783,7 @@ class BrainRunner:
             records.append(rec)
             if rec.decision == DECISION_CANDIDATE:
                 candidates.append(rec)
+        info["direction_blocked"] = sorted(direction_blocked)
         return records, candidates, info
 
     def _hyp031_record(self, s, d, *, cycle_id, now_ms, week, t_anchor,
@@ -790,6 +831,16 @@ class BrainRunner:
                 held_series, account, budget_per, budget_total_consumed,
                 hold_bars=HOLD_H / 4.0,
                 sizing=self.sizing_hyp031, confidence=HYP031_CONFIDENCE)
+            # F2b (2026-12-25): boyutlama BAŞARISIZ (ör. SR_NO_RISK_BUDGET —
+            # risk bütçesi dolu) aday kaydında KALICI neden olarak yazılır →
+            # kayıt CANDIDATE değil REJECTED olur. Önceden kayıt CANDIDATE
+            # görünüyor, blok yalnız canary_live runtime'ında (BRAIN_SIZING
+            # _NOT_OK) kalıyordu — "210 sinyal" yanılsaması. Kayıt ve
+            # yürütme artık aynı gerçeği söyler; bütçe açılınca yeni döngü
+            # yeni decision_id ile yeniden değerlendirir.
+            if sizing_out is not None and not sizing_out.get("ok"):
+                reasons.extend(sizing_out.get("reasons")
+                               or ["SR_SIZING_NOT_OK"])
         # P0-B: execution engelleri skor ÜRETİLDİKTEN sonra adaylığı bağlar
         reasons.extend(exec_reasons)
         decision = (DECISION_REJECTED if reasons else DECISION_CANDIDATE)
@@ -970,7 +1021,7 @@ class BrainRunner:
             records, candidates, hyp031_info = self._hyp031_records(
                 cycle_id, now_ms, analysis, gates, exec_reasons, engine,
                 warm, bar_ts, held_risk, held_series, account, budget_per,
-                budget_total_consumed)
+                budget_total_consumed, held_sides=self._held_sides())
             # hyp031: skor üretimi = kompozite giren semboller (kalite
             # modeli bu arm'de ÇALIŞMAZ — quality_computed_syms boş kalır)
             signal_scored_syms.update(hyp031_info.get("long_quartile") or ())
