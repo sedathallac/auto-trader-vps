@@ -157,14 +157,37 @@ class SizingBrain:
         portfolio_factor = 1.0 / (1.0 + corr_sum / MAX_CANARY_NET_LOSS)
         risk_final = risk_scaled * portfolio_factor
 
+        stop_frac = stop_pct / 100.0
         if reasons:
+            # F8 (2026-12-25): bütçe dolu (SR_NO_RISK_BUDGET) iken "tam
+            # bütçeyle ne boyutlanırdı" — YALNIZ GÖZLEM (hipotetik):
+            # ok/reasons DEĞİŞMEZ, emir yolu etkilenmez. Diğer ret
+            # nedenleri varken (stop maliyet altı, geçersiz girdi…)
+            # hipotetik ÜRETİLMEZ (anlamsız sayı yazılmaz).
+            extra = {}
+            if stop_frac > 0 and all(
+                    r.startswith(SR_NO_RISK_BUDGET) for r in reasons):
+                hyp_risk = (min(MAX_POSITION_NET_LOSS, MAX_CANARY_NET_LOSS)
+                            * confidence * portfolio_factor)
+                hyp_notional = hyp_risk / stop_frac
+                if notional_hard_cap is not None:
+                    hyp_notional = min(hyp_notional, notional_hard_cap)
+                if self.min_notional > 0 \
+                        and hyp_notional < self.min_notional:
+                    hyp_notional = min(
+                        self.min_notional,
+                        MAX_POSITION_NET_LOSS / stop_frac,
+                        notional_hard_cap if notional_hard_cap is not None
+                        else float("inf"))
+                extra = {"would_be_stop_pct": stop_pct,
+                         "would_be_notional": hyp_notional,
+                         "would_be_risk_usdt": hyp_notional * stop_frac}
             return self._out(False, reasons, warnings, capped_by,
                              stop_distance_pct=stop_pct,
                              confidence=confidence,
-                             portfolio_factor=portfolio_factor)
+                             portfolio_factor=portfolio_factor, **extra)
 
         # 5) notional = risk / stop (hedef DEĞİL — türev)
-        stop_frac = stop_pct / 100.0
         notional = risk_final / stop_frac
         qty = notional / price
 
