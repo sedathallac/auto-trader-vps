@@ -26,6 +26,7 @@ Davranış kuralları (görev §2, 1-10):
 Mark fiyatı: REST_SAMPLED_MARK_PRICE (premiumIndex 5s örnekleme); stale
 eşik MARK_STALE_S saniyedir — aşılırsa yeni emir reddedilir (fail-closed).
 """
+import hashlib
 import json
 import sqlite3
 import threading
@@ -51,6 +52,26 @@ MARK_STALE_S = 30.0          # REST örneklemesi için önceden belgelenmiş eş
 # tetikleme en fazla 1e-9 USDT ERKEN olabilir (temkinli yön — çıkış hiçbir
 # koşulda geçleşmez; -4,99 gibi belirgin eşik-altı değerler etkilenmez).
 _LOSS_EPS = 1e-9
+
+# 2026-12-25 (sağlık taraması D5 — risk_events gürültüsü): operasyonel
+# tekrar-gürültüsü üreten TÜRLERE ÖZEL (kind, detail) imza bastırması.
+# Yalnız bu listedeki türler etkilenir; denetim/operatör türleri
+# (ENTRY_PAUSED/RESUMED, PROTECTION_*, ENTRY_FILLED, OPERATOR_RESET…)
+# her oluşumda yazılmaya DEVAM EDER. Bastırılan tekrarlar sayılır ve
+# kalp atışında "(+N benzer olay bastırıldı)" özetiyle yazılır — bilgi
+# kaybı YOK, yalnız satır hacmi azalır. Kalıp, kanıtlanmış
+# POSITION_DRIFT imza+kalp-atışı deseninin (2026-11-29) genelleşmesi.
+# Durum süreç belleğindedir: restartta ilk olay yine yazılır (güvenli
+# yön — gözlemlenebilirlik asla kalıcı olarak kısılıp kalmaz).
+# Ölçüm (2026-12-25): ENTRY_BLOCKED 41.729 / TF_GATE_PROVIDER_ERROR
+# 53.958 / ENTRY_SOURCE_MISMATCH 2.656 / HYP031_WEEK_SLOT_SKIP ~375/gün
+# satır üretiyordu; hepsi fail-closed blok notlarıdır, ses değil gürültü.
+_EVENT_DEDUP_HEARTBEAT_S = {
+    "ENTRY_BLOCKED": 1800,           # kapı blokları — 30 dk'da bir özet
+    "HYP031_WEEK_SLOT_SKIP": 3600,   # churn koruması notu — 1 saatte bir
+    "TF_GATE_PROVIDER_ERROR": 600,   # sağlayıcı hatası — 10 dk'da bir
+    "ENTRY_SOURCE_MISMATCH": 600,    # kaynak uyumsuzluğu — 10 dk'da bir
+}
 
 STATUS_ACTIVE = "ACTIVE"
 STATUS_HALTED = "CANARY_RISK_HALTED"
@@ -113,6 +134,9 @@ class RiskManager:
 
     def __init__(self, db_file: str):
         self._lock = threading.RLock()
+        # _event imza-bastırma durumu (bkz _EVENT_DEDUP_HEARTBEAT_S) —
+        # süreç belleği; restartta temiz başlar (ilk olay yine yazılır)
+        self._event_dedup = {}
         self.db = sqlite3.connect(db_file, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
@@ -178,9 +202,23 @@ class RiskManager:
             self._event("OPERATOR_RESET", "HALT operatör onayıyla sıfırlandı")
 
     def _event(self, kind, detail):
+        now_ms = int(time.time() * 1000)
+        dedup_s = _EVENT_DEDUP_HEARTBEAT_S.get(kind)
+        if dedup_s is not None:
+            # imza = tür + özgün detay özeti (bastırma eki imzayı bozmaz)
+            sig = f"{kind}:{hashlib.sha256(str(detail).encode()).hexdigest()[:16]}"
+            with self._lock:
+                prev = self._event_dedup.get(sig)
+                if prev is not None and (now_ms - prev[0]) < dedup_s * 1000:
+                    self._event_dedup[sig] = (prev[0], prev[1] + 1)
+                    return               # bastırıldı — sayıldı, yazılmadı
+                suppressed = prev[1] if prev is not None else 0
+                self._event_dedup[sig] = (now_ms, 0)
+            if suppressed:
+                detail = f"{detail} (+{suppressed} benzer olay bastırıldı)"
         with self._lock:
             self.db.execute("INSERT INTO risk_events VALUES (?,?,?)",
-                            (int(time.time() * 1000), kind, detail))
+                            (now_ms, kind, detail))
             self.db.commit()
 
     # ---- piyasa verisi ----------------------------------------------------
