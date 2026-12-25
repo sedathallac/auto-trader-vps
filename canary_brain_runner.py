@@ -114,6 +114,19 @@ DEFAULT_HYP031_HOLD_BARS = HOLD_H / 4.0        # 42 × 4h bar
 #     fiyatı > 0 güvenli. Sizing etkin riski 5 USDT'yi AŞMAZ.
 HYP031_MAX_STOP_PCT = 50.0
 HYP031_MIN_NOTIONAL = 6.25
+# F1(i) (2026-12-25 kaptan denetimi — operatör onayı): ham stop mesafesi
+# HYP031_MAX_STOP_PCT tavanını AŞAN (çiğ 12.96×σ_4h > %50; σ_4h > %3.86)
+# aday REDDEDİLİR. Gerekçe: tavanlı grupta bariyer 2σ_hafta'nın altına iner
+# (P(temas) ort %19.2; EV −0.81 $/hf) — tavansızda %4.6; EV +0.04 $/hf.
+# Bu bir eşik İCADI DEĞİL: mevcut HYP031_MAX_STOP_PCT'in türevi. Legacy
+# arm'i etkilemez. Sapma belgesi: results/operator_waiver_hyp031_f1_f5b_f3_*.json.
+HYP031_STOP_CAPPED = "HYP031_STOP_CAPPED"
+# F5b (2026-12-25 kaptan denetimi — operatör onayı): maliyet > prereg
+# keşif kenarı (164.4 bps/hafta; hyp031_mom_max_turn_robust.json pooled net)
+# olan aday REDDEDİLİR — funding uçları (SUPERUSDT %12.99/hf, EGLD %1.73/hf…)
+# maliyeti kenarın üstüne çıkarır; expected_net None olduğundan legacy
+# BR_COSTS_EXCEED_EXPECTED_EDGE karşılaştırması HYP-031'de yoktu.
+HYP031_COST_EDGE_MAX_BPS = 164.4
 # 2026-12-25 (kaptan denetimi F2d): yön simetrisi brain kaydında görünür —
 # açık pozisyonu olan yöndeki aday kayda HYP031_DIRECTION_OCCUPIED nedeniyle
 # REJECTED yazılır (canary_live'daki simetri kapısı yürütme anında yine SON
@@ -822,6 +835,16 @@ class BrainRunner:
         if costs is None:
             reasons.append(f"{BR_COSTS_EXCEED_EXPECTED_EDGE}:"
                            "costs_uncomputable")
+        elif costs * 100.0 > HYP031_COST_EDGE_MAX_BPS:
+            # F5b (2026-12-25 — operatör onayı): maliyet prereg keşif
+            # kenarının (164.4 bps/hafta) üstünde → aday REDDEDİLİR.
+            # K5 notu: costs %-nokta cinsindendir (0.37 = 37 bps).
+            # Eşik prereg'den türetilmiştir (uydurma yok); yalnız HYP-031
+            # arm'inde uygulanır — legacy'nin BR_COSTS_EXCEED_EXPECTED_EDGE
+            # karşılaştırması DEĞİŞMEZ.
+            reasons.append(f"{BR_COSTS_EXCEED_EXPECTED_EDGE}:"
+                           f"costs={costs * 100.0:.1f}bps>"
+                           f"{HYP031_COST_EDGE_MAX_BPS:.1f}bps")
         elif not reasons and sigma_bar is not None and closes is not None:
             # K3 (2026-12-25): arm'e özgü sizing — haftalık ufka ölçekli
             # stop (sizing_hyp031) + sabit confidence=1.0 (eski V2 8-sembol
@@ -831,6 +854,18 @@ class BrainRunner:
                 held_series, account, budget_per, budget_total_consumed,
                 hold_bars=HOLD_H / 4.0,
                 sizing=self.sizing_hyp031, confidence=HYP031_CONFIDENCE)
+            # F1(i) (2026-12-25 — operatör onayı): çiğ stop HYP031_MAX_STOP_PCT
+            # tavanını aşan (yüksek-vol) aday REDDEDİLİR. Tavanlı grupta
+            # bariyer 2σ_hafta altına iner → P(temas) %19.2, EV −0.81 $/hf
+            # (tavansız: %4.6, +0.04). Tavan uygulandığında sizing çıktısı
+            # `STOP_CAPPED:` uyarısı taşır — uyarı varlığı reddin kanıtıdır.
+            if sizing_out is not None and any(
+                    str(w).startswith("STOP_CAPPED:")
+                    for w in (sizing_out.get("warnings") or [])):
+                reasons.append(
+                    f"{HYP031_STOP_CAPPED}:"
+                    f"{sizing_out.get('stop_distance_pct')}%="
+                    f"{HYP031_MAX_STOP_PCT}%")
             # F2b (2026-12-25): boyutlama BAŞARISIZ (ör. SR_NO_RISK_BUDGET —
             # risk bütçesi dolu) aday kaydında KALICI neden olarak yazılır →
             # kayıt CANDIDATE değil REJECTED olur. Önceden kayıt CANDIDATE

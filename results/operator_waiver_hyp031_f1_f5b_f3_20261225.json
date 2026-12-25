@@ -1,0 +1,15 @@
+{
+ "schema": "operator-waiver/1",
+ "generated_utc": "2026-12-25T16:30:00+00:00",
+ "authority": "operatör — 2026-12-25: 'ONAY VERDIM' (F1(i) tavanlı aday reddi + F5b maliyet>kenar reddi + F3 risk bütçesi artışı)",
+ "change": "HYP-031 arm'i: (F1i) çiğ stop > HYP031_MAX_STOP_PCT (%50) olan aday REDDEDİLİR — HYP031_STOP_CAPPED; (F5b) canlı maliyet > prereg keşif kenarı (164.4 bps/hafta) olan aday REDDEDİLİR — BR_COSTS_EXCEED_EXPECTED_EDGE; (F3) risk bütçesi 5/10 → 10/20 USDT (env: CANARY_MAX_POSITION_NET_LOSS=10, CANARY_MAX_CANARY_NET_LOSS=20)",
+ "reason": "F1(i): tavanlı (yüksek-vol) grupta bariyer 2σ_hafta altına iner — P(temas) ort %19.2, EV −0.81 $/hf; tavansız %4.6, EV +0.04 $/hf (40/210 aday tavanlı). F5b: funding uçları (SUPERUSDT %12.99/hafta, EGLD %1.73, BMT %3.23…) maliyeti kenarın üstüne çıkarır — 6 aday >164.4 bps, 20 aday >100 bps. F3: risk 5→10 → net EV +0.025→+0.050 $/hf (medyan aday); 20 → +0.100; 50 → notional tavanı(100) bağlar, EV −0.632 (tavanlı grupta risk artışı EV'yi kötüleştirir — F1(i) bu yüzden önce).",
+ "scope": "Yalnız HYP-031 arm'i (canary_brain_runner._hyp031_record); legacy arm davranışı BİREBİR (HYP031_* sabitleri ve HYP031_COST_EDGE_MAX_BPS yalnız hyp031 kaydında kullanılır). Risk limitleri env ile ayarlanır (varsayılan 5/10 DEĞİŞMEDİ); VPS canary.env'e 10/20 yazılır.",
+ "prereg": "research/prereg_hyp031_mommax_turn_20261223.json DEĞİŞTİRİLMEDİ (sha e884cae4…). HYP-031 özgün stop/stop-bütçesi tanımlamaz (holding_H=168h) — bu eşikler mevcut HYP031_MAX_STOP_PCT tavanının türevi (eşik icadı değil) ve prereg keşif kenarı (164.4 bps) tabanlıdır; sapma bu kayıtla belgelenir.",
+ "side_effects_documented": [
+  "F3 risk artışı HYP-031 açık pozisyonlarının koruma bütçesini de etkiler (FIXED modda kural: bütçe = MAX_POSITION_NET_LOSS; mevcut pos15/16 params'ı stopBudget 5.0 taşır → doğrulama bu bağlamı kullanır, sabitten DEĞİL — mevcut pozisyonların stopu DEĞİŞMEZ).",
+  "Yeni HYP-031 girişlerinde sizing 10 USDT riskle notional ≈ 10/stop; HYP031_MAX_STOP_PCT %50 tavanı duruyor (tavanlı adaylar F1(i) ile reddedildi → fiili stop ≤%50, notional ≥ 20 USDT).",
+  "HYP031_MIN_NOTIONAL=6.25 floor'u hâlâ geçerli; F1(i) sonrası tavanlı adaylar reddedildiğinden floor'un 'risk>10' senaryosu test edildi (risk ≤ MAX_POSITION_NET_LOSS kırpması korunuyor)."
+ ],
+ "note": "PR #13 (fix/hyp031-f1-f5b-f3-20261225) — merge/deploy operatör onayıyla; VPS canary.env'e CANARY_MAX_POSITION_NET_LOSS=10 + CANARY_MAX_CANARY_NET_LOSS=20 yazıldı; monitor servis dosyasına EnvironmentFile eklendi (limit tutarlılığı)."
+}

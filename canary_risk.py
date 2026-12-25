@@ -28,6 +28,7 @@ eşik MARK_STALE_S saniyedir — aşılırsa yeni emir reddedilir (fail-closed).
 """
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -36,8 +37,14 @@ from typing import Optional
 MAX_OPEN_POSITIONS = 2
 MAX_POSITION_NOTIONAL = 100.0       # BLOK29.1 (2026-11-25): 50 → 100
 MAX_TOTAL_NOTIONAL = 100.0
-MAX_POSITION_NET_LOSS = 5.0
-MAX_CANARY_NET_LOSS = 10.0
+# F3 (2026-12-25 — operatör onayı): risk bütçesi limitleri env ile
+# ayarlanabilir (operatör kararı: HYP-031 arm'inde 5/10 → 10/20).
+# Varsayılan DEĞİŞMEZ (5.0/10.0) — env yoksa legacy davranış birebir.
+# Sapma belgesi: results/operator_waiver_hyp031_f1_f5b_f3_20261225.json.
+MAX_POSITION_NET_LOSS = float(
+    os.environ.get("CANARY_MAX_POSITION_NET_LOSS", "5.0"))
+MAX_CANARY_NET_LOSS = float(
+    os.environ.get("CANARY_MAX_CANARY_NET_LOSS", "10.0"))
 MARK_STALE_S = 30.0          # REST örneklemesi için önceden belgelenmiş eşik
 
 # SON DOĞRULAMA 2026-12-02 (P0): pozisyon zarar eşiklerinde kayan nokta

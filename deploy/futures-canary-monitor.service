@@ -27,5 +27,9 @@ After=futures-canary.service
 Type=oneshot
 User=root
 WorkingDirectory=/opt/futures-canary
+# F3 (2026-12-25): risk bütçesi limitleri env'den (CANARY_MAX_*_NET_LOSS)
+# okunur — monitor canary_live'ı import ettiğinden aynı env'i görmesi
+# gerekir (varsayılan 5/10; env yoksa davranış DEĞİŞMEZ).
+EnvironmentFile=/etc/futures-canary/canary.env
 ExecStart=/opt/futures-canary/venv/bin/python /opt/futures-canary/deploy/canary_monitor.py
 TimeoutStartSec=180
