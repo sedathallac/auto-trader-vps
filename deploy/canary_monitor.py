@@ -339,6 +339,45 @@ def _check_entry_v2_source(ck):
                      "(RUNNER_START kaydinda entry_source alani yok)"))
 
 
+def _check_hyp031_funnel(ck):
+    """F8 (2026-12-25): HYP-031 son döngü aday/uygulanabilir/sizing-atama
+    satırı — BİLGİLENDİRİCİ (OK/NA; verdict etkisi YOK). Brain funnel'ından
+    (brain_cycles.funnel_json) okunur; brain DB yoksa UNKNOWN."""
+    try:
+        b = _ro(BRAIN_DB)
+        try:
+            row = b.execute(
+                "SELECT cycle_id, decision, funnel_json FROM brain_cycles"
+                " ORDER BY cycle_id DESC LIMIT 1").fetchone()
+        finally:
+            b.close()
+    except sqlite3.Error:
+        ck.add("brain:hyp031", "UNKNOWN", "brain DB okunamadı")
+        return
+    if row is None:
+        ck.add("brain:hyp031", "NA", "cycle yok")
+        return
+    cid, dec, fj = row
+    try:
+        f = json.loads(fj or "{}")
+    except (TypeError, ValueError):
+        f = {}
+    h = f.get("hyp031")
+    if not isinstance(h, dict):
+        ck.add("brain:hyp031", "NA",
+               f"cycle {cid}: hyp031 arm aktif değil")
+        return
+    rc = f.get("rejection_reason_counts") or {}
+    ck.add("brain:hyp031", "OK",
+           f"cycle {cid} {dec}: aday={f.get('candidates')} "
+           f"({f.get('long_candidates')}L/{f.get('short_candidates')}S) "
+           f"kartil={len(h.get('long_quartile') or [])}+"
+           f"{len(h.get('short_quartile') or [])} "
+           f"sizing-atama={rc.get('SR_NO_RISK_BUDGET', 0)} "
+           f"yon-simetri={rc.get('HYP031_DIRECTION_OCCUPIED', 0)} "
+           f"spread={rc.get('BR_SPREAD_TOO_WIDE', 0)}")
+
+
 def run_checks(ck, now_ms):
     # kod sabitleri (yalnız okuma; başarısızsa muhafazakâr varsayılan)
     try:
@@ -595,6 +634,8 @@ def run_checks(ck, now_ms):
                    f"son cycle {age/3600000:.1f}h önce")
     except sqlite3.Error:
         ck.add("brain:freshness", "UNKNOWN", "brain DB okunamadı")
+    # 12b — HYP-031 aday/sizing gözlemlenebilirliği (F8; bilgilendirici)
+    _check_hyp031_funnel(ck)
     # 13 — V2 giriş kaynağı guard denetimi (v2 arşive kaldırıldı
     # 2026-12-23; yalnızca eski-env WARN tespiti kaldı).
     _check_entry_v2_source(ck)
