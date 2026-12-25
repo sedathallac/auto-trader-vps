@@ -16,7 +16,6 @@ F3   — risk bütçesi limitleri env ile ayarlanabilir
 
 Tümü sentetik; ağ YOK, canlıya yazma YOK.
 """
-import importlib
 import os
 import sys
 import unittest
@@ -137,18 +136,21 @@ class TestF3RiskBudgetEnv(unittest.TestCase):
             assert cr.MAX_CANARY_NET_LOSS == 10.0
 
     def test_env_override_loaded_on_reimport(self):
-        os.environ["CANARY_MAX_POSITION_NET_LOSS"] = "10"
-        os.environ["CANARY_MAX_CANARY_NET_LOSS"] = "20"
-        try:
-            import canary_risk as cr
-            importlib.reload(cr)
-            assert cr.MAX_POSITION_NET_LOSS == 10.0
-            assert cr.MAX_CANARY_NET_LOSS == 20.0
-        finally:
-            os.environ.pop("CANARY_MAX_POSITION_NET_LOSS", None)
-            os.environ.pop("CANARY_MAX_CANARY_NET_LOSS", None)
-            import canary_risk as cr2
-            importlib.reload(cr2)
+        """Env override AYRI SÜREÇTE doğrulanır — importlib.reload canary_risk
+        modülünü kirletir (diğer modüller 10/20 değerini tutar → CI'da 15
+        test kırılır; 2026-12-25 dersi)."""
+        import subprocess
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = ("import canary_risk as cr; "
+                "print(cr.MAX_POSITION_NET_LOSS, cr.MAX_CANARY_NET_LOSS)")
+        env = dict(os.environ)
+        env["CANARY_MAX_POSITION_NET_LOSS"] = "10"
+        env["CANARY_MAX_CANARY_NET_LOSS"] = "20"
+        out = subprocess.run([sys.executable, "-c", code], cwd=repo,
+                             env=env, capture_output=True, text=True,
+                             timeout=30)
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip() == "10.0 20.0", out.stdout
 
     def test_sizing_with_10_budget_respects_cap(self):
         """SizingBrain, risk_allowed=min(10,10,10,20)=10 ile notional'ı
