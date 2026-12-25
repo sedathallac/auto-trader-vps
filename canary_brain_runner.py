@@ -59,6 +59,7 @@ from canary_brain import (BrainScanner,
                           DECISION_CANDIDATE, DECISION_REJECTED,
                           BR_INSUFFICIENT_HISTORY,
                           BR_COSTS_EXCEED_EXPECTED_EDGE,
+                          BR_ILLIQUID_24H,
                           BR_STALE_MARKET_DATA,
                           EXECUTION_STATUS_ELIGIBLE,
                           EXECUTION_STATUS_BLOCKED,
@@ -87,6 +88,32 @@ from canary_risk import MAX_POSITION_NET_LOSS, MAX_CANARY_NET_LOSS
 import canary_quality as cq
 
 BAR_MS = 4 * 3600 * 1000
+
+# HYP-031 arm'i (2026-12-25 kök neden düzeltmeleri — K2/K3):
+#   K2: likidite tabanı prereg keşif aralığından (50k–200k; 200k → 156.2
+#       bps/hafta). Legacy 5M eşiği kartilin %84'ünü (SHORT) öldürüyordu.
+#       Varsayılan 200k — aralığın temkinli ucu; env ile değiştirilebilir.
+#   K3: confidence eski V2 8-sembol kalibrasyonundan (0.2209) DEĞİL,
+#       sabit 1.0'dan gelir (HYP-031'in kendi kanıtı: keşif 164 bps/hafta,
+#       t=3.30; forward OOS kalibrasyonu henüz yok — uydurulmaz).
+#       Stop, tutma ufkuna (holding_H=168h = 42×4h bar) ölçeklenir:
+#       stop_sigma_mult_haftalik = BRAIN_STOP_SIGMA_MULT × √42
+#       (varsayılan 2 × 6.48 ≈ 12.96 → 2σ_haftalık). 5 USDT'lik pozisyon
+#       risk bütçesi sabit kaldığından bu, stop'u haftalık gürültünün
+#       dışına taşır (2σ_4h = 0.31σ_haftalık stop haftalık tutmada ~%76
+#       olasılıkla tetiklenirdi) ve notional = 5/stop → 5-15 USDT.
+#       Daha büyük notional operatör risk-bütçesi kararıdır.
+HYP031_CONFIDENCE = 1.0
+DEFAULT_HYP031_MIN_QUOTE_VOLUME_24H = 200_000.0
+DEFAULT_HYP031_HOLD_BARS = HOLD_H / 4.0        # 42 × 4h bar
+# K3 emniyet sınırları (canary_brain_sizing max_stop_pct / min_notional):
+#   HYP031_MAX_STOP_PCT: haftalık ölçekli stop üst sınırı. Yüksek-vol
+#     sembolde 12.96×σ_4h > %100 olabiliyordu → koruma stop fiyatı ≤0.
+#   HYP031_MIN_NOTIONAL: koruma stop'u sabit 5 USDT bütçeden türer
+#     (mesafe = 5/notional); notional ≥ 6.25 → mesafe ≤ %80 → LONG stop
+#     fiyatı > 0 güvenli. Sizing etkin riski 5 USDT'yi AŞMAZ.
+HYP031_MAX_STOP_PCT = 50.0
+HYP031_MIN_NOTIONAL = 6.25
 
 # EK AŞAMA B (K2) 2026-11-29: korelasyon hizalama politikası sabitleri.
 # Ortak timestamp'te ardışık-bar getiri çifti alt sınırı — altında korelasyon
@@ -309,6 +336,9 @@ class BrainRunner:
                  max_spread_pct: float = 0.10,
                  market_max_age_ms: int = 120_000,
                  stop_sigma_mult: float = 2.0,
+                 hyp031_min_quote_volume_24h: float =
+                 DEFAULT_HYP031_MIN_QUOTE_VOLUME_24H,
+                 hyp031_stop_sigma_mult: Optional[float] = None,
                  canary_db_path: Optional[str] = None,
                  account_key: Optional[str] = None,
                  account_secret: Optional[str] = None,
@@ -336,6 +366,17 @@ class BrainRunner:
         self.scanner = BrainScanner(min_quote_volume_24h=min_quote_volume_24h,
                                     max_spread_pct=max_spread_pct)
         self.sizing = SizingBrain(stop_sigma_mult=stop_sigma_mult)
+        # HYP-031 arm'i (2026-12-25 K2/K3): arm'e özgü likidite tabanı +
+        # haftalık ufka ölçekli stop mesafesi. Legacy `self.sizing` ve
+        # `self.scanner` DEĞİŞMEZ.
+        self.hyp031_min_quote_volume_24h = hyp031_min_quote_volume_24h
+        self.hyp031_stop_sigma_mult = (
+            hyp031_stop_sigma_mult if hyp031_stop_sigma_mult is not None
+            else stop_sigma_mult * math.sqrt(DEFAULT_HYP031_HOLD_BARS))
+        self.sizing_hyp031 = SizingBrain(
+            stop_sigma_mult=self.hyp031_stop_sigma_mult,
+            max_stop_pct=HYP031_MAX_STOP_PCT,
+            min_notional=HYP031_MIN_NOTIONAL)
         self.market_max_age_ms = market_max_age_ms
         self.canary_db_path = canary_db_path
         self.account_key = account_key
@@ -560,7 +601,8 @@ class BrainRunner:
     # ---- boyutlama (legacy akıştan ÇIKARMA; davranış birebir) ----------------
     def _size_direction(self, s, d, gates, closes, sigma_bar, bar_ts_s,
                         held_risk, held_series, account, budget_per,
-                        budget_total_consumed, hold_bars=None):
+                        budget_total_consumed, hold_bars=None,
+                        sizing=None, confidence=None):
         """Maliyet + korelasyon + bütçe sözleşmeleriyle yön boyutlaması.
         Legacy run_cycle bloğundan kelimesi kelimesine ÇIKARILDİ (V2 yolu
         aynı sözleşmeyi paylaşır — ayrı boyutlama mantığı İCAT EDİLMEZ).
@@ -568,6 +610,10 @@ class BrainRunner:
         None → legacy kalibrasyon beklentisi (cq_model_hold_bars; mevcut
         çağrıların davranışı DEĞİŞMEZ). HYP-031 arm'i prereg holding_H'yi
         (168h = 42×4h bar) geçirir — kendi tutma sözleşmesi budur.
+        sizing / confidence (2026-12-25 K3, opsiyonel): HYP-031 arm'i
+        KENDİ sizing motorunu (haftalık ufka ölçekli stop) ve sabit
+        confidence=1.0'ı geçirir; None → legacy davranış BİREBİR
+        (self.sizing + calibration_confidence(d)).
         Dönüş: SizingBrain çıktısı | None (maliyet hesaplanamadı)."""
         costs = roundtrip_cost_pct(
             gates[s].spread_pct, gates[s].last_funding_rate,
@@ -588,12 +634,13 @@ class BrainRunner:
         tot_rem = (0.0 if budget_per is None else max(
             0.0, MAX_CANARY_NET_LOSS
             - (budget_total_consumed or 0.0)))
-        return self.sizing.size(
+        return (sizing or self.sizing).size(
             price=gates[s].price, sigma_bar=sigma_bar,
             roundtrip_cost_pct=costs,
             position_budget_remaining=pos_rem,
             total_budget_remaining=tot_rem,
-            confidence=calibration_confidence(d),
+            confidence=(confidence if confidence is not None
+                        else calibration_confidence(d)),
             held_positions=held,
             available_balance=(account or {}).get("available_balance"),
             brackets=None,     # bracket entegrasyonu takip; canlı emir
@@ -724,6 +771,10 @@ class BrainRunner:
                 reasons.append(f"{BR_INSUFFICIENT_HISTORY}:sigma_unavailable")
         # maliyet modeli: prereg holding_H = 168h = 42×4h bar (legacy
         # kalibrasyon tutma beklentisi hyp031 kaydına AKTARILMAZ)
+        # K5 notu (2026-12-25): canlı maliyet modeli (taker 2×0.05% +
+        # slipaj 2×0.03% + funding 42×0.005% ≈ 37 bps) prereg'in 20 bps
+        # varsayımından yüksektir — forward raporlamada prereg kıyası bu
+        # farkla okunmalıdır (kayıtta görünür: expected_transaction_costs_pct).
         costs = (roundtrip_cost_pct(gate.spread_pct,
                                     gate.last_funding_rate, HOLD_H / 4.0)
                  if gate is not None else None)
@@ -731,10 +782,14 @@ class BrainRunner:
             reasons.append(f"{BR_COSTS_EXCEED_EXPECTED_EDGE}:"
                            "costs_uncomputable")
         elif not reasons and sigma_bar is not None and closes is not None:
+            # K3 (2026-12-25): arm'e özgü sizing — haftalık ufka ölçekli
+            # stop (sizing_hyp031) + sabit confidence=1.0 (eski V2 8-sembol
+            # kalibrasyonu 0.2209 HYP-031'e UYGULANMAZ).
             sizing_out = self._size_direction(
                 s, d, gates, closes, sigma_bar, bar_ts[s], held_risk,
                 held_series, account, budget_per, budget_total_consumed,
-                hold_bars=HOLD_H / 4.0)
+                hold_bars=HOLD_H / 4.0,
+                sizing=self.sizing_hyp031, confidence=HYP031_CONFIDENCE)
         # P0-B: execution engelleri skor ÜRETİLDİKTEN sonra adaylığı bağlar
         reasons.extend(exec_reasons)
         decision = (DECISION_REJECTED if reasons else DECISION_CANDIDATE)
@@ -812,11 +867,28 @@ class BrainRunner:
         # adaylığına uygulanır).
         artifact_exec = ((scanner_info or {}).get("scanner_ok", {})
                          .get("artifact_exec_reasons", {}))
+        _hyp031_exec = self.entry_source == ENTRY_SOURCE_HYP031
         exec_reasons = {}
         for s in analysis:
             # Karar-anı anlık görüntüsü (taze) önce; tarayıcı artefaktındaki
             # AYNI kategori nedeni (tarama-anı ölçümü) tekilleştirilir —
             # kayıtta/neden sayımında çift satır YOK (karar değişmez).
+            if _hyp031_exec:
+                # HYP-031 (2026-12-25 K2): arm'e özgü likidite tabanı
+                # (prereg 50k–200k; legacy 5M DEĞİL). Tarayıcı artefaktının
+                # legacy eşikle üretilmiş BR_ILLIQUID_24H nedeni bu arm'de
+                # GEÇERSİZ → düşer (canlı taze ölçümle yeniden hesaplandı);
+                # spread/funding nedenleri AYNEN korunur (eşikler aynı).
+                live = tuple(gate_execution_reasons(
+                    gates[s],
+                    min_quote_volume_24h=self.hyp031_min_quote_volume_24h,
+                    max_spread_pct=self.scanner.max_spread_pct))
+                seen_prefix = {r.split(":")[0] for r in live}
+                exec_reasons[s] = live + tuple(
+                    r for r in (artifact_exec.get(s) or ())
+                    if r.split(":")[0] not in seen_prefix
+                    and r.split(":")[0] != BR_ILLIQUID_24H)
+                continue
             live = tuple(gate_execution_reasons(
                 gates[s],
                 min_quote_volume_24h=self.scanner.min_quote_volume_24h,
@@ -1307,6 +1379,12 @@ def main():
                                              "120000")),
         stop_sigma_mult=float(os.environ.get("BRAIN_STOP_SIGMA_MULT",
                                              "2.0")),
+        # HYP-031 arm'i (2026-12-25 K2/K3) — legacy değerler DEĞİŞMEDİ.
+        hyp031_min_quote_volume_24h=float(os.environ.get(
+            "BRAIN_HYP031_MIN_QUOTE_VOLUME_24H", "200000")),
+        hyp031_stop_sigma_mult=(float(os.environ["BRAIN_HYP031_STOP_SIGMA_MULT"])
+                                if os.environ.get(
+                                    "BRAIN_HYP031_STOP_SIGMA_MULT") else None),
         canary_db_path=os.environ.get(
             "BRAIN_CANARY_DB", "/var/lib/futures-canary/canary_live.db"),
         # AŞAMA 3: boş dizge → None (eski davranış); üretim unit dosyası

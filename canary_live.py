@@ -2044,7 +2044,16 @@ class LiveCanary:
                 + "; ".join(detail)[:180] + ")")
 
     def _tf_gate_required(self):
-        """Aşama 5: beşli yön kapısı bu kurulumda ZORUNLU mu?"""
+        """Aşama 5: beşli yön kapısı bu kurulumda ZORUNLU mu?
+
+        HYP-031 (2026-12-25 K1 düzeltmesi — kök neden raporu): haftalık
+        kesitsel momentum stratejisi 5m+15m+1h+4h+1d oybirliği ön
+        filtresiyle yapısal olarak çelişir (cycle 166–172: adayların
+        %70–97'si elendi, SHORT kartilinin 17/17'si "eksik_tf" → kısa
+        bacak hiç açılmadı). Bu kapı HYP-031 arm'inde UYGULANMAZ; legacy
+        arm'de davranış BİREBİR korunur."""
+        if self.entry_source == ENTRY_SOURCE_HYP031:
+            return False
         return self.tf_gate_mode == TF_GATE_REQUIRED
 
     def _mint_tf_gate_token(self, symbol, direction, decision_cycle_id,
@@ -2427,6 +2436,14 @@ class LiveCanary:
         except (TypeError, ValueError, ExchangeUnavailable):
             rate = None
         hold_bars = CALIBRATION_8SYM[direction]["oos_hold_bars"]
+        if self.entry_source == ENTRY_SOURCE_HYP031:
+            # 2026-12-25 K3 tutarlılığı: HYP-031 arm'i — sabit
+            # confidence=1.0 ve holding_H (42×4h bar) tutma ufku; eski V2
+            # 8-sembol kalibrasyonu bu arm'e UYGULANMAZ.
+            hold_bars = _HYP031_HOLD_H / 4.0
+            confidence = 1.0
+        else:
+            confidence = calibration_confidence(direction)
         costs = roundtrip_cost_pct(spread_pct, rate, hold_bars)
         if costs is None:
             return _ret([DS_COSTS_UNAVAILABLE +
@@ -2454,7 +2471,8 @@ class LiveCanary:
                          "comm_status": (pos.get("entry_comm_status")
                                          or "UNKNOWN")})
         # 5) kanıt gücü (OOS kalibrasyon — yalnız KESİNTİ yönünde)
-        confidence = calibration_confidence(direction)
+        # K3 (2026-12-25): confidence yukarıda arm'e göre belirlendi
+        # (legacy: calibration_confidence; HYP-031: sabit 1.0).
         # 6) bracket + filtre
         brackets = (self.liq.brackets or {}).get(symbol)
         return dynamic_size(
@@ -6841,17 +6859,26 @@ class LiveCanary:
 
     @staticmethod
     def _brain_candidate_order_key_hyp031(dec):
-        """HYP-031 aday sıralaması — composite_z (signal_score) azalan;
-        eksik skor → sona + BRAIN_ORDER_DEMOTE. Legacy anahtarın donmuş
-        sözleşmesinden AYRI varyinganttır (V2 order_key_v2 deseni):
-        hyp031 kayıtlarında expected_net YOKTUR (uydurulmaz — kenar
-        iddiası kesitsel kompozittedir). Karar kimliği/idempotency
-        anahtarı (decision_id, brainsig:) DEĞİŞMEDİ."""
+        """HYP-031 aday sıralaması — KANAT-İÇİ en güçlü üye önce:
+        LONG kanadı composite_z AZALAN (en yüksek z önce), SHORT kanadı
+        composite_z ARTAN (en negatif z = en güçlü short önce). İki kanat
+        arasında sıra |composite_z| büyükten küçüğe (en güçlü mutlak sinyal
+        önce). 2026-12-25 düzeltmesi: eski anahtar tüm adayları z azalan
+        sıralıyordu — LONG kanadında doğruydu ama SHORT kanadında EN ZAYIF
+        üyeyi öne alıyordu (kısa bacak hiç açılmazken görünmeyen kusur).
+        Eksik skor → sona + BRAIN_ORDER_DEMOTE. Legacy anahtarın donmuş
+        sözleşmesinden AYRI varyanttır: hyp031 kayıtlarında expected_net
+        YOKTUR (uydurulmaz — kenar iddiası kesitsel kompozittedir).
+        Karar kimliği/idempotency anahtarı (decision_id, brainsig:)
+        DEĞİŞMEDİ."""
         score = ((dec.record or {}).get("signal_score")
                  if isinstance(dec.record, dict) else None)
-        return (1 if score is None else 0,
-                -(score if isinstance(score, (int, float)) else 0.0),
-                dec.decision_id)
+        if not isinstance(score, (int, float)):
+            return (1, 0.0, dec.decision_id)
+        # küçük değer = önce: LONG → -z (en yüksek z); SHORT → +z (en
+        # negatif z). Kanatlar arası karşılaştırma |z|'yi sıralar.
+        wing_rank = -score if dec.direction > 0 else score
+        return (0, wing_rank, dec.decision_id)
 
     # HYP-031 HAFTA SLOTU (2026-12-24 mimari düzeltme — churn kapanışı):
     # kesitsel faktörler T_R çapa barında DONAR; aynı haftanın her 4h
@@ -7046,6 +7073,48 @@ class LiveCanary:
                 _slot_ok.append(d)
             ordered = _slot_ok
             tick["hyp031_week_slot_skipped"] = hyp031_slot_skipped
+            # P1-4 (2026-12-25, kök neden raporu): DOLAR-NÖTR SİMETRİ —
+            # HYP-031 arm'inde aynı yönde en fazla 1 açık pozisyon.
+            # 2-pozisyon cap'i dolar-nötr stratejide ancak 1 LONG + 1 SHORT
+            # ile anlamlıdır; aksi halde ilk iki slot aynı kanattan dolar
+            # (canlı gözlem: RIVER+VVV iki LONG — kısa bacak yok).
+            # Açık pozisyonu olan yöndeki aday bu döngüde değerlendirilmez
+            # (RETRYABLE_BLOCK — kalıcı ret YOK; karşı bacak adayı sırayla
+            # değerlendirilir; pozisyon kapanınca o yön yeniden açılır).
+            _open_dirs = {}
+            for _p in self.rm.open_positions():
+                _open_dirs[_p["direction"]] = \
+                    _open_dirs.get(_p["direction"], 0) + 1
+            _dir_skipped = []
+            if _open_dirs:
+                _sym_ok = []
+                for d in ordered:
+                    if _open_dirs.get(d.direction, 0) >= 1:
+                        _wrote = self._brain_retryable_block(
+                            d.decision_id, now_ms)
+                        _dir_skipped.append({
+                            "decision_id": d.decision_id,
+                            "symbol": d.symbol, "direction": d.direction,
+                            "already_consumed": not _wrote})
+                        self._log("live_orders.jsonl", {
+                            "t": now_ms,
+                            "kind": "HYP031_DIRECTION_SYMMETRY_SKIP",
+                            "decision_id": d.decision_id,
+                            "symbol": d.symbol,
+                            "direction": d.direction,
+                            "action": ("RETRYABLE_BLOCK" if _wrote
+                                       else "ALREADY_CONSUMED_NO_REWRITE"),
+                            "note": "aynı yönde açık pozisyon var — "
+                                    "dolar-nötr simetri (1 LONG + 1 SHORT)"
+                        })
+                        self.rm._event(
+                            "HYP031_DIRECTION_SYMMETRY_SKIP",
+                            f"{d.symbol} yön {d.direction} — aynı yönde "
+                            "açık pozisyon (1L+1S simetri)")
+                        continue
+                    _sym_ok.append(d)
+                ordered = _sym_ok
+            tick["hyp031_direction_skipped"] = _dir_skipped
         # AŞAMA 6 (§5) — beşli konsensüs ÖN FİLTRESİ: REQUIRED modda bu
         # döngünün kesitinde TF kapısını GEÇMEYEN aday emir zincirine
         # ALINMAZ (kalite sıralaması yalnız YÜRÜTÜLEBİLİR adaylar arasında
