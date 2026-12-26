@@ -181,6 +181,8 @@ class BinanceFuturesClient:
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self._sleep = sleep or time.sleep
         self._rate_cooldown_until_ms = 0
+        self.last_used_weight_1m = None
+        self.last_used_weight_ts_ms = None
         # GÖREV 2026-12-09 (P0): -2015 auth-geri-çekilme penceresi (duvar
         # saati ms). İlk -2015 sonrası imzalı GET'ler pencere boyunca
         # ExchangeUnavailable yükseltir (bkz. AUTH_ERROR_BACKOFF_MS).
@@ -298,6 +300,16 @@ class BinanceFuturesClient:
                 raise UnknownResult(http_method, path, cid, e)
             raise ExchangeUnavailable(f"{http_method} {path}: "
                                       f"{sanitize_exception_text(e)}")
+        # PROVENANCE (2026-12-26): X-MBX-USED-WEIGHT-1M telemetrisi —
+        # probe butcesi bu header ile uyumlu (mevcut rate-limit davranisi
+        # DEGISMEZ).
+        try:
+            _w = r.headers.get("X-MBX-USED-WEIGHT-1M")
+            if _w is not None:
+                self.last_used_weight_1m = int(_w)
+                self.last_used_weight_ts_ms = self._clock_ms()
+        except (TypeError, ValueError):
+            pass
         if r.status_code in (429, 418):
             # AŞAMA 7 (S7-B): rate limit — soğumaya gir (aşağıda istisna
             # yükselir; hata gövdesi ASLA veri gibi döndürülMEZ)

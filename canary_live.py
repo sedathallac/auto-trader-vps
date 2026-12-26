@@ -1472,8 +1472,18 @@ class LiveCanary:
             YAPILMAZ — _finalize_close None dönerken hiçbiri üretilmedi);
           - OPEN / SAFE_EXIT / başka durum → uzlaştırma başarılı SAYILMAZ
             (False → UNRESOLVED; kanıtlı kapanış deftere işlenmemiş)."""
+        # review fix: kanit kaynagina gore exit_comm_status dogru yazilir
+        # (userTrades/protection provenance -> CONFIRMED; startup_reconcile
+        # yanit-tahmini -> ESTIMATED). Varsayilan UNKNOWN korunur.
+        _status = "UNKNOWN"
+        if source in ("user_trades_provenance",
+                      "protection_trigger_provenance"):
+            _status = "CONFIRMED"
+        elif source == "startup_reconcile":
+            _status = "ESTIMATED"
         if self._finalize_close(pos, exit_px, exit_comm, now_ms,
-                                source=source) is not None:
+                                source=source,
+                                exit_comm_status=_status) is not None:
             return True
         row = self._db_fetchone(
             "SELECT status FROM positions WHERE pos_id=?",
@@ -3554,59 +3564,309 @@ class LiveCanary:
             "userTrades doğrulaması risk döngüsünde")
         return est, "UNKNOWN"
 
-    def _confirm_entry_commission(self, pos, now):
-        """UNKNOWN giriş komisyonunu userTrades'ten DOĞRULA (AŞAMA 5.2 —
-        GÖREV 8 P0'dan taşındı).
+    # ENTRY_COMM_PROBE_* (2026-12-26) — CANARY kaynakli gerekce:
+    # * Binance USD-M docs: GET /fapi/v1/userTrades weight = 5 (per symbol).
+    # * IP request-weight limit 2400/dk (proje: canary_brain_runner.py:23;
+    #   canary_research WEIGHT_CEILING=2000). Ayni IP'de futures-brain
+    #   (BRAIN_WEIGHT_BUDGET_1M=400/dk tampon) + futures-canary + scanner +
+    #   recorder paylasir. Canary_live ayri surec; merkezi RateScheduler
+    #   yalniz brain_runner'dadir (canary_live onu import ETMEZ — ayri
+    #   exchange istemcisi + kendi risk-loop'u). Bu yuzden ayrilmis, acikca
+    #   sinirli probe payi: 60 weight/dk = 12 userTrades cagrisi/dk
+    #   (~2400'in %2.5'i; brain 400 + canary normal yuku ~200-300 altinda
+    #   pay birakir) ve 4 cagri/pass (60s kadans -> 4*5=20 weight, 60'in
+    #   altinda). Header telemetrisi canary_exchange.last_used_weight_1m
+    #   ile izlenir; asilirsa exchange 429/418 cooldown'u (mevcut S7-B)
+    #   fail-closed devreye girer.
+    ENTRY_COMM_PROBE_MAX_CALLS_PER_PASS = 4
+    ENTRY_COMM_PROBE_WEIGHT_PER_CALL = 5
+    ENTRY_COMM_PROBE_WEIGHT_BUDGET_60S = 60
+    # Binance USD-M docs: GET /fapi/v1/userTrades returns only the last
+    # 3 CALENDAR MONTHS (not a fixed 90 days: months differ 28-31 days).
+    # Older fills are permanently unreachable -> an old position's entry
+    # fill history cannot be obtained (UNRECONCILABLE). Calendar-month
+    # computation avoids early-misclassification (e.g. 92-day 3-month span
+    # would be wrongly marked UNRECONCILABLE by a 90-day constant).
+    ENTRY_COMM_USER_TRADES_HISTORY_MS = 90 * 86400 * 1000  # legacy (deprecated)
+    ENTRY_COMM_PROBE_SYMBOL_PAGE_LIMIT = 1000
 
-        Kanıt zinciri (uydurma değer YOK; yalnız salt-okunur userTrades GET):
-          1. defterdeki pos_id'li ENTRY emrinin saklanmış yanıtı → orderId
-             + provenance (clientOrderId/symbol/side ↔ defter);
-          2. userTrades penceresi GERÇEK fill zamanından (fills[].time >
-             updateTime > entry_ts) başlar;
-          3. yalnız orderId'si giriş emrine EŞİT + sembolü uyuşan + yönü
-             tutan fill'ler adaydır (orderId tek-emir kanıtı — ilgisiz
-             aynı-sembol işlem karışamaz);
-          4. miktar çapraz doğrulaması: aday fill miktar toplamı ==
-             saklanan executedQty (eksik geçmiş → kanıt YOK, UNKNOWN kalır);
-          5. tamamı USDT → fill'ler entry_fills'e idempotent yazılır +
-             positions.entry_comm KESİN toplamla CONFIRMED yazılır;
-             USDT dışı varlık → ESTIMATED (tahmin kalıcı, çevrim YOK);
-             aday YOK → UNKNOWN (sonraki döngü yeniden dener).
-        CONFIRMED asla ezilmez (set_entry_comm koruması)."""
+    @staticmethod
+    def _three_calendar_months_back_ms(now_ms):
+        """Return epoch ms for the same day/time three CALENDAR months
+        before now_ms (clamped to month end if the day does not exist).
+        Binance userTrades history window = last 3 calendar months."""
+        import calendar
+        import datetime as _dt
+        dt = _dt.datetime.fromtimestamp(int(now_ms) / 1000.0,
+                                        tz=_dt.timezone.utc)
+        y = dt.year
+        m = dt.month - 3
+        while m <= 0:
+            m += 12
+            y -= 1
+        last_day = calendar.monthrange(y, m)[1]
+        day = min(dt.day, last_day)
+        back = dt.replace(year=y, month=m, day=day)
+        return int(back.timestamp() * 1000)
+
+    def _entry_comm_history_cutoff(self, now_ms):
+        """Calendar-month-aware cutoff (3 months back)."""
+        return self._three_calendar_months_back_ms(now_ms)
+
+    def _probe_entry_commissions(self, now=None, owner=None):
+        """ENTRY entry_comm reconciliation queue.
+
+        State machine:
+          UNKNOWN         -> retryable
+          ESTIMATED       -> retryable (stays in the queue until the real
+                             commission is found; the value remains a
+                             provisional estimate for PnL)
+          CONFIRMED       -> TERMINAL (never re-queried, never overwritten)
+          RETRYABLE_ERROR -> retried at persisted next_retry_at
+          UNRECONCILABLE  -> only on a proven permanent obstacle (userTrades
+                             90-day history limit; terminal_reason +
+                             terminal_at persisted)
+
+        Constraints:
+          - DB claim (BEGIN IMMEDIATE via RM.probe_claim): a position is
+            never queried by two workers at once; expired claim TTL allows
+            safe recovery.
+          - next_retry_at > now -> not queried (persisted; survives restart).
+          - per-pass call cap + rolling-60s weight budget (userTrades
+            weight 5); no blocking sleep; budget exhaustion -> deferred.
+          - CLOSED-first, pos_id order; bounded batch -> no starvation
+            (deferred records remain queued, never lost).
+          - symbol grouping: one userTrades call per symbol per pass
+            (symbol/date-range cache).
+          - Binance 3-month history limit: if the fill window is older than
+            the cutoff and no evidence exists -> UNRECONCILABLE (never a
+            silent zero fee).
+        Returns {"confirmed": [...], "calls": N, "deferred": M,
+                 "unreconcilable": [...], "errors": N}."""
+        if now is None:
+            now = self._now()
+        if owner is None:
+            import socket
+            owner = f"pid={os.getpid()}:{socket.gethostname()}"
+        out = {"confirmed": [], "calls": 0, "deferred": 0,
+               "unreconcilable": [], "errors": 0}
+        # due pending ids: UNKNOWN/ESTIMATED, non-terminal, retry due
+        due = self.rm.probe_due_ids(now)
+        if not due:
+            return out
+        # global (shared-IP) rolling-60s weight budget in DB (BEGIN IMMEDIATE):
+        # ALL worker processes sharing this DB/IP share ONE window.
+        # header telemetry: if X-MBX-USED-WEIGHT-1M is high, defer (safe).
+        hdr = self._probe_ip_header_used(now)
+        if hdr is not None and hdr >= self.ENTRY_COMM_PROBE_HEADER_DEFER_WEIGHT:
+            out["deferred"] = len(due)
+            out["header_deferred"] = True
+            return out
+        # cooldown (429/418) from exchange client -> defer (do not hammer)
+        if self._probe_in_exchange_cooldown(now):
+            out["deferred"] = len(due)
+            out["cooldown_deferred"] = True
+            return out
+        # symbol cache for this pass: (symbol, window_start) -> trades list
+        sym_cache = {}
+        for pid in due:
+            if out["calls"] >= self.ENTRY_COMM_PROBE_MAX_CALLS_PER_PASS:
+                out["deferred"] += 1
+                continue
+            # review fix: claim FIRST, reserve only for claimed work — a
+            # skipped (None/CONFIRMED/claimed-by-other) position must not
+            # consume a shared-quota weight slot.
+            pos = self.rm._pos(pid)
+            if pos is None:
+                continue
+            if (pos.get("entry_comm_status") or "UNKNOWN") == "CONFIRMED":
+                continue
+            cl = self.rm.probe_claim(pid, owner, now)
+            if not cl.get("claimed"):
+                out["deferred"] += 1
+                continue
+            resv = self.rm.probe_ip_reserve(
+                now, self.ENTRY_COMM_PROBE_WEIGHT_PER_CALL, owner,
+                self.ENTRY_COMM_PROBE_WEIGHT_BUDGET_60S,
+                header_weight=hdr,
+                header_hard_cap=self.ENTRY_COMM_PROBE_HEADER_DEFER_WEIGHT)
+            if not resv.get("reserved"):
+                out["deferred"] += 1
+                if resv.get("reason") == "header_high":
+                    out["header_deferred"] = True
+                self.rm.probe_cancel_claim(pid, owner, now)
+                continue
+            try:
+                res = self._confirm_entry_commission(
+                    pos, now, symbol_cache=sym_cache,
+                    now_for_history=now)
+            except Exception as e:
+                out["errors"] += 1
+                self.rm.probe_release(pid, owner, now,
+                                      error_class=type(e).__name__)
+                self.rm._event("ENTRY_COMM_PROBE_ERROR",
+                               f"{pos['symbol']}: {type(e).__name__}: {e}")
+                continue
+            calls_delta = int(res.get("calls", 0)) if isinstance(res, dict) \
+                else 0
+            if calls_delta:
+                out["calls"] += calls_delta
+            after = self.rm._pos(pid)
+            status = (after.get("entry_comm_status") or "UNKNOWN")
+            if status == "CONFIRMED":
+                out["confirmed"].append(pid)
+                if after.get("status") == "CLOSED":
+                    self._refresh_closed_position_net(pid, now)
+                self.rm.probe_release(pid, owner, now, error_class=None,
+                                      retry_delay_ms=0)
+            elif isinstance(res, dict) and res.get("unreconcilable"):
+                out["unreconcilable"].append(pid)
+                self.rm.probe_release(
+                    pid, owner, now,
+                    error_class="UNRECONCILABLE",
+                    terminal_status="UNRECONCILABLE",
+                    terminal_reason=res.get("reason") or "history_limit")
+            else:
+                err = res.get("error_class") if isinstance(res, dict) else None
+                self.rm.probe_release(pid, owner, now,
+                                      error_class=err or "PENDING")
+        return out
+
+    def _entry_comm_probe_call_count(self):
+        return int(getattr(self, "_entry_comm_user_trades_calls", 0))
+
+    # header defer threshold: X-MBX-USED-WEIGHT-1M >= this -> defer probe.
+    # IP limit 2400/min (project refs). brain 400 budget + canary normal load
+    # ~200-300; defer threshold 1000 leaves wide safe margin while catching
+    # abnormal usage (e.g. external traffic on shared IP).
+    ENTRY_COMM_PROBE_HEADER_DEFER_WEIGHT = 1000
+
+    def _probe_ip_header_used(self, now_ms):
+        """Fresh X-MBX-USED-WEIGHT-1M header (from exchange client or DB
+        meta written by earlier workers); None if unavailable -> safe
+        (budget rules still apply)."""
+        w = getattr(self.exchange, "last_used_weight_1m", None)
+        ts = getattr(self.exchange, "last_used_weight_ts_ms", None)
+        if w is not None and ts is not None and \
+                int(now_ms) - int(ts) <= 60_000:
+            try:
+                self.rm.probe_ip_note_used_weight(int(w), int(ts))
+            except Exception:
+                pass
+            return int(w)
+        try:
+            return self.rm.probe_ip_used_weight_header(int(now_ms))
+        except Exception:
+            return None
+
+    def _probe_in_exchange_cooldown(self, now_ms):
+        """True if exchange client is in 429/418 cooldown (or auth backoff)
+        -> probe must not hammer the API (existing S7-B semantics)."""
+        for attr in ("_rate_cooldown_until_ms", "_auth_error_until_ms"):
+            try:
+                until = int(getattr(self.exchange, attr, 0) or 0)
+            except (TypeError, ValueError):
+                until = 0
+            if until > int(now_ms):
+                return True
+        return False
+
+    def _refresh_closed_position_net(self, pos_id, now=None):
+        """Kapanmis pozisyonda entry_comm CONFIRMED'a gecince exit_audit
+        net_realized_pnl'i guncelle (idempotent). positions.realized
+        bruttur; net loss position_net_loss'tan okunur."""
+        try:
+            pos = self.rm._pos(pos_id)
+            rows = self.rm.get_exit_audit(pos_id)
+            fund = self.rm.db.execute(
+                "SELECT COALESCE(SUM(amount),0) FROM funding WHERE pos_id=?",
+                (pos_id,)).fetchone()[0]
+            for a in rows:
+                net = ((pos.get("realized") or 0)
+                       - (pos.get("entry_comm") or 0)
+                       - (a.get("commission") or 0) + (fund or 0))
+                self.rm.note_exit_audit(
+                    pos_id, a["exit_client_id"], net_realized_pnl=net,
+                    funding=fund, commission=a.get("commission"),
+                    realized_pnl=pos.get("realized"))
+        except Exception:
+            pass
+
+    def _confirm_entry_commission(self, pos, now, symbol_cache=None,
+                                  now_for_history=None):
+        """UNKNOWN/ESTIMATED giris komisyonunu userTrades'ten DOGRULA.
+        (ASAMA 5.2 — GOREV 8 P0'dan tasindi; 2026-12-26 retryable ESTIMATED
+        + kalici retry state + 3 ay erisim siniri + sembol gruplama.)
+
+        Kanit zinciri (uydurma deger YOK; yalniz salt-okunur userTrades GET):
+          1. defterdeki pos_id'li ENTRY emrinin saklanmis yaniti -> orderId
+             + provenance (clientOrderId/symbol/side <-> defter);
+          2. userTrades penceresi GERCEK fill zamanindan baslar;
+          3. yalniz orderId'si giris emrine ESIT + sembolu uyusan + yonu
+             tutan fill'ler adaydir;
+          4. miktar capraz dogrulamasi: aday fill miktar toplami ==
+             saklanan executedQty (eksik gecmis -> kanit YOK, retryable);
+          5. tamami USDT -> fill'ler entry_fills'e idempotent yazilir +
+             positions.entry_comm KESIN toplamla CONFIRMED yazilir;
+             USDT disi varlik -> ESTIMATED (tahmin; retryable);
+             aday YOK -> UNKNOWN (retryable);
+             startTime 3 ay (90 gun) sinirindan eski -> UNRECONCILABLE.
+        CONFIRMED asla ezilmez (set_entry_comm korumasi).
+        Donus: {"status": ..., "calls": N, ...} (probe butcesi icin)."""
         if (pos.get("entry_comm_status") or "UNKNOWN") == "CONFIRMED":
-            return
+            return {"status": "CONFIRMED", "calls": 0}
         row = self._entry_order_row(pos["pos_id"])
         if row is None:
-            return
+            return {"status": "NO_ORDER_ROW", "calls": 0}
         cid, result_json = row
         try:
             r = json.loads(result_json or "{}")
         except (TypeError, ValueError):
-            return
+            return {"status": "BAD_ORDER_JSON", "calls": 0}
         if not isinstance(r, dict):
-            return
-        # provenance: saklanan yanıt bu defter satırının emri mi
+            return {"status": "BAD_ORDER_JSON", "calls": 0}
         if r.get("clientOrderId") != cid or r.get("symbol") != pos["symbol"]:
-            return
+            return {"status": "PROVENANCE_MISMATCH", "calls": 0}
         side = r.get("side")
         if side not in ("BUY", "SELL"):
-            return
+            return {"status": "BAD_SIDE", "calls": 0}
         if (1 if side == "BUY" else -1) != pos["direction"]:
-            return
+            return {"status": "DIRECTION_MISMATCH", "calls": 0}
         order_id = r.get("orderId")
         if order_id is None:
-            return
+            return {"status": "NO_ORDER_ID", "calls": 0}
         entry_qty = float(r.get("executedQty") or 0)
         if entry_qty <= 0:
-            return
+            return {"status": "NO_QTY", "calls": 0}
         window_start = self._entry_fill_ts(r, pos["entry_ts"])
         if window_start <= 0:
-            return
-        try:
-            trades = self.exchange.user_trades(pos["symbol"],
-                                               start_ms=window_start)
-        except (ExchangeUnavailable, BinanceApiError):
-            return                      # sonraki döngü yeniden dener
+            return {"status": "NO_WINDOW", "calls": 0}
+        now_ref = int(now_for_history if now_for_history is not None
+                      else now)
+        cutoff = self._entry_comm_history_cutoff(now_ref)
+        if window_start < cutoff:
+            return {"status": "UNRECONCILABLE", "unreconcilable": True,
+                    "reason": "userTrades_90day_history_limit",
+                    "error_class": "UNRECONCILABLE", "calls": 0}
+        calls = 0
+        cache_key = (pos["symbol"], int(window_start))
+        if symbol_cache is not None and cache_key in symbol_cache:
+            trades = symbol_cache[cache_key]
+        else:
+            try:
+                self._entry_comm_user_trades_calls = (
+                    self._entry_comm_probe_call_count() + 1)
+                calls += 1
+                trades = self.exchange.user_trades(pos["symbol"],
+                                                   start_ms=window_start)
+                if symbol_cache is not None:
+                    symbol_cache[cache_key] = trades
+            except ExchangeUnavailable:
+                return {"status": "EXCHANGE_UNAVAILABLE",
+                        "error_class": "ExchangeUnavailable", "calls": calls}
+            except BinanceApiError:
+                return {"status": "API_ERROR",
+                        "error_class": "BinanceApiError", "calls": calls}
         matched = []
         for t in trades:
             if not isinstance(t, dict):
@@ -3618,50 +3878,49 @@ class LiveCanary:
             buyer = t.get("buyer")
             if not isinstance(buyer, bool) or \
                     buyer != (pos["direction"] > 0):
-                continue                # yön tutmaz → bu emrin fill'i değil
+                continue
             ps = t.get("positionSide")
             if ps in ("LONG", "SHORT") and \
                     ps != ("LONG" if pos["direction"] > 0 else "SHORT"):
-                continue                # hedge karşı taraf — kanıt değil
+                continue
             matched.append(t)
         if not matched:
-            return                      # geçmiş henüz yok → UNKNOWN kalır
+            return {"status": "NO_MATCH", "error_class": "PENDING",
+                    "calls": calls}
         qty_sum = 0.0
         non_usdt = False
         for t in matched:
             try:
                 qty_sum += float(t.get("qty") or 0)
             except (TypeError, ValueError):
-                return                  # bozuk kayıt → kanıt YOK
+                return {"status": "BAD_QTY", "calls": calls}
             if (t.get("commissionAsset") or "USDT") != "USDT":
                 non_usdt = True
         tol = max(1e-9, 1e-6 * entry_qty)
         if abs(qty_sum - entry_qty) > tol:
-            # eksik/kısmi geçmiş: toplam miktar tutmuyor → kanıt YOK
             self.rm._event(
                 "ENTRY_COMM_INCOMPLETE_HISTORY",
-                f"{cid} {pos['symbol']}: userTrades fill miktarı "
+                f"{cid} {pos['symbol']}: userTrades fill miktari "
                 f"({qty_sum}) saklanan executedQty ({entry_qty}) "
-                "tutmuyor — doğrulama YAPILMADI, UNKNOWN kaldı")
-            return
+                "tutmuyor — dogrulama YAPILMADI, UNKNOWN kaldi")
+            return {"status": "INCOMPLETE", "error_class": "PENDING",
+                    "calls": calls}
         if non_usdt:
-            # gerçek komisyon USDT dışı varlık — otomatik çevrim YOK:
-            # tahmin kalıcı olur ve ETİKETLENİR (ESTIMATED)
             self.rm.set_entry_comm(pos["pos_id"], pos["entry_comm"],
                                    "ESTIMATED")
             self.rm._event(
                 "ENTRY_COMM_NON_USDT",
-                f"{cid} {pos['symbol']}: giriş komisyonu USDT dışı "
-                "varlıkla kesinleşti — kur çevrimi yapılmadı, taker "
-                "tahmini ESTIMATED olarak kalıcı kılındı")
-            return
+                f"{cid} {pos['symbol']}: giris komisyonu USDT disi "
+                "varlikla kesinlesti — kur cevrimi YAPILMADI, taker "
+                "tahmini ESTIMATED (retryable) olarak kaldi")
+            return {"status": "ESTIMATED_NON_USDT", "calls": calls}
         for i, t in enumerate(matched):
             try:
                 c = float(t.get("commission") or 0)
                 q = float(t.get("qty") or 0)
                 p = float(t.get("price") or 0)
             except (TypeError, ValueError):
-                return                  # bozuk kayıt → kanıt YOK
+                return {"status": "BAD_FILL", "calls": calls}
             self.rm.note_entry_fill(
                 order_id, t.get("tradeId") or t.get("id") or i,
                 symbol=pos["symbol"], price=p, qty=q, commission=c,
@@ -3672,10 +3931,11 @@ class LiveCanary:
                                "CONFIRMED")
         self.rm._event(
             "ENTRY_COMM_CONFIRMED",
-            f"{cid} {pos['symbol']}: giriş komisyonu userTrades'ten "
-            f"doğrulandı — {totals['fills']} fill, kesin toplam "
+            f"{cid} {pos['symbol']}: giris komisyonu userTrades'ten "
+            f"dogrulandi — {totals['fills']} fill, kesin toplam "
             f"{totals['commission']:.6f} USDT (tahminden "
             f"{totals['commission'] - pos['entry_comm']:+.6f})")
+        return {"status": "CONFIRMED", "calls": calls}
 
     def _on_entry_filled(self, cid, resp, symbol, direction, now_ms):
         """Gerçek fill → defter + koruma zinciri (§5 adım 2-9).
@@ -4455,6 +4715,12 @@ class LiveCanary:
                                    "reduceOnly": True, "type": "MARKET"})
         self._update_live_pos(pos_id, exit_client_id=cid, exit_status=X_PENDING,
                               exit_reason=reason)
+        try:
+            self.rm.note_exit_audit(
+                pos_id, cid, symbol=symbol, side=side, exit_reason=reason,
+                requested_qty=float(qty_str), created_at=self._now())
+        except Exception:
+            pass
         self.rm._event("EXIT_INTENT",
                        f"pos {pos_id} {symbol} qty {qty_str} reason {reason}")
         try:
@@ -4483,6 +4749,17 @@ class LiveCanary:
         self._upsert_order(cid, "EXIT", symbol, resp.get("status", O_SUBMITTED),
                            pos_id=pos_id, attempt=attempt,
                            exchange_id=str(resp.get("orderId")), result=resp)
+        try:
+            exq = float(resp.get("executedQty") or 0)
+            req = float(qty_str)
+            self.rm.note_exit_audit(
+                pos_id, cid, exchange_order_id=str(resp.get("orderId")),
+                executed_qty=exq, remaining_qty=max(0.0, req - exq),
+                avg_exit_price=(float(resp.get("avgPrice") or 0) or None),
+                submitted_at=self._now(),
+                final_state=str(resp.get("status") or O_SUBMITTED))
+        except Exception:
+            pass
         if resp.get("status") == O_FILLED:
             self._check_flat_and_finalize(pos_id)
         elif resp.get("status") == O_PARTIAL:
@@ -4520,6 +4797,7 @@ class LiveCanary:
                 exit_comm = self._exit_comm_from_response(
                     r, float(r.get("executedQty") or 0) * (exit_px or 0),
                     cid, pos["symbol"])
+                exit_comm_status = "ESTIMATED"
         if exit_px is None:
             # FORENSİK 2026-11-29 (ENA pos 1): kanıt kalitesi yükseltildi.
             # Eski gevşek fallback defter entry_ts penceresini kullanıyordu
@@ -4535,7 +4813,8 @@ class LiveCanary:
             if matched is not None:
                 exit_px, exit_comm, close_ts = matched
                 self._finalize_close(pos, exit_px, exit_comm, close_ts,
-                                     source="flat_verified")
+                                     source="flat_verified",
+                                     exit_comm_status="CONFIRMED")
                 return True
             window_start = self._entry_window_start(pos)
             try:
@@ -4548,16 +4827,20 @@ class LiveCanary:
                     exit_px = float(closes[-1]["price"])
                     exit_comm = sum(float(t.get("commission", 0))
                                     for t in closes)
+                    exit_comm_status = "CONFIRMED"
             except (ExchangeUnavailable, BinanceApiError):
                 pass
         if exit_px is None:
             exit_px = pos["entry_px"]      # kanıt yok: nötr fiyatla kapat,
             exit_comm = exit_comm          # durum yine kayda geçer
         self._finalize_close(pos, exit_px, exit_comm, self._now(),
-                             source="flat_verified")
+                             source="flat_verified",
+                             exit_comm_status=locals().get(
+                                 "exit_comm_status", "ESTIMATED"))
         return True
 
-    def _finalize_close(self, pos, exit_px, exit_comm, now_ms, source=""):
+    def _finalize_close(self, pos, exit_px, exit_comm, now_ms, source="",
+                        exit_comm_status="UNKNOWN"):
         """Kapanış muhasebesi — GÖREV 2026-11-28 kusur B: ATOMİK çift
         kapanış koruması. Muhasebenin TAMAMI (status→CLOSED + exit_px/
         exit_ts/exit_comm/realized) TEK koşullu UPDATE'te yapılır
@@ -4607,9 +4890,10 @@ class LiveCanary:
             try:
                 cur = self._db_execute(
                     "UPDATE positions SET status='CLOSED', exit_px=?, "
-                    "exit_ts=?, exit_comm=?, realized=? WHERE pos_id=? AND "
-                    "status IN ('OPEN','SAFE_EXIT')",
-                    (exit_px, now_ms, exit_comm, realized, pos["pos_id"]))
+                    "exit_ts=?, exit_comm=?, exit_comm_status=?, realized=? "
+                    "WHERE pos_id=? AND status IN ('OPEN','SAFE_EXIT')",
+                    (exit_px, now_ms, exit_comm, exit_comm_status, realized,
+                     pos["pos_id"]))
                 if cur.rowcount != 1:
                     # AŞAMA 10 (2026-11-29): 0 satırlık UPDATE bile deferred
                     # yazma transaction'ı AÇAR — kapatılmazsa self.db'nin
@@ -4661,7 +4945,55 @@ class LiveCanary:
         if cleanup_cid:
             self._cleanup_protection_verified(
                 pos["pos_id"], lp.get("symbol") or pos["symbol"], cleanup_cid)
+        self._record_exit_audit_final(pos, exit_px, exit_comm, realized,
+                                      exit_comm_status, now_ms)
         return realized
+
+    def _record_exit_audit_final(self, pos, exit_px, exit_comm, realized,
+                                 exit_comm_status, now_ms):
+        """EXIT audit satirini final kapanisla tamamla (idempotent).
+        Post-fill gercek degerler userTrades'ten alinir; yoksa tahmin.
+        funding toplami funding tablosundan gelir (ikinci kez yazilmaz)."""
+        pos_id = pos["pos_id"]
+        lp = self._live_pos_row(pos_id) or {}
+        cid = lp.get("exit_client_id") or f"external-pos{pos_id}"
+        try:
+            fund = self.rm.db.execute(
+                "SELECT COALESCE(SUM(amount),0) FROM funding WHERE pos_id=?",
+                (pos_id,)).fetchone()[0]
+        except Exception:
+            fund = 0.0
+        # review fix: net'i post-commit DB satirindan hesapla (pos pre-snapshot
+        # olabilir); realized=0.0 falsy fallback'i yerine live deger.
+        live_pos = {}
+        try:
+            live_pos = self.rm._pos(pos_id) or {}
+        except Exception:
+            live_pos = {}
+        base_realized = live_pos.get("realized")
+        if base_realized is None:
+            base_realized = realized
+        base_entry = live_pos.get("entry_comm")
+        if base_entry is None:
+            base_entry = pos.get("entry_comm") or 0
+        net = (base_realized - base_entry - (exit_comm or 0) + (fund or 0))
+        # review fix: kapanis kaniti tahmine dayaniyorsa final_state
+        # "CONFIRMED" YAZILMAZ (kanit-durumu dogru raporlanir).
+        _final_state = ("CONFIRMED" if exit_comm_status == "CONFIRMED"
+                        else "ESTIMATED_FEE")
+        try:
+            self.rm.note_exit_audit(
+                pos_id, cid, symbol=pos["symbol"], side=(
+                    "SELL" if pos["direction"] > 0 else "BUY"),
+                exit_reason=lp.get("exit_reason"), requested_qty=abs(pos["units"]),
+                executed_qty=abs(pos["units"]), remaining_qty=0.0,
+                avg_exit_price=exit_px, realized_pnl=realized,
+                commission=exit_comm, funding=fund, net_realized_pnl=net,
+                confirmed_at=now_ms, final_state=_final_state,
+                exchange_order_id=(self._order_row(cid) or {}).get(
+                    "exchange_id") if cid else None)
+        except Exception:
+            pass
 
     def _cleanup_protection_after_flat(self, pos_id):
         """Flat doğrulanan pozisyonun koruma emrini temizle (§3 adım 10;
@@ -5296,6 +5628,19 @@ class LiveCanary:
             status = resp.get("status")
             self._upsert_order(cid, "EXIT", pos["symbol"], status,
                                pos_id=pos_id, result=resp)
+            try:
+                exq = float(resp.get("executedQty") or 0)
+                req = float((self._order_row(cid) or {}).get("params") and
+                            (json.loads((self._order_row(cid) or {}).get(
+                                "params") or "{}") or {}).get("quantity") or
+                            abs(pos["units"]))
+                self.rm.note_exit_audit(
+                    pos_id, cid, executed_qty=exq,
+                    remaining_qty=max(0.0, req - exq),
+                    avg_exit_price=(float(resp.get("avgPrice") or 0) or None),
+                    final_state=str(status))
+            except Exception:
+                pass
             if status == O_FILLED:
                 if not self._check_flat_and_finalize(pos_id):
                     # doldu ama hâlâ açık → kalan için YENİ intent (doğrulanmış)
@@ -6098,13 +6443,11 @@ class LiveCanary:
         if now - int(self._get_state("last_entry_comm_probe") or 0) \
                 > 60_000:
             self._set_state("last_entry_comm_probe", now)
-            for pos in self.rm.open_positions():
-                try:
-                    self._confirm_entry_commission(pos, now)
-                except Exception as e:
-                    self.rm._event("ENTRY_COMM_PROBE_ERROR",
-                                   f"{pos['symbol']}: {type(e).__name__}: "
-                                   f"{e}")
+            try:
+                self._probe_entry_commissions(now)
+            except Exception as e:
+                self.rm._event("ENTRY_COMM_PROBE_ERROR",
+                               f"{type(e).__name__}: {e}")
         # 3.6) yabancı açık emir gözetimi (görev 2026-11-27 §3.6):
         # CLIENT_PREFIX taşımayan açık emir (regular/algo) → giriş kilidi.
         # ~60 saniyede bir yeniden okunur; okunamayan bileşen varsa latch
@@ -6295,8 +6638,26 @@ class LiveCanary:
             cyc["drift_unverifiable"] = True   # F-c: okunamadı → blok nedeni
         cyc["open_positions"] = len(self.rm.open_positions())
         cyc["rm_status"] = self.rm.status
+        # NET-PROFIT EXIT SHADOW (OFF varsayilan): salt-okunur gozlem,
+        # emir URETMEZ, mevcut EXIT/stop/holding zincirine dokunmaz.
+        try:
+            if self._net_profit_shadow_enabled():
+                cyc["net_profit_shadow"] = self._net_profit_shadow_tick(now)
+        except Exception as e:
+            cyc["net_profit_shadow_error"] = f"{type(e).__name__}: {e}"
         self._log("live_cycles.jsonl", cyc)
         return cyc
+
+    @staticmethod
+    def _net_profit_shadow_enabled():
+        import canary_net_profit_shadow as _nps
+        return _nps.shadow_enabled()
+
+    def _net_profit_shadow_tick(self, now_ms):
+        """SHADOW degerlendirmesi: yalniz okuma + JSONL audit. Donus
+        ozet satirlari (karar listesi). Emir gonderilmez."""
+        import canary_net_profit_shadow as _nps
+        return _nps.run_shadow_tick(self, now_ms)
 
     def _unowned_order_check(self, now):
         """Açık emir sahiplik taraması (görev 2026-11-27 §3.6).

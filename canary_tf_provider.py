@@ -276,6 +276,14 @@ class TfEvidenceProvider:
                  max_cache=256):
         self._klines_fn = klines_fn
         self.params = load_tf_params(manifest_path)
+        self._manifest_path = manifest_path
+        try:
+            from canary_decision_provenance import manifest_version_of
+            self._manifest_version = manifest_version_of(manifest_path)
+        except Exception:
+            self._manifest_version = None
+        self._strategy_version = os.environ.get(
+            "CANARY_STRATEGY_VERSION", "hyp031-v2")
         self._extra_bars = int(extra_bars)
         self._cache = {}
         self._max_cache = int(max_cache)
@@ -305,25 +313,49 @@ class TfEvidenceProvider:
             self.last_tf_status[tf] = f"seri_reddi: {reason}"
             return None
         closes = [float(r[4]) for r in rows[:last_idx + 1]]
+        # PROVENANCE (2026-12-26): karar anindaki REST kline surumunun
+        # parmak izi + retrieval zamani (yalniz ek alan; karar davranisi
+        # DEGISMEZ).
+        try:
+            from canary_decision_provenance import canonical_bars_hash
+            import time as _time
+            _retrieval_ts = int(_time.time() * 1000)
+            _src_hash = canonical_bars_hash(rows[:last_idx + 1],
+                                            interval_ms)
+        except Exception:
+            _retrieval_ts = None
+            _src_hash = None
         direction = tsmom_direction(closes, p["lookback_bars"])
         if direction is None:
             self.last_tf_status[tf] = "notr"
-            return make_tf_evidence(
+            _ev = make_tf_evidence(
                 tf, None, meta["last_bar_open_ts"],
                 meta["last_bar_close_ts"], quality=None,
                 signal_ts=now_ms, error="nötr/hesaplanamayan momentum",
                 series_continuous=True,
                 decision_cycle_id=decision_cycle_id,
                 decision_cutoff=decision_cutoff)
+            _ev["provenance"] = {"source_hash": _src_hash,
+                                 "retrieval_ts": _retrieval_ts,
+                                 "market_data_source": "binance_public_klines",
+                                 "manifest_version": self._manifest_version,
+                                 "strategy_version": self._strategy_version}
+            return _ev
         quality = momentum_quality(closes, p["lookback_bars"],
                                    p["halflife_bars"])
         self.last_tf_status[tf] = "ok"
-        return make_tf_evidence(
+        _ev = make_tf_evidence(
             tf, direction, meta["last_bar_open_ts"],
             meta["last_bar_close_ts"], quality=quality,
             signal_ts=now_ms, series_continuous=True,
             decision_cycle_id=decision_cycle_id,
             decision_cutoff=decision_cutoff)
+        _ev["provenance"] = {"source_hash": _src_hash,
+                             "retrieval_ts": _retrieval_ts,
+                             "market_data_source": "binance_public_klines",
+                             "manifest_version": self._manifest_version,
+                             "strategy_version": self._strategy_version}
+        return _ev
 
     # -- canary_live sözleşmesi ---------------------------------------------
     def __call__(self, symbol, direction, now_ms, decision_cycle_id,

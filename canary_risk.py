@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS positions (
     --               varlığı / geçmiş bulunamadı) — tahmin kalıcı, emekli
     status TEXT NOT NULL DEFAULT 'OPEN',       -- OPEN / CLOSED / SAFE_EXIT
     exit_px REAL, exit_ts INTEGER, exit_comm REAL,
+    exit_comm_status TEXT NOT NULL DEFAULT 'UNKNOWN',
     realized REAL NOT NULL DEFAULT 0,
     entry_comm_status TEXT NOT NULL DEFAULT 'UNKNOWN',
     -- AŞAMA 5.4: dinamik boyutlama (5.3) sözleşmesinin İCRA stop'una
@@ -121,6 +122,48 @@ CREATE TABLE IF NOT EXISTS entry_fills (
 CREATE TABLE IF NOT EXISTS funding (
     pos_id INTEGER NOT NULL, ts INTEGER NOT NULL, amount REAL NOT NULL,
     PRIMARY KEY (pos_id, ts));
+CREATE TABLE IF NOT EXISTS exit_audit (
+    pos_id INTEGER NOT NULL,
+    exit_client_id TEXT NOT NULL,
+    symbol TEXT,
+    side TEXT,
+    exit_reason TEXT,
+    exchange_order_id TEXT,
+    requested_qty REAL,
+    executed_qty REAL,
+    remaining_qty REAL,
+    avg_exit_price REAL,
+    realized_pnl REAL,
+    commission REAL,
+    funding REAL,
+    net_realized_pnl REAL,
+    created_at INTEGER,
+    submitted_at INTEGER,
+    confirmed_at INTEGER,
+    final_state TEXT,
+    PRIMARY KEY (pos_id, exit_client_id));
+CREATE TABLE IF NOT EXISTS entry_comm_probe (
+    pos_id INTEGER PRIMARY KEY,
+    next_retry_at INTEGER NOT NULL DEFAULT 0,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error_class TEXT,
+    last_attempt_at INTEGER,
+    terminal_status TEXT,
+    terminal_reason TEXT,
+    terminal_at INTEGER,
+    claim_owner TEXT,
+    claim_until INTEGER NOT NULL DEFAULT 0,
+    last_success_at INTEGER);
+CREATE TABLE IF NOT EXISTS entry_comm_probe_ip_budget (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    weight INTEGER NOT NULL,
+    owner TEXT,
+    purpose TEXT);
+CREATE INDEX IF NOT EXISTS ix_probe_ip_budget_ts
+    ON entry_comm_probe_ip_budget(ts_ms);
+CREATE TABLE IF NOT EXISTS entry_comm_probe_ip_meta (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS marks (
     symbol TEXT PRIMARY KEY, mark_px REAL NOT NULL, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS risk_events (
@@ -144,6 +187,7 @@ class RiskManager:
         # _event imza-bastırma durumu (bkz _EVENT_DEDUP_HEARTBEAT_S) —
         # süreç belleği; restartta temiz başlar (ilk olay yine yazılır)
         self._event_dedup = {}
+        self.db_file = db_file
         self.db = sqlite3.connect(db_file, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
@@ -156,6 +200,13 @@ class RiskManager:
         try:
             self.db.execute("ALTER TABLE positions ADD COLUMN "
                             "entry_comm_status TEXT NOT NULL "
+                            "DEFAULT 'UNKNOWN'")
+            self.db.commit()
+        except sqlite3.OperationalError:
+            pass                      # sütun zaten var — değişiklik yok
+        try:
+            self.db.execute("ALTER TABLE positions ADD COLUMN "
+                            "exit_comm_status TEXT NOT NULL "
                             "DEFAULT 'UNKNOWN'")
             self.db.commit()
         except sqlite3.OperationalError:
@@ -353,6 +404,363 @@ class RiskManager:
                     "WHERE pos_id=?", (comm, status, pos_id))
             self.db.commit()
             return cur.rowcount == 1
+
+    def set_exit_comm(self, pos_id, comm, status, force=False):
+        """Çıkış komisyonu KAYNAK durumuyla yaz (exit_comm_status):
+        CONFIRMED = userTrades/yanıt kanıtı; UNKNOWN = taker tahmini;
+        ESTIMATED = terminal tahmin (USDT dışı varlık/geçmiş yok).
+        CONFIRMED değer force=False'ta ezilmez."""
+        with self._lock:
+            if not force:
+                cur = self.db.execute(
+                    "UPDATE positions SET exit_comm=?, exit_comm_status=? "
+                    "WHERE pos_id=? AND (exit_comm_status IS NULL OR "
+                    "exit_comm_status!='CONFIRMED')",
+                    (comm, status, pos_id))
+            else:
+                cur = self.db.execute(
+                    "UPDATE positions SET exit_comm=?, exit_comm_status=? "
+                    "WHERE pos_id=?", (comm, status, pos_id))
+            self.db.commit()
+            return cur.rowcount == 1
+
+    def note_exit_audit(self, pos_id, exit_client_id, **fields):
+        """EXIT yaşam döngüsü audit satırını idempotent yaz (PK
+        pos_id+exit_client_id). Yalnız verilen alanlar güncellenir —
+        sonraki çağrılar önceki alanları silmez."""
+        allowed = ("symbol", "side", "exit_reason", "exchange_order_id",
+                   "requested_qty", "executed_qty", "remaining_qty",
+                   "avg_exit_price", "realized_pnl", "commission", "funding",
+                   "net_realized_pnl", "created_at", "submitted_at",
+                   "confirmed_at", "final_state")
+        vals = {k: fields[k] for k in allowed if k in fields}
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM exit_audit WHERE pos_id=? AND "
+                "exit_client_id=?", (pos_id, exit_client_id)).fetchone()
+            if row is None:
+                cols = ["pos_id", "exit_client_id"] + list(vals)
+                self.db.execute(
+                    "INSERT INTO exit_audit (" + ",".join(cols) + ") VALUES ("
+                    + ",".join("?" * len(cols)) + ")",
+                    (pos_id, exit_client_id, *vals.values()))
+            elif vals:
+                sets = ", ".join(f"{k}=?" for k in vals)
+                self.db.execute(
+                    f"UPDATE exit_audit SET {sets} WHERE pos_id=? AND "
+                    "exit_client_id=?",
+                    (*vals.values(), pos_id, exit_client_id))
+            self.db.commit()
+
+    def get_exit_audit(self, pos_id):
+        with self._lock:
+            self.db.row_factory = sqlite3.Row
+            rows = self.db.execute(
+                "SELECT * FROM exit_audit WHERE pos_id=? ORDER BY created_at",
+                (pos_id,)).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---- entry_comm_probe: kalici retry state + DB claim (2026-12-26) ------
+    ENTRY_COMM_PROBE_CLAIM_TTL_MS = 120_000
+    ENTRY_COMM_PROBE_BASE_RETRY_MS = 60_000
+    ENTRY_COMM_PROBE_MAX_RETRY_MS = 6 * 3600_000
+
+    def _probe_conn(self):
+        import sqlite3 as _sq
+        c = _sq.connect(self.db_file, timeout=30, isolation_level=None)
+        c.row_factory = _sq.Row
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA busy_timeout=30000")
+        return c
+
+    def probe_get(self, pos_id):
+        with self._lock:
+            self.db.row_factory = sqlite3.Row
+            r = self.db.execute(
+                "SELECT * FROM entry_comm_probe WHERE pos_id=?",
+                (pos_id,)).fetchone()
+            return dict(r) if r else None
+
+    def probe_all(self):
+        with self._lock:
+            self.db.row_factory = sqlite3.Row
+            return [dict(r) for r in self.db.execute(
+                "SELECT * FROM entry_comm_probe ORDER BY pos_id")]
+
+    def _probe_ensure(self, conn, pos_id, now_ms):
+        conn.execute(
+            "INSERT OR IGNORE INTO entry_comm_probe (pos_id, next_retry_at, "
+            "attempt_count) VALUES (?,?,0)", (pos_id, int(now_ms)))
+
+    def probe_claim(self, pos_id, owner, now_ms,
+                    claim_ttl_ms=None):
+        """Atomik DB claim (BEGIN IMMEDIATE — coklu proses guvenli).
+        Kosullar: status UNKNOWN/ESTIMATED (CONFIRMED terminal; UNRECONCILABLE
+        terminal); next_retry_at <= now; claim suresi dolmus.  Claim
+        alinirsa {"claimed": True, "attempt_count": n}; degilse
+        {"claimed": False, "reason": ...}.  expires_at gecince recovery
+        mumkun (claim_until <= now yeniden claim edilebilir)."""
+        ttl = (self.ENTRY_COMM_PROBE_CLAIM_TTL_MS
+               if claim_ttl_ms is None else int(claim_ttl_ms))
+        conn = self._probe_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._probe_ensure(conn, pos_id, now_ms)
+            p = conn.execute(
+                "SELECT * FROM entry_comm_probe WHERE pos_id=?",
+                (pos_id,)).fetchone()
+            pos = conn.execute(
+                "SELECT entry_comm_status, status FROM positions WHERE pos_id=?",
+                (pos_id,)).fetchone()
+            if pos is None:
+                conn.execute("ROLLBACK")
+                return {"claimed": False, "reason": "no_position"}
+            st = pos["entry_comm_status"] or "UNKNOWN"
+            if st == "CONFIRMED":
+                conn.execute("ROLLBACK")
+                return {"claimed": False, "reason": "confirmed"}
+            if p["terminal_status"]:
+                conn.execute("ROLLBACK")
+                return {"claimed": False,
+                        "reason": "terminal:" + str(p["terminal_status"])}
+            if int(p["next_retry_at"] or 0) > int(now_ms):
+                conn.execute("ROLLBACK")
+                return {"claimed": False, "reason": "not_due"}
+            if p["claim_owner"] and int(p["claim_until"] or 0) > int(now_ms):
+                conn.execute("ROLLBACK")
+                return {"claimed": False, "reason": "claimed_by_other"}
+            n = int(p["attempt_count"] or 0) + 1
+            conn.execute(
+                "UPDATE entry_comm_probe SET claim_owner=?, claim_until=?, "
+                "attempt_count=?, last_attempt_at=? WHERE pos_id=?",
+                (owner, int(now_ms) + ttl, n, int(now_ms), pos_id))
+            conn.execute("COMMIT")
+            return {"claimed": True, "attempt_count": n}
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def probe_cancel_claim(self, pos_id, owner, now_ms):
+        """review fix: bir claim BUDGET DEFERRED nedeniyle hic islenmeyecekse
+        claim'i geri al ve attempt_count'u ARTIRMAMA (basarisiz deneme
+        sayilmaz — backoff uzamaz; pozisyon sonraki pass'te yeniden due)."""
+        conn = self._probe_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            p = conn.execute(
+                "SELECT * FROM entry_comm_probe WHERE pos_id=?",
+                (pos_id,)).fetchone()
+            if p is None or p["claim_owner"] != owner:
+                conn.execute("ROLLBACK")
+                return
+            n = max(0, int(p["attempt_count"] or 0) - 1)
+            conn.execute(
+                "UPDATE entry_comm_probe SET claim_owner=NULL, "
+                "claim_until=0, attempt_count=?, next_retry_at=?, "
+                "last_error_class='BUDGET_DEFERRED' WHERE pos_id=?",
+                (n, int(now_ms) - 1, pos_id))
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def probe_release(self, pos_id, owner, now_ms, error_class=None,
+                      retry_delay_ms=None, terminal_status=None,
+                      terminal_reason=None):
+        """Claim'i bitir. error_class yoksa (basarili yol) claim serbest
+        kalir; retry gerekirse next_retry_at = now + backoff yazilir.
+        terminal_status verilirse terminal isaretlenir (UNRECONCILABLE)."""
+        conn = self._probe_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            p = conn.execute(
+                "SELECT * FROM entry_comm_probe WHERE pos_id=?",
+                (pos_id,)).fetchone()
+            if p is None:
+                conn.execute("ROLLBACK")
+                return
+            if terminal_status:
+                conn.execute(
+                    "UPDATE entry_comm_probe SET claim_owner=NULL, "
+                    "claim_until=0, terminal_status=?, terminal_reason=?, "
+                    "terminal_at=?, last_error_class=? WHERE pos_id=?",
+                    (terminal_status, terminal_reason, int(now_ms),
+                     error_class, pos_id))
+            else:
+                att = int(p["attempt_count"] or 0)
+                base = (self.ENTRY_COMM_PROBE_BASE_RETRY_MS
+                        if retry_delay_ms is None else retry_delay_ms)
+                delay = min(base * (2 ** max(0, att - 1)),
+                            self.ENTRY_COMM_PROBE_MAX_RETRY_MS)
+                conn.execute(
+                    "UPDATE entry_comm_probe SET claim_owner=NULL, "
+                    "claim_until=0, next_retry_at=?, last_error_class=?, "
+                    "last_success_at=? WHERE pos_id=?",
+                    (int(now_ms) + int(delay), error_class, int(now_ms)
+                     if error_class is None else p["last_success_at"],
+                     pos_id))
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def probe_due_ids(self, now_ms, limit=None):
+        """next_retry_at <= now (veya hic satir yok) olan, terminal OLMAYAN
+        ve CONFIRMED olmayan pozisyonlar; CLOSED-first, pos_id siralı."""
+        q = ("SELECT p.pos_id FROM positions p LEFT JOIN entry_comm_probe "
+             "e ON e.pos_id = p.pos_id WHERE "
+             "(p.entry_comm_status IS NULL OR p.entry_comm_status IN "
+             "('UNKNOWN','ESTIMATED')) AND e.terminal_status IS NULL "
+             "AND COALESCE(e.next_retry_at, 0) <= ? "
+             "ORDER BY CASE WHEN p.status='CLOSED' THEN 0 ELSE 1 END, "
+             "p.pos_id")
+        with self._lock:
+            rows = self.db.execute(q, (int(now_ms),)).fetchall()
+            return [r[0] for r in rows][:limit] if limit else [r[0] for r in rows]
+
+    def probe_stats(self):
+        with self._lock:
+            self.db.row_factory = sqlite3.Row
+            r = self.db.execute(
+                "SELECT COUNT(*) n, SUM(attempt_count) att, "
+                "SUM(CASE WHEN terminal_status IS NOT NULL THEN 1 ELSE 0 END) "
+                "term FROM entry_comm_probe").fetchone()
+            return dict(r) if r else {"n": 0, "att": 0, "term": 0}
+
+    # ---- global (shared-IP) userTrades weight budget (2026-12-26) --------
+    # Per-process livestate window was NOT atomic across processes: two
+    # workers each kept their own window -> combined weight could exceed
+    # the shared IP budget. These methods use a DB table + BEGIN IMMEDIATE
+    # so ALL workers on the same IP/DB share ONE rolling window.
+    def probe_ip_budget_state(self, now_ms, window_ms=60_000):
+        with self._lock:
+            self.db.row_factory = sqlite3.Row
+            rows = self.db.execute(
+                "SELECT ts_ms, weight FROM entry_comm_probe_ip_budget "
+                "WHERE ts_ms > ? ORDER BY ts_ms",
+                (int(now_ms) - int(window_ms),)).fetchall()
+            used = sum(int(r["weight"]) for r in rows)
+            meta = {r["key"]: r["value"] for r in self.db.execute(
+                "SELECT key, value FROM entry_comm_probe_ip_meta")}
+            return {"used": used, "rows": len(rows), "meta": meta}
+
+    def probe_ip_used_weight_header(self, now_ms, window_ms=60_000):
+        """Last X-MBX-USED-WEIGHT-1M header (if fresh) — shared IP telemetry.
+        Returns int or None. None -> header unavailable/old (safe: budget
+        rules still apply; see probe_ip_budget_state)."""
+        with self._lock:
+            self.db.row_factory = sqlite3.Row
+            r = self.db.execute(
+                "SELECT value FROM entry_comm_probe_ip_meta WHERE key=?",
+                ("last_used_weight_1m",)).fetchone()
+            t = self.db.execute(
+                "SELECT value FROM entry_comm_probe_ip_meta WHERE key=?",
+                ("last_used_weight_ts_ms",)).fetchone()
+            if r is None or t is None:
+                return None
+            try:
+                ts = int(t["value"])
+                if int(now_ms) - ts > int(window_ms):
+                    return None
+                return int(r["value"])
+            except (TypeError, ValueError):
+                return None
+
+    def probe_ip_note_used_weight(self, used_weight_1m, now_ms):
+        if used_weight_1m is None:
+            return
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO entry_comm_probe_ip_meta (key, value) VALUES "
+                "(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("last_used_weight_1m", str(int(used_weight_1m))))
+            self.db.execute(
+                "INSERT INTO entry_comm_probe_ip_meta (key, value) VALUES "
+                "(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("last_used_weight_ts_ms", str(int(now_ms))))
+            self.db.commit()
+
+    def probe_ip_reserve(self, now_ms, weight, owner,
+                         budget_60s, window_ms=60_000,
+                         header_weight=None, header_hard_cap=None):
+        """Atomically reserve `weight` from the SHARED rolling-60s window.
+        All workers on this DB/IP serialise via BEGIN IMMEDIATE -> combined
+        weight never exceeds budget_60s. Header telemetry (X-MBX-USED-WEIGHT-1M)
+        if >= header_hard_cap defers (safe). Returns {"reserved": bool,
+        "used": n, "reason": ...}."""
+        conn = self._probe_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            lo = int(now_ms) - int(window_ms)
+            conn.execute(
+                "DELETE FROM entry_comm_probe_ip_budget WHERE ts_ms <= ?",
+                (lo,))
+            used = conn.execute(
+                "SELECT COALESCE(SUM(weight),0) FROM entry_comm_probe_ip_budget "
+                "WHERE ts_ms > ?", (lo,)).fetchone()[0]
+            # review fix: re-read the shared header telemetry inside the
+            # exclusive transaction (a concurrent worker may have written a
+            # fresh high X-MBX-USED-WEIGHT-1M since pass start).
+            if header_hard_cap is not None:
+                try:
+                    rw = conn.execute(
+                        "SELECT value FROM entry_comm_probe_ip_meta WHERE "
+                        "key='last_used_weight_1m'").fetchone()
+                    rt = conn.execute(
+                        "SELECT value FROM entry_comm_probe_ip_meta WHERE "
+                        "key='last_used_weight_ts_ms'").fetchone()
+                    if rw is not None and rt is not None and \
+                            int(now_ms) - int(rt[0]) <= int(window_ms):
+                        header_weight = int(rw[0])
+                except (TypeError, ValueError):
+                    pass
+            if header_weight is not None and header_hard_cap is not None \
+                    and int(header_weight) >= int(header_hard_cap):
+                conn.execute("ROLLBACK")
+                return {"reserved": False, "used": int(used),
+                        "reason": "header_high"}
+            if int(used) + int(weight) > int(budget_60s):
+                conn.execute("ROLLBACK")
+                return {"reserved": False, "used": int(used),
+                        "reason": "budget_exhausted"}
+            conn.execute(
+                "INSERT INTO entry_comm_probe_ip_budget (ts_ms, weight, "
+                "owner, purpose) VALUES (?,?,?,?)",
+                (int(now_ms), int(weight), owner, "userTrades"))
+            conn.execute("COMMIT")
+            return {"reserved": True, "used": int(used) + int(weight),
+                    "reason": None}
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def probe_ip_reset(self):
+        with self._lock:
+            self.db.execute("DELETE FROM entry_comm_probe_ip_budget")
+            self.db.execute(
+                "DELETE FROM entry_comm_probe_ip_meta WHERE key IN "
+                "('last_used_weight_1m','last_used_weight_ts_ms')")
+            self.db.commit()
 
     def note_funding(self, pos_id, ts_ms, amount):
         with self._lock:
